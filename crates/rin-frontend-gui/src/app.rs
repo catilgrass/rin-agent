@@ -1977,7 +1977,6 @@ impl RinView {
         self.session
             .elements
             .push(Element::new(element_kind, Some(round), String::new()));
-        self.folds.insert(index, FoldState::Expanded);
         if let Some(live) = self.live.as_mut() {
             match kind {
                 DeltaKind::Thinking => live.thinking_index = Some(index),
@@ -5297,6 +5296,7 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
 
 fn default_fold(element: &Element) -> FoldState {
     match element.kind {
+        ElementKind::User | ElementKind::Assistant => FoldState::Expanded,
         ElementKind::ToolCall | ElementKind::ToolResult => {
             let (summary, _) = content::split_tool_body(&element.body);
             let name = summary.split_whitespace().next().unwrap_or_default();
@@ -5568,13 +5568,21 @@ mod tests {
     }
 
     #[test]
-    fn defaults_keep_regular_elements_half_folded() {
+    fn defaults_fold_by_element_kind() {
         assert_eq!(
             default_fold(&Element::new(ElementKind::User, None, "hi")),
-            FoldState::Half
+            FoldState::Expanded
+        );
+        assert_eq!(
+            default_fold(&Element::new(ElementKind::Assistant, None, "reply")),
+            FoldState::Expanded
         );
         assert_eq!(
             default_fold(&Element::new(ElementKind::Thinking, None, "logic")),
+            FoldState::Half
+        );
+        assert_eq!(
+            default_fold(&Element::new(ElementKind::System, None, "rules")),
             FoldState::Half
         );
         let read = Element::new(
