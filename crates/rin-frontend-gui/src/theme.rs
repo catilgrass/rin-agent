@@ -30,6 +30,7 @@ pub const CODE_BLOCK_BG: u32 = 0x14_161a;
 pub const CODE_BLOCK_FG: u32 = 0xae_b8c6;
 pub const AMBER: u32 = 0xd0_a26e;
 pub const RED: u32 = 0xd9_7c7c;
+pub const GREEN: u32 = 0x78_c48c;
 pub const RING_TRACK: u32 = 0x2b_303a;
 pub const WINDOW_CLOSE_HOVER: u32 = 0xc4_2b1c;
 pub const WINDOW_CLOSE_ACTIVE: u32 = 0xa5_25_1a;

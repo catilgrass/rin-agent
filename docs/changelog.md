@@ -15,6 +15,8 @@ All notable changes to this project will be documented in this file.
 
 - Move the input lock to an icon in the input box corner
 - Draw window controls in the top bar and add --window-style
+- Grow the input box with its text and style it like a User element
+- Replace the input send button with a request play and pause control in the top bar
 
 ### Fixed
 

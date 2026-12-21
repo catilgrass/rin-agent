@@ -17,6 +17,7 @@ use gpui::{
     WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
+use gpui_component::Sizable as _;
 use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
     TextareaState,
@@ -30,7 +31,7 @@ use rin_core::{
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
     SessionFile, SessionNode, Skill, Stop, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
     add_pinned_directory, build_chat_messages, build_opening, build_project_opening,
-    delete_session, has_segment, home_dir, is_ssh_directory, list_sessions, list_skills,
+    delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
     save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, write_message,
 };
@@ -562,6 +563,7 @@ impl RinView {
             TextareaState::new(window, cx)
                 .placeholder("Queue. Enter sends, Shift+Enter adds a newline.")
                 .submit_on_enter(true)
+                .auto_grow(1, usize::MAX)
         });
         let initial_queue = startup.session.input.clone();
         input.update(cx, |state, cx| {
@@ -695,6 +697,7 @@ impl RinView {
                 if let Err(error) = input.update(cx, |state, cx| state.set_tokens(content, cx)) {
                     eprintln!("rin: queue token sync skipped: {error}");
                 }
+                self.refresh_tail_item(CONTEXT_INPUT_ITEM);
                 if self.stick {
                     self.context_list.scroll_to_end();
                 }
@@ -841,6 +844,7 @@ impl RinView {
         });
         self.slash.selected = 0;
         self.slash.dismissed = true;
+        self.refresh_tail_item(CONTEXT_INPUT_ITEM);
         cx.notify();
     }
 
@@ -852,6 +856,7 @@ impl RinView {
         });
         self.slash.selected = 0;
         self.slash.dismissed = true;
+        self.refresh_tail_item(CONTEXT_INPUT_ITEM);
     }
 
     fn refresh_skills(&mut self) {
@@ -983,13 +988,39 @@ impl RinView {
         cx.notify();
     }
 
-    fn on_play_click(
+    fn on_request_click(
         &mut self,
         _event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.toggle_play(window, cx);
+        if self.compact_stream.is_some() {
+            self.cancel_compact_stream();
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            return;
+        }
+        if self.live.is_some() {
+            self.stop_stream(cx);
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            return;
+        }
+        if self.pending_question.is_some() || self.conversation_len() == 0 {
+            return;
+        }
+        self.commit_edit(cx);
+        self.clear_error();
+        let queue = self.input.read(cx).value().to_string();
+        let round = self
+            .session
+            .elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(1);
+        let messages = build_chat_messages(&self.session);
+        if self.send_chat(messages, round, queue, window, cx) {
+            self.save_current_session(cx);
+        }
         self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -2363,6 +2394,7 @@ impl RinView {
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(content), window, cx);
         });
+        self.refresh_tail_item(CONTEXT_INPUT_ITEM);
         self.save_current_session(cx);
         self.finish_live_update(cx);
     }
@@ -3196,6 +3228,7 @@ impl RinView {
             this.toggle_overlay(Overlay::Usage, window, cx);
         }));
         let reindex = Self::reindex_button(s, cx);
+        let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
         let show_controls = self.window_style != WindowStyle::TilingWm && shows_frame;
@@ -3242,7 +3275,8 @@ impl RinView {
                     .flex_none()
                     .child(perm)
                     .child(reindex)
-                    .child(usage),
+                    .child(usage)
+                    .child(request),
             )
             .when_some(end_controls, gpui::ParentElement::child)
             .into_any_element()
@@ -3625,10 +3659,9 @@ impl RinView {
         .into_any_element()
     }
 
-    fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_context(&self, _window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let mono = theme::mono(cx);
         let pinned = self.render_pinned_header(&mono, cx);
-        let slash_menu = self.render_slash_menu(&mono, window, cx);
         div()
             .relative()
             .flex()
@@ -3661,7 +3694,6 @@ impl RinView {
                     .vertical_scrollbar(&self.context_list),
             )
             .when_some(pinned, gpui::ParentElement::child)
-            .when_some(slash_menu, gpui::ParentElement::child)
             .into_any_element()
     }
 
@@ -3720,8 +3752,8 @@ impl RinView {
                 .id("slash-menu")
                 .occlude()
                 .absolute()
-                .left(s.px(12.))
-                .bottom(s.px(112.))
+                .left(s.px(38.))
+                .bottom_full()
                 .w(s.px(360.))
                 .flex()
                 .flex_col()
@@ -4324,70 +4356,88 @@ impl RinView {
 
     fn render_input_box(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let mono = theme::mono(cx);
+        // The editor pads its text by 4px on each side at XSmall; negative margins cancel
+        // that so the text starts and wraps exactly where a User element body does.
         let field = Textarea::new(&self.input)
+            .xsmall()
             .appearance(false)
             .bordered(false)
-            .size_full()
+            .w_auto()
+            .h_auto()
+            .ml(s.px(-4.))
+            .mr(s.px(-4.))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
-            .line_height(s.px(20.))
-            .text_color(rgb(theme::FG_STRONG))
+            .line_height(relative(std::f32::consts::GOLDEN_RATIO))
+            .text_color(rgb(theme::FG))
             .token(move |context, _window, cx| token_chip(context, cx, s));
-        div()
-            .relative()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .w_full()
-            .h(s.px(106.))
-            .border_t_1()
-            .border_color(rgb(if focused {
-                theme::LINE_FOCUS
-            } else {
-                theme::LINE
-            }))
-            .bg(rgb(theme::BG_EDITOR))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .pr(s.px(30.))
-                    .child(field),
-            )
-            .child(self.render_input_footer(cx))
-            .child(
-                div()
-                    .absolute()
-                    .top(s.px(8.))
-                    .right(s.px(8.))
-                    .child(self.lock_button(cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_input_footer(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let s = Scale(self.zoom);
-        div()
-            .flex_none()
-            .h(s.px(28.))
+        let header = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_end()
-            .pr(s.px(8.))
-            .pb(s.px(6.))
+            .gap(s.px(5.))
+            .w_full()
+            .child(
+                icons::caret_down()
+                    .size(s.px(9.))
+                    .text_color(tone(theme::FG, 0.45)),
+            )
+            .child(
+                div()
+                    .text_size(s.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tone(theme::FG, 0.6))
+                    .child("User"),
+            );
+        let row = div()
+            .id("input-row")
+            .relative()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(4.))
+            .flex_none()
+            .w_full()
+            .py(s.px(8.))
+            .pl(s.px(6.))
+            .pr(s.px(16.))
+            .hover(|style| style.bg(tone(0xff_ffff, 0.018)))
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_none()
                     .items_center()
-                    .gap(s.px(5.))
-                    .child(self.play_button(cx)),
+                    .justify_center()
+                    .w(s.px(28.))
+                    .pt(s.px(3.))
+                    .child(
+                        icons::user()
+                            .size(s.px(14.))
+                            .text_color(tone(theme::FG, 0.55)),
+                    ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(header)
+                    .child(field),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(s.px(6.))
+                    .right(s.px(6.))
+                    .child(self.lock_button(cx)),
+            );
+        let row = match self.render_slash_menu(&mono, window, cx) {
+            Some(menu) => row.child(menu),
+            None => row,
+        };
+        row.into_any_element()
     }
 
     fn lock_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
@@ -4411,78 +4461,58 @@ impl RinView {
         with_tooltip(button, tip)
     }
 
-    fn play_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
+    fn request_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
-        let confirming = self.pending_confirm.is_some();
         let playing = self.live.is_some() || self.compact_stream.is_some();
-        let has = has_segment(&self.input.read(cx).value());
-        let has_answer = self.pending_question.is_some() && self.answer_text(cx).is_some();
-        let can_resume =
-            self.resume && self.pending_question.is_none() && self.conversation_len() > 0;
-        let can_send = has_answer || (self.pending_question.is_none() && (has || can_resume));
-        let enabled = playing || can_send;
-        let tip = if confirming {
-            "Allow and continue"
-        } else if self.compact_stream.is_some() {
-            "Stop compacting"
-        } else if playing {
-            "Stop playing"
-        } else if self.pending_question.is_some() {
-            if has_answer {
-                "Send the answer and continue (Enter; Shift+Enter adds a newline)"
-            } else {
-                "Answer the question to continue"
-            }
-        } else if has {
-            "Continue playing (Enter; Shift+Enter adds a newline)"
-        } else if can_resume {
-            "Continue generating (Enter)"
+        let can_request =
+            !playing && self.pending_question.is_none() && self.conversation_len() > 0;
+        let enabled = playing || can_request;
+        let tip = if self.compact_stream.is_some() {
+            "Pause compacting"
+        } else if self.live.is_some() {
+            "Pause the request"
+        } else if can_request {
+            "Start a request"
         } else {
-            "Queue is empty, nothing to send"
+            "Nothing to continue"
         };
-        let hover = if playing && !confirming {
-            tone(theme::RED, 0.2)
+        let (icon, color, background, hover): (Svg, Hsla, Option<Hsla>, Hsla) = if playing {
+            (
+                icons::stop_fill(),
+                rgb(theme::RED).into(),
+                Some(tone(theme::RED, 0.16)),
+                tone(theme::RED, 0.26),
+            )
+        } else if can_request {
+            (
+                icons::play_fill(),
+                rgb(theme::GREEN).into(),
+                None,
+                tone(theme::GREEN, 0.16),
+            )
         } else {
-            tone(theme::ACCENT, 0.22)
-        };
-        let background = if confirming {
-            Some(tone(theme::ACCENT, 0.13))
-        } else if playing {
-            Some(tone(theme::RED, 0.13))
-        } else if can_send {
-            Some(tone(theme::ACCENT, 0.13))
-        } else {
-            None
-        };
-        let color: Hsla = if confirming {
-            rgb(theme::ACCENT).into()
-        } else if playing {
-            rgb(theme::RED).into()
-        } else if can_send {
-            rgb(theme::ACCENT).into()
-        } else {
-            tone(theme::FG, 0.22)
-        };
-        let icon = if playing && !confirming {
-            icons::stop_fill()
-        } else {
-            icons::play_fill()
+            (
+                icons::play_fill(),
+                tone(theme::FG, 0.22),
+                None,
+                tone(theme::FG, 0.08),
+            )
         };
         let button = div()
-            .id("play-btn")
+            .id("request-btn")
             .size(s.px(26.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(s.px(13.))
+            .rounded(s.px(6.))
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
             })
-            .on_click(cx.listener(Self::on_play_click))
+            .on_click(cx.listener(Self::on_request_click))
             .child(icon.size(s.px(14.)).text_color(color));
         let button = match background {
             Some(background) => button.bg(background),
