@@ -55,6 +55,20 @@ enum SheetSide {
     Right,
 }
 
+/// What the inline editor is changing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditTarget {
+    Element(usize),
+    Memory,
+}
+
+/// Live inline editor for one context element.
+struct ElementEditor {
+    target: EditTarget,
+    input: Entity<TextareaState>,
+    _subscription: Subscription,
+}
+
 /// Permission modes listed in the permission popover, in display order.
 const PERMISSIONS: [Permission; 5] = [
     Permission::Chat,
@@ -84,6 +98,8 @@ impl Scale {
 pub struct RinView {
     session: Session,
     input: Entity<TextareaState>,
+    editing: Option<ElementEditor>,
+    memory: String,
     scroll: ScrollHandle,
     stick: bool,
     playing: bool,
@@ -139,6 +155,8 @@ impl RinView {
         Self {
             session,
             input,
+            editing: None,
+            memory: sample::MEMORY.to_string(),
             scroll,
             stick: true,
             playing: false,
@@ -297,10 +315,98 @@ impl RinView {
         cx.notify();
     }
 
+    fn on_begin_edit(
+        &mut self,
+        target: EditTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.playing
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|editor| editor.target == target)
+        {
+            return;
+        }
+        self.commit_edit(cx);
+        let body = match target {
+            EditTarget::Element(index) => {
+                let Some(element) = self.session.elements.get(index) else {
+                    return;
+                };
+                element.body.clone()
+            }
+            EditTarget::Memory => self.memory.clone(),
+        };
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 18)
+                .default_value(body)
+        });
+        let subscription = cx.subscribe(&input, |this, _input, event: &InputEvent, cx| {
+            this.on_edit_event(event, cx);
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.editing = Some(ElementEditor {
+            target,
+            input,
+            _subscription: subscription,
+        });
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn on_edit_event(&mut self, event: &InputEvent, cx: &mut Context<'_, Self>) {
+        match event {
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => self.commit_edit(cx),
+            InputEvent::Change => {
+                if self.stick {
+                    self.scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_edit(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(editor) = self.editing.take() else {
+            return;
+        };
+        let text = editor.input.read(cx).value().to_string();
+        match editor.target {
+            EditTarget::Element(index) => {
+                if let Some(element) = self.session.elements.get_mut(index) {
+                    element.body = text;
+                }
+            }
+            EditTarget::Memory => self.memory = text,
+        }
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<'_, Self>) {
+        if self.editing.take().is_some() {
+            if self.stick {
+                self.scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+
     fn toggle_play(&mut self, cx: &mut Context<'_, Self>) {
         if self.playing {
             self.playing = false;
         } else if has_segment(&self.input.read(cx).value()) {
+            self.commit_edit(cx);
             self.playing = true;
         } else {
             return;
@@ -539,7 +645,7 @@ impl RinView {
         for (index, element) in self.session.elements.iter().enumerate() {
             content.push(self.render_element(&mono, index, element, cx));
         }
-        content.push(self.render_memory());
+        content.push(self.render_memory(cx));
         content.push(self.render_input_box(&mono, window, cx));
         div()
             .id("context")
@@ -581,6 +687,11 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
+        let row_id = view_id("el", index, 0);
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == EditTarget::Element(index));
         let md = |slot: usize, text: &str| self.markdown(view_id("md", index, slot), text);
         let (icon, label, body): (Svg, &'static str, AnyElement) = match element.kind {
             ElementKind::System => (icons::gear_six(), "System prompt", md(0, &element.body)),
@@ -642,13 +753,45 @@ impl RinView {
                 Self::answer_body(s, &element.body),
             ),
         };
-        let gutter = Self::gutter_icon(s, ("gutter", index), icon, label);
-        Self::element_row(s, ("el", index), vec![gutter], body, None)
+        let body = if editing {
+            self.render_editor(
+                s,
+                matches!(
+                    element.kind,
+                    ElementKind::ToolCall | ElementKind::ToolResult
+                ),
+                cx,
+            )
+        } else {
+            body
+        };
+        let gutter = vec![
+            Self::gutter_icon(s, ("gutter", index), icon, label),
+            Self::edit_gutter_button(
+                s,
+                view_id("edit", index, 0),
+                row_id.clone(),
+                EditTarget::Element(index),
+                editing,
+                !self.playing,
+                cx,
+            ),
+        ];
+        Self::element_row(s, row_id, gutter, body, None)
     }
 
-    fn render_memory(&self) -> AnyElement {
+    fn render_memory(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let body = self.markdown(view_id("mem", 0, 0), sample::MEMORY);
+        let row_id = SharedString::from("el-memory");
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == EditTarget::Memory);
+        let body = if editing {
+            self.render_editor(s, false, cx)
+        } else {
+            self.markdown(view_id("mem", 0, 0), &self.memory)
+        };
         let gutter = vec![
             with_tooltip(
                 div()
@@ -670,8 +813,18 @@ impl RinView {
                 "Related memory: request only, not stored in the session",
             )
             .into_any_element(),
+            Self::edit_gutter_button(
+                s,
+                SharedString::from("edit-memory"),
+                row_id.clone(),
+                EditTarget::Memory,
+                editing,
+                !self.playing,
+                cx,
+            ),
         ];
-        let memory = Self::element_row(s, ("memory", 0_usize), gutter, body, Some(0.62));
+        let opacity = if editing { None } else { Some(0.62) };
+        let memory = Self::element_row(s, row_id, gutter, body, opacity);
         let tail = div()
             .id("req-tail")
             .group("req-tail")
@@ -723,6 +876,105 @@ impl RinView {
             .child(memory)
             .child(tail)
             .into_any_element()
+    }
+
+    fn render_editor(&self, s: Scale, use_mono: bool, cx: &Context<'_, Self>) -> AnyElement {
+        let Some(editor) = self.editing.as_ref() else {
+            return div().into_any_element();
+        };
+        let family: SharedString = if use_mono {
+            theme::mono(cx)
+        } else {
+            SharedString::from("Noto Sans")
+        };
+        let size = if use_mono { s.px(12.) } else { s.px(13.) };
+        let field = Textarea::new(&editor.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .font_family(family)
+            .text_size(size)
+            .text_color(rgb(theme::FG_STRONG));
+        let save = with_tooltip(
+            Self::small_icon_button(s, "edit-save", icons::check(), rgb(theme::ACCENT).into()),
+            "Save (Ctrl+Enter)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.commit_edit(cx);
+        }));
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "edit-cancel", icons::x(), tone(theme::FG, 0.6)),
+            "Cancel",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.cancel_edit(cx);
+        }));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(s.px(2.))
+            .p(s.px(8.))
+            .rounded(s.px(4.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_FOCUS))
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(s.px(2.))
+                    .child(cancel)
+                    .child(save),
+            )
+            .into_any_element()
+    }
+
+    fn edit_gutter_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        target: EditTarget,
+        active: bool,
+        can_edit: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        if !can_edit {
+            return div().into_any_element();
+        }
+        let color: Hsla = if active {
+            rgb(theme::ACCENT).into()
+        } else {
+            tone(theme::FG, 0.55)
+        };
+        let tip = if target == EditTarget::Memory {
+            "Edit related memory"
+        } else {
+            "Edit element"
+        };
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .when(!active, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.on_begin_edit(target, window, cx);
+            }))
+            .child(icons::pencil_simple().size(s.px(11.)).text_color(color));
+        with_tooltip(button, tip).into_any_element()
     }
 
     fn render_input_box(
@@ -1347,13 +1599,14 @@ impl RinView {
 
     fn element_row(
         s: Scale,
-        id: impl Into<ElementId>,
+        group: SharedString,
         gutter: Vec<AnyElement>,
         body: AnyElement,
         opacity: Option<f32>,
     ) -> AnyElement {
         let row = div()
-            .id(id)
+            .id(group.clone())
+            .group(group)
             .flex()
             .flex_row()
             .items_start()
