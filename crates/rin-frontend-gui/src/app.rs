@@ -18,6 +18,7 @@ use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
     TextareaState,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -3009,7 +3010,8 @@ impl RinView {
                         .flex_1()
                         .min_h_0()
                         .w_full(),
-                    ),
+                    )
+                    .vertical_scrollbar(&self.context_list),
             )
             .when_some(pinned, gpui::ParentElement::child)
             .into_any_element()

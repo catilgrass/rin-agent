@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::highlighter::HighlightTheme;
+use gpui_component::scroll::ScrollbarMode;
 use gpui_component::text::TextViewStyle;
 use gpui_component::theme::{Theme, ThemeMode};
 
@@ -44,6 +45,10 @@ pub fn apply(cx: &mut App) {
         theme.font_size = px(13.);
         theme.radius = px(4.);
         theme.focus_ring = false;
+        // The document scrollbar belongs to the document, not to the platform:
+        // it shows while scrolling and fades two seconds after the last scroll
+        // on every system, instead of following the hover-reveal convention.
+        theme.scrollbar_mode = ScrollbarMode::Scrolling;
         theme.colors.background = rgb(BG_EDITOR).into();
         theme.colors.foreground = rgb(FG).into();
         theme.colors.muted = rgb(BG_RAISED).into();
