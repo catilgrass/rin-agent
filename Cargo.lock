@@ -4974,6 +4974,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "rin-core",
+ "tempfile",
 ]
 
 [[package]]

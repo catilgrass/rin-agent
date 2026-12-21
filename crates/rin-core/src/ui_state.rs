@@ -1,4 +1,4 @@
-//! Window size and interface scale stored in the config directory.
+//! Window size, interface scale and the last opened session stored in the config directory.
 
 use std::fs;
 use std::io;
@@ -25,8 +25,8 @@ pub const ZOOM_MIN: f32 = 0.5;
 /// Largest accepted interface scale.
 pub const ZOOM_MAX: f32 = 3.;
 
-/// Last window size and interface scale persisted across restarts.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Last window size, interface scale and opened session persisted across restarts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
     /// Window width in logical pixels.
@@ -35,6 +35,8 @@ pub struct UiState {
     pub height: f32,
     /// Interface scale factor.
     pub zoom: f32,
+    /// Session file the window showed last.
+    pub last_session: Option<PathBuf>,
 }
 
 impl Default for UiState {
@@ -43,6 +45,7 @@ impl Default for UiState {
             width: WINDOW_DEFAULT_WIDTH,
             height: WINDOW_DEFAULT_HEIGHT,
             zoom: ZOOM_DEFAULT,
+            last_session: None,
         }
     }
 }
@@ -50,11 +53,17 @@ impl Default for UiState {
 impl UiState {
     /// Clamps invalid or out-of-range values to usable bounds.
     #[must_use]
-    pub fn normalized(self) -> Self {
+    pub fn normalized(&self) -> Self {
         Self {
             width: finite_positive(self.width, WINDOW_DEFAULT_WIDTH).max(WINDOW_MIN_WIDTH),
             height: finite_positive(self.height, WINDOW_DEFAULT_HEIGHT).max(WINDOW_MIN_HEIGHT),
             zoom: finite_positive(self.zoom, ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
+            // An empty path carries no session, and keeping it would make the file
+            // round-trip to a value the frontend has to filter again.
+            last_session: self
+                .last_session
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
         }
     }
 }
@@ -65,7 +74,7 @@ pub fn ui_state_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(UI_STATE_FILE))
 }
 
-/// Loads the persisted window size and zoom.
+/// Loads the persisted window size, zoom and last opened session.
 ///
 /// A missing config directory or file yields the default state.
 ///
@@ -80,7 +89,7 @@ pub fn load_ui_state() -> Result<UiState, String> {
     load_ui_state_at(&path)
 }
 
-/// Saves the window size and zoom.
+/// Saves the window size, zoom and last opened session.
 ///
 /// # Errors
 ///
@@ -135,6 +144,7 @@ fn save_ui_state_at(path: &Path, state: &UiState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{UiState, load_ui_state_at, save_ui_state_at};
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     #[test]
@@ -145,12 +155,35 @@ mod tests {
             width: 1280.,
             height: 720.,
             zoom: 1.25,
+            last_session: Some(PathBuf::from("sessions").join("sample.md")),
         };
         save_ui_state_at(&path, &state).expect("saves state");
         assert_eq!(load_ui_state_at(&path).expect("loads state"), state);
+        let windows = UiState {
+            last_session: Some(PathBuf::from(r"C:\Users\rin\.rin\sessions\sample.md")),
+            ..state
+        };
+        save_ui_state_at(&path, &windows).expect("saves state");
+        assert_eq!(load_ui_state_at(&path).expect("loads state"), windows);
         assert_eq!(
             load_ui_state_at(&root.path().join("missing.yaml")).expect("loads missing"),
             UiState::default()
+        );
+    }
+
+    #[test]
+    fn loads_a_state_file_without_a_session() {
+        let root = tempdir().expect("temp dir");
+        let path = root.path().join("ui.yaml");
+        std::fs::write(&path, "width: 900.0\nheight: 600.0\nzoom: 1.0\n").expect("writes file");
+        assert_eq!(
+            load_ui_state_at(&path).expect("loads state"),
+            UiState {
+                width: 900.,
+                height: 600.,
+                zoom: 1.,
+                last_session: None,
+            }
         );
     }
 
@@ -160,6 +193,7 @@ mod tests {
             width: f32::NAN,
             height: 0.,
             zoom: 99.,
+            last_session: Some(PathBuf::new()),
         }
         .normalized();
         assert_eq!(
@@ -168,12 +202,14 @@ mod tests {
                 width: 400.,
                 height: 400.,
                 zoom: 3.,
+                last_session: None,
             }
         );
         let state = UiState {
             width: 100.,
             height: 100.,
             zoom: -1.,
+            last_session: None,
         }
         .normalized();
         assert_eq!(
@@ -182,6 +218,7 @@ mod tests {
                 width: 360.,
                 height: 320.,
                 zoom: 1.,
+                last_session: None,
             }
         );
     }

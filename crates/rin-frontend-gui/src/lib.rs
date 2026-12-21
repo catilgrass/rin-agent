@@ -47,7 +47,7 @@ pub fn run(host: IpAddr, port: u16) {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| app::RinView::new(window, host, port, ui_state.zoom, cx));
+                let view = cx.new(|cx| app::RinView::new(window, host, port, &ui_state, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

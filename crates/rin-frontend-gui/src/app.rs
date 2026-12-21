@@ -270,7 +270,7 @@ impl Scale {
     }
 }
 
-fn startup_session() -> StartupSession {
+fn startup_session(last_session: Option<&Path>) -> StartupSession {
     let root = sessions_dir();
     let mut error = None;
     let mut tree = Vec::new();
@@ -293,7 +293,7 @@ fn startup_session() -> StartupSession {
     } else {
         error = Some("Cannot determine the sessions directory".to_string());
     }
-    if let Some(path) = first_session_path(&tree) {
+    if let Some(path) = startup_session_path(root.as_deref(), &tree, last_session) {
         return match Session::load(&path) {
             Ok(mut session) => {
                 ensure_loaded_opening(&mut session);
@@ -372,6 +372,22 @@ fn startup_session() -> StartupSession {
     }
 }
 
+/// Picks the session to open at startup.
+///
+/// The remembered session wins while it still lives in the session library, so
+/// a stale or hand-edited path cannot pull a foreign file into the window.
+fn startup_session_path(
+    root: Option<&Path>,
+    tree: &[SessionNode],
+    last_session: Option<&Path>,
+) -> Option<PathBuf> {
+    let remembered = last_session
+        .filter(|path| root.is_some_and(|root| path.starts_with(root)) && path.is_file());
+    remembered
+        .map(Path::to_path_buf)
+        .or_else(|| first_session_path(tree))
+}
+
 fn first_session_path(nodes: &[SessionNode]) -> Option<PathBuf> {
     nodes.iter().find_map(|node| match node {
         SessionNode::Session(file) => Some(file.path.clone()),
@@ -448,11 +464,11 @@ impl RinView {
         window: &mut Window,
         host: IpAddr,
         port: u16,
-        zoom: f32,
+        ui_state: &UiState,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let startup = startup_session();
-        let zoom = normalized_zoom(zoom);
+        let startup = startup_session(ui_state.last_session.as_deref());
+        let zoom = normalized_zoom(ui_state.zoom);
         let (window_width, window_height) = window_size(window);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -572,6 +588,7 @@ impl RinView {
             width: self.window_width,
             height: self.window_height,
             zoom: self.zoom,
+            last_session: self.current_session.clone(),
         };
         if let Err(error) = save_ui_state(&state) {
             eprintln!("rin: cannot save UI state: {error}");
@@ -898,6 +915,7 @@ impl RinView {
         });
         self.set_session(session);
         self.current_session = Some(path);
+        self.persist_ui_state();
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
@@ -1153,6 +1171,7 @@ impl RinView {
         });
         self.set_session(session);
         self.current_session = Some(path);
+        self.persist_ui_state();
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
@@ -1292,6 +1311,7 @@ impl RinView {
         );
         if self.current_session.as_deref() == Some(path.as_path()) {
             self.current_session = Some(renamed);
+            self.persist_ui_state();
             self.session.front.desc = Some(stem);
             self.save_current_session(cx);
         } else {
@@ -2569,6 +2589,7 @@ impl RinView {
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or(name);
                 self.current_session = Some(new_path);
+                self.persist_ui_state();
                 self.session.front.desc = Some(stem);
                 self.save_current_session(cx);
                 self.refresh_sessions(cx);
@@ -6017,10 +6038,42 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 mod tests {
     use super::{
         FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold,
-        pinned_title_index, streamed_result_body, zoom_after,
+        pinned_title_index, startup_session_path, streamed_result_body, zoom_after,
     };
     use gpui::px;
-    use rin_core::{Element, ElementKind};
+    use rin_core::{Element, ElementKind, list_sessions};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn prefers_the_remembered_session_at_startup() {
+        let root = tempdir().expect("temp dir");
+        let alpha = root.path().join("alpha.md");
+        let beta = root.path().join("beta.md");
+        fs::write(&alpha, "").expect("writes session");
+        fs::write(&beta, "").expect("writes session");
+        let tree = list_sessions(root.path()).expect("lists tree");
+        assert_eq!(
+            startup_session_path(Some(root.path()), &tree, Some(&beta)),
+            Some(beta)
+        );
+        assert_eq!(
+            startup_session_path(Some(root.path()), &tree, None),
+            Some(alpha.clone())
+        );
+        let missing = root.path().join("gone.md");
+        assert_eq!(
+            startup_session_path(Some(root.path()), &tree, Some(&missing)),
+            Some(alpha.clone())
+        );
+        let outside = tempdir().expect("temp dir");
+        let foreign = outside.path().join("foreign.md");
+        fs::write(&foreign, "").expect("writes foreign session");
+        assert_eq!(
+            startup_session_path(Some(root.path()), &tree, Some(&foreign)),
+            Some(alpha)
+        );
+    }
 
     #[test]
     fn cycles_fold_states_in_order() {
