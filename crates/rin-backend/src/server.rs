@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use rin_core::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done, FinishReason,
-    FrameError, Message, PROTOCOL_VERSION, QuestionEvent, QueueEvent, ServerError, Stop,
-    ToolCallEvent, ToolResultEvent, Welcome, read_message, write_message,
+    FrameError, Message, OutputStream, PROTOCOL_VERSION, QuestionEvent, QueueEvent, ServerError,
+    Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
@@ -294,6 +294,14 @@ impl Emitter for StreamSink {
             ok,
             summary: summary.to_string(),
             output: output.to_string(),
+        }))
+    }
+
+    fn tool_output(&mut self, stream: OutputStream, text: &str) -> Result<(), String> {
+        self.send(&Message::ToolOutput(ToolOutputEvent {
+            stream_id: self.stream_id,
+            stream,
+            text: text.to_string(),
         }))
     }
 

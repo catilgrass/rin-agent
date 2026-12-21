@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -51,6 +51,8 @@ pub enum Opcode {
     Reindex = 13,
     /// Client plain completion request without tools.
     Complete = 14,
+    /// Server incremental tool output.
+    ToolOutput = 15,
 }
 
 impl Opcode {
@@ -79,6 +81,7 @@ impl Opcode {
             12 => Some(Self::ConfirmReply),
             13 => Some(Self::Reindex),
             14 => Some(Self::Complete),
+            15 => Some(Self::ToolOutput),
             _ => None,
         }
     }
@@ -209,6 +212,27 @@ pub struct ToolResultEvent {
     pub output: String,
 }
 
+/// Which output stream a running tool chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Incremental output from a running tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Which output stream produced the chunk.
+    pub stream: OutputStream,
+    /// Text chunk.
+    pub text: String,
+}
+
 /// Streamed blocking question element.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionEvent {
@@ -290,6 +314,8 @@ pub enum Message {
     ToolCall(ToolCallEvent),
     /// Server tool result element.
     ToolResult(ToolResultEvent),
+    /// Server incremental tool output.
+    ToolOutput(ToolOutputEvent),
     /// Server blocking question element.
     Question(QuestionEvent),
     /// Server input queue replacement.
@@ -366,6 +392,7 @@ impl Message {
             Self::Error(_) => Opcode::Error,
             Self::ToolCall(_) => Opcode::ToolCall,
             Self::ToolResult(_) => Opcode::ToolResult,
+            Self::ToolOutput(_) => Opcode::ToolOutput,
             Self::Question(_) => Opcode::Question,
             Self::Queue(_) => Opcode::Queue,
             Self::Confirm(_) => Opcode::Confirm,
@@ -392,6 +419,7 @@ impl Message {
             Self::Error(payload) => encode_payload(Opcode::Error, payload),
             Self::ToolCall(payload) => encode_payload(Opcode::ToolCall, payload),
             Self::ToolResult(payload) => encode_payload(Opcode::ToolResult, payload),
+            Self::ToolOutput(payload) => encode_payload(Opcode::ToolOutput, payload),
             Self::Question(payload) => encode_payload(Opcode::Question, payload),
             Self::Queue(payload) => encode_payload(Opcode::Queue, payload),
             Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
@@ -446,6 +474,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::Error => Message::Error(decode_payload(payload)?),
         Opcode::ToolCall => Message::ToolCall(decode_payload(payload)?),
         Opcode::ToolResult => Message::ToolResult(decode_payload(payload)?),
+        Opcode::ToolOutput => Message::ToolOutput(decode_payload(payload)?),
         Opcode::Question => Message::Question(decode_payload(payload)?),
         Opcode::Queue => Message::Queue(decode_payload(payload)?),
         Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
@@ -517,9 +546,9 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
-        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
-        QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
-        ToolResultEvent, Welcome, read_message, write_message,
+        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, OutputStream,
+        PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop,
+        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::document::{InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole};
@@ -586,6 +615,11 @@ mod tests {
             ok: true,
             summary: "read src/main.rs, 3 lines".to_string(),
             output: "1: fn main() {}".to_string(),
+        }));
+        round_trip(&Message::ToolOutput(ToolOutputEvent {
+            stream_id: 7,
+            stream: OutputStream::Stderr,
+            text: "warning".to_string(),
         }));
         round_trip(&Message::Question(QuestionEvent {
             stream_id: 7,

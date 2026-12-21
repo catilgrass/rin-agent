@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
-    FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Svg, Window, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
+    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Subscription, Svg, Window, canvas, div, prelude::FluentBuilder as _,
+    px, relative, rgb, svg,
 };
 use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
@@ -21,11 +22,11 @@ use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
-    ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Stop, add_pinned_directory, build_chat_messages, build_opening,
-    build_project_opening, delete_session, has_segment, home_dir, is_ssh_directory, list_sessions,
-    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
-    sessions_dir, take_lead, write_message,
+    ElementKind, ForkInfo, FrontMatter, InputLock, Message, OutputStream, Permission,
+    ReindexRequest, Session, SessionFile, SessionNode, Stop, add_pinned_directory,
+    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
+    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
+    rename_session, save_pinned_directories, sessions_dir, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -159,6 +160,15 @@ struct LiveStream {
     stop_stream: TcpStream,
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
+    streamed_result: Option<StreamedResult>,
+}
+
+/// Provisional tool result element filled by live terminal output.
+struct StreamedResult {
+    index: usize,
+    summary: String,
+    stdout: String,
+    stderr: String,
 }
 
 /// Active title-generation stream for a session still named `untitled`.
@@ -1572,6 +1582,7 @@ impl RinView {
             stop_stream: stream,
             thinking_index: None,
             assistant_index: None,
+            streamed_result: None,
         });
         self.pending_confirm = None;
         self.resume = false;
@@ -1719,6 +1730,11 @@ impl RinView {
                 summary,
                 output,
             } => self.on_live_tool_result(stream_id, &name, ok, &summary, &output, cx),
+            BackendEvent::ToolOutput {
+                stream_id,
+                stream,
+                text,
+            } => self.on_live_tool_output(stream_id, stream, &text, cx),
             BackendEvent::Question { stream_id, body } => {
                 self.on_live_question(stream_id, body, window, cx);
             }
@@ -1800,6 +1816,68 @@ impl RinView {
         if let Some(live) = self.live.as_mut() {
             live.thinking_index = None;
             live.assistant_index = None;
+            live.streamed_result = None;
+        }
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_tool_output(
+        &mut self,
+        stream_id: u32,
+        stream: OutputStream,
+        text: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) || text.is_empty() {
+            return;
+        }
+        let round = self.live.as_ref().map(|live| live.round);
+        let existing = self
+            .live
+            .as_ref()
+            .and_then(|live| live.streamed_result.as_ref().map(|result| result.index));
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let summary = self.session.elements.last().map_or_else(
+                || "terminal, running".to_string(),
+                |element| {
+                    let head = element.body.lines().next().unwrap_or("terminal").trim();
+                    format!("{head}, running")
+                },
+            );
+            let index = self.session.elements.len();
+            self.session.elements.push(Element::new(
+                ElementKind::ToolResult,
+                round,
+                summary.clone(),
+            ));
+            if let Some(live) = self.live.as_mut() {
+                live.streamed_result = Some(StreamedResult {
+                    index,
+                    summary,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            index
+        };
+        let body = {
+            let Some(result) = self
+                .live
+                .as_mut()
+                .and_then(|live| live.streamed_result.as_mut())
+            else {
+                return;
+            };
+            match stream {
+                OutputStream::Stdout => result.stdout.push_str(text),
+                OutputStream::Stderr => result.stderr.push_str(text),
+            }
+            streamed_result_body(&result.summary, &result.stdout, &result.stderr)
+        };
+        if let Some(element) = self.session.elements.get_mut(index) {
+            element.body = body;
         }
         self.finish_live_update(cx);
     }
@@ -1822,16 +1900,24 @@ impl RinView {
         } else {
             format!("{summary}\n{}", output.trim_end())
         };
+        let streamed = self.live.as_mut().and_then(|live| {
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result.take()
+        });
+        if let Some(result) = streamed
+            && let Some(element) = self.session.elements.get_mut(result.index)
+        {
+            element.body = body;
+            self.finish_live_update(cx);
+            return;
+        }
         let index = self.session.elements.len();
         self.session
             .elements
             .push(Element::new(ElementKind::ToolResult, round, body));
         if name == "terminal" || !ok {
             self.folds.insert(index, FoldState::Expanded);
-        }
-        if let Some(live) = self.live.as_mut() {
-            live.thinking_index = None;
-            live.assistant_index = None;
         }
         self.finish_live_update(cx);
     }
@@ -1883,6 +1969,7 @@ impl RinView {
         if let Some(live) = self.live.as_mut() {
             live.thinking_index = None;
             live.assistant_index = None;
+            live.streamed_result = None;
         }
         self.finish_live_update(cx);
     }
@@ -1992,6 +2079,16 @@ impl RinView {
             None => true,
         };
         if active {
+            let streamed = self
+                .live
+                .as_mut()
+                .and_then(|live| live.streamed_result.take());
+            if let Some(result) = streamed
+                && let Some(element) = self.session.elements.get_mut(result.index)
+            {
+                let summary = result.summary.replacen(", running", ", interrupted", 1);
+                element.body = streamed_result_body(&summary, &result.stdout, &result.stderr);
+            }
             self.live = None;
             self.pending_confirm = None;
             self.resume = false;
@@ -2120,6 +2217,7 @@ impl RinView {
             | BackendEvent::Closed { .. }
             | BackendEvent::ToolCall { .. }
             | BackendEvent::ToolResult { .. }
+            | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
@@ -2263,6 +2361,7 @@ impl RinView {
             BackendEvent::Delta { .. }
             | BackendEvent::ToolCall { .. }
             | BackendEvent::ToolResult { .. }
+            | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
@@ -3547,6 +3646,18 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
             this.reply_confirm(true, cx);
         }));
+        let detail = if confirm.title == "Allow terminal?" {
+            Self::command_block(s, mono, &confirm.detail)
+        } else {
+            div()
+                .font_family(mono.clone())
+                .text_size(s.px(10.5))
+                .text_color(rgb(theme::FG_DIM))
+                .max_h(s.px(64.))
+                .overflow_hidden()
+                .child(confirm.detail.clone())
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_row()
@@ -3580,15 +3691,7 @@ impl RinView {
                             .text_color(rgb(theme::FG_STRONG))
                             .child(confirm.title.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_DIM))
-                            .max_h(s.px(64.))
-                            .overflow_hidden()
-                            .child(confirm.detail.clone()),
-                    ),
+                    .child(detail),
             )
             .child(
                 div()
@@ -3687,7 +3790,49 @@ impl RinView {
             .into_any_element()
     }
 
+    fn command_block(s: Scale, mono: &SharedString, command: &str) -> AnyElement {
+        let highlights = content::highlight_command(command)
+            .into_iter()
+            .map(|token| {
+                let color = match token.kind {
+                    content::CommandTokenKind::Command | content::CommandTokenKind::Operator => {
+                        rgb(theme::ACCENT)
+                    }
+                    content::CommandTokenKind::Flag => rgb(theme::AMBER),
+                    content::CommandTokenKind::String => rgb(theme::FG_STRONG),
+                };
+                let font_weight = match token.kind {
+                    content::CommandTokenKind::Command => Some(FontWeight::SEMIBOLD),
+                    _ => None,
+                };
+                (
+                    token.range,
+                    HighlightStyle {
+                        color: Some(color.into()),
+                        font_weight,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        div()
+            .mt(s.px(5.))
+            .w_full()
+            .bg(rgb(theme::CODE_BLOCK_BG))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .rounded(s.px(4.))
+            .px(s.px(8.))
+            .py(s.px(6.))
+            .font_family(mono.clone())
+            .text_size(s.px(11.5))
+            .text_color(rgb(theme::CODE_BLOCK_FG))
+            .child(StyledText::new(command.to_owned()).with_highlights(highlights))
+            .into_any_element()
+    }
+
     fn tool_fold(s: Scale, mono: &SharedString, text: &str) -> AnyElement {
+        let mut stderr = false;
         div()
             .mt(s.px(6.))
             .w_full()
@@ -3702,8 +3847,11 @@ impl RinView {
             .font_family(mono.clone())
             .text_size(s.px(11.5))
             .text_color(rgb(theme::CODE_BLOCK_FG))
-            .children(text.lines().map(|line| {
-                let color = if line.contains("FAILED") {
+            .children(text.lines().map(move |line| {
+                if line.trim() == "[stderr]" {
+                    stderr = true;
+                }
+                let color = if line.contains("FAILED") || stderr {
                     theme::RED
                 } else {
                     theme::CODE_BLOCK_FG
@@ -5321,6 +5469,22 @@ const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
     }
 }
 
+fn streamed_result_body(summary: &str, stdout: &str, stderr: &str) -> String {
+    let mut body = String::from(summary);
+    if !stdout.is_empty() {
+        body.push('\n');
+        body.push_str(stdout);
+    }
+    if !stderr.is_empty() {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str("[stderr]\n");
+        body.push_str(stderr);
+    }
+    body
+}
+
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
 }
@@ -5555,7 +5719,7 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 mod tests {
     use super::{
         FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold, near_bottom,
-        zoom_after,
+        streamed_result_body, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind};
@@ -5599,6 +5763,22 @@ mod tests {
             "read src/main.rs, FAILED\nerror",
         );
         assert_eq!(default_fold(&failed), FoldState::Expanded);
+    }
+
+    #[test]
+    fn builds_streamed_terminal_bodies_like_final_output() {
+        assert_eq!(
+            streamed_result_body("terminal ls, running", "out\n", "warn\n"),
+            "terminal ls, running\nout\n[stderr]\nwarn\n"
+        );
+        assert_eq!(
+            streamed_result_body("terminal ls, running", "", "warn"),
+            "terminal ls, running\n[stderr]\nwarn"
+        );
+        assert_eq!(
+            streamed_result_body("terminal ls, running", "out", ""),
+            "terminal ls, running\nout"
+        );
     }
 
     #[test]

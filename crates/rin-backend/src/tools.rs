@@ -5,11 +5,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use rin_core::{DeltaKind, InputLock, McpBinding, Permission, is_ssh_directory, mcp};
+use rin_core::{DeltaKind, InputLock, McpBinding, OutputStream, Permission, is_ssh_directory, mcp};
 use serde_json::{Value, json};
 
 use crate::agent::StreamControl;
@@ -49,6 +50,8 @@ pub trait Emitter {
         summary: &str,
         output: &str,
     ) -> Result<(), String>;
+    /// Sends one chunk of output from a running tool.
+    fn tool_output(&mut self, stream: OutputStream, text: &str) -> Result<(), String>;
     /// Sends a blocking question element.
     fn question(&mut self, body: &str) -> Result<(), String>;
     /// Sends an input queue replacement.
@@ -379,7 +382,9 @@ pub fn execute(
             "This tool is disabled by the current permission level.".to_string(),
         ));
     }
-    let detail = {
+    let detail = if name == "terminal" {
+        string_arg(args, "command").unwrap_or_default()
+    } else {
         let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
         format!("{name} {display}\n{pretty}")
             .chars()
@@ -439,7 +444,7 @@ pub fn execute(
         "read_file" => Ok(read_file(args, ctx)),
         "write_file" => Ok(write_file(args, ctx)),
         "search" => Ok(search(args, ctx)),
-        "terminal" => Ok(terminal(args, control)),
+        "terminal" => terminal(args, control, emitter),
         "queue_read" => Ok(read_queue(ctx)),
         "queue_write" => queue_write(args, ctx, emitter),
         _ => Ok(failure(name, &display, format!("Unknown tool `{name}`."))),
@@ -785,73 +790,235 @@ fn find_executable(name: &str) -> Option<String> {
     None
 }
 
-fn terminal(args: &Value, control: &StreamControl) -> ToolOutcome {
+struct OutputChunk {
+    stream: OutputStream,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let out = text.to_string();
+                self.pending.clear();
+                out
+            }
+            Err(error) if error.error_len().is_none() => {
+                let valid = error.valid_up_to();
+                let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+                self.pending.drain(..valid);
+                out
+            }
+            Err(_) => {
+                let out = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+                out
+            }
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
+    }
+}
+
+fn terminal(
+    args: &Value,
+    control: &StreamControl,
+    emitter: &mut dyn Emitter,
+) -> Result<ToolOutcome, String> {
     let Some(command) = string_arg(args, "command") else {
-        return failure("terminal", "", "terminal requires `command`.".to_string());
+        return Ok(failure(
+            "terminal",
+            "",
+            "terminal requires `command`.".to_string(),
+        ));
     };
     let display: String = command.chars().take(80).collect();
-    let mut process = match shell() {
-        Shell::PowerShell(shell) => {
-            let mut process = Command::new(shell);
-            process.args(["-NoLogo", "-NoProfile", "-Command", &command]);
-            process
-        }
-        Shell::Posix(shell) => {
-            let mut process = Command::new(shell);
-            process.args(["-c", &command]);
-            process
-        }
-    };
+    let mut process = shell_command(&command);
     process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match process.spawn() {
         Ok(child) => child,
-        Err(error) => return failure("terminal", &display, format!("cannot start shell: {error}")),
+        Err(error) => {
+            return Ok(failure(
+                "terminal",
+                &display,
+                format!("cannot start shell: {error}"),
+            ));
+        }
     };
-    let stdout = spawn_reader(child.stdout.take());
-    let stderr = spawn_reader(child.stderr.take());
+    let run = run_terminal(&mut child, control, emitter)?;
+    let output = truncate_output(&format_terminal_output(
+        &run.stdout,
+        &run.stderr,
+        run.cancelled,
+        run.timed_out,
+    ));
+    let code = run.status.and_then(|status| status.code()).unwrap_or(-1);
+    let ok = run.status.is_some_and(|status| status.success()) && !run.cancelled && !run.timed_out;
+    let summary = if run.cancelled {
+        format!("terminal {display}, cancelled")
+    } else if run.timed_out {
+        format!("terminal {display}, FAILED")
+    } else {
+        format!("terminal {display}, exit {code}")
+    };
+    Ok(ToolOutcome {
+        ok,
+        summary,
+        output,
+    })
+}
+
+fn shell_command(command: &str) -> Command {
+    match shell() {
+        Shell::PowerShell(shell) => {
+            let mut process = Command::new(shell);
+            process.args(["-NoLogo", "-NoProfile", "-Command", command]);
+            process
+        }
+        Shell::Posix(shell) => {
+            let mut process = Command::new(shell);
+            process.args(["-c", command]);
+            process
+        }
+    }
+}
+
+struct TerminalRun {
+    status: Option<ExitStatus>,
+    cancelled: bool,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn run_terminal(
+    child: &mut Child,
+    control: &StreamControl,
+    emitter: &mut dyn Emitter,
+) -> Result<TerminalRun, String> {
+    let (sender, receiver) = mpsc::channel();
+    let stdout_reader = spawn_reader(child.stdout.take(), OutputStream::Stdout, sender.clone());
+    let stderr_reader = spawn_reader(child.stderr.take(), OutputStream::Stderr, sender);
     let start = Instant::now();
     let mut timed_out = false;
     let mut cancelled = false;
-    let status = loop {
-        if control.is_cancelled() {
-            cancelled = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() >= TERMINAL_TIMEOUT {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Err(error) => {
+    let mut status = None;
+    let mut disconnected = false;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut stdout_decoder = Utf8Decoder::default();
+    let mut stderr_decoder = Utf8Decoder::default();
+    loop {
+        if !cancelled && !timed_out {
+            if control.is_cancelled() {
+                cancelled = true;
                 let _ = child.kill();
-                return failure(
-                    "terminal",
-                    &display,
-                    format!("cannot wait for shell: {error}"),
-                );
+                let _ = child.wait();
+            } else if status.is_none() && start.elapsed() >= TERMINAL_TIMEOUT {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+            } else if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(code)) => status = Some(code),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("cannot wait for shell: {error}"));
+                    }
+                }
             }
         }
-    };
-    let stdout = join_reader(stdout);
-    let stderr = join_reader(stderr);
-    let mut output = String::from_utf8_lossy(&stdout).to_string();
+        loop {
+            match receiver.try_recv() {
+                Ok(chunk) => {
+                    let (bytes, decoder, stream) = match chunk.stream {
+                        OutputStream::Stdout => {
+                            (&mut stdout_bytes, &mut stdout_decoder, OutputStream::Stdout)
+                        }
+                        OutputStream::Stderr => {
+                            (&mut stderr_bytes, &mut stderr_decoder, OutputStream::Stderr)
+                        }
+                    };
+                    bytes.extend_from_slice(&chunk.bytes);
+                    let text = decoder.push(&chunk.bytes);
+                    if !text.is_empty() {
+                        emit_child_output(child, emitter, stream, &text)?;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let process_done = status.is_some() || cancelled || timed_out;
+        if process_done && disconnected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tail = stdout_decoder.finish();
+    if !tail.is_empty() {
+        emit_child_output(child, emitter, OutputStream::Stdout, &tail)?;
+    }
+    let tail = stderr_decoder.finish();
+    if !tail.is_empty() {
+        emit_child_output(child, emitter, OutputStream::Stderr, &tail)?;
+    }
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
+    Ok(TerminalRun {
+        status,
+        cancelled,
+        timed_out,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+fn emit_child_output(
+    child: &mut Child,
+    emitter: &mut dyn Emitter,
+    stream: OutputStream,
+    text: &str,
+) -> Result<(), String> {
+    if let Err(error) = emitter.tool_output(stream, text) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn format_terminal_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    cancelled: bool,
+    timed_out: bool,
+) -> String {
+    let mut output = String::from_utf8_lossy(stdout).to_string();
     if !stderr.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
         output.push_str("[stderr]\n");
-        output.push_str(&String::from_utf8_lossy(&stderr));
+        output.push_str(&String::from_utf8_lossy(stderr));
     }
     if cancelled {
         output.push_str("\n[cancelled]");
@@ -859,53 +1026,42 @@ fn terminal(args: &Value, control: &StreamControl) -> ToolOutcome {
     if timed_out {
         output.push_str("\n[timed out]");
     }
-    let output = truncate_output(&output);
-    let code = status.and_then(|status| status.code()).unwrap_or(-1);
-    let ok = status.is_some_and(|status| status.success()) && !cancelled && !timed_out;
-    let summary = if cancelled {
-        format!("terminal {display}, cancelled")
-    } else if timed_out {
-        format!("terminal {display}, FAILED")
-    } else {
-        format!("terminal {display}, exit {code}")
-    };
-    ToolOutcome {
-        ok,
-        summary,
-        output,
-    }
+    output
 }
 
-fn spawn_reader<R: Read + Send + 'static>(reader: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+fn spawn_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+    stream: OutputStream,
+    sender: Sender<OutputChunk>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut collected = Vec::new();
         let Some(mut reader) = reader else {
-            return collected;
+            return;
         };
-        let mut buffer = [0_u8; 8192];
+        let mut buffer = [0_u8; 4096];
+        let mut sent = 0_usize;
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    if collected.len() < MAX_OUTPUT_BYTES {
-                        let take = (MAX_OUTPUT_BYTES - collected.len()).min(read);
-                        collected.extend_from_slice(&buffer[..take]);
+                    if sent >= MAX_OUTPUT_BYTES {
+                        continue;
+                    }
+                    let take = (MAX_OUTPUT_BYTES - sent).min(read);
+                    sent += take;
+                    if sender
+                        .send(OutputChunk {
+                            stream,
+                            bytes: buffer[..take].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             }
         }
-        collected
     })
-}
-
-fn join_reader(reader: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match reader.join() {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("rin: output reader panicked: {error:?}");
-            Vec::new()
-        }
-    }
 }
 
 fn truncate_output(output: &str) -> String {
@@ -921,8 +1077,98 @@ fn truncate_output(output: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{call_summary, format_question, only_keep_changed};
+    use super::{
+        Decision, Emitter, Utf8Decoder, call_summary, format_question, only_keep_changed, terminal,
+    };
+    use crate::agent::StreamControl;
+    use rin_core::{DeltaKind, OutputStream};
     use serde_json::json;
+
+    #[derive(Default)]
+    struct RecordingEmitter {
+        chunks: Vec<(OutputStream, String)>,
+    }
+
+    impl Emitter for RecordingEmitter {
+        fn delta(&mut self, _kind: DeltaKind, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn tool_call(
+            &mut self,
+            _name: &str,
+            _summary: &str,
+            _arguments: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn tool_result(
+            &mut self,
+            _name: &str,
+            _ok: bool,
+            _summary: &str,
+            _output: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn tool_output(&mut self, stream: OutputStream, text: &str) -> Result<(), String> {
+            self.chunks.push((stream, text.to_string()));
+            Ok(())
+        }
+
+        fn question(&mut self, _body: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn queue(&mut self, _content: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn confirm(&mut self, _title: &str, _detail: &str) -> Result<Decision, String> {
+            Ok(Decision::Deny)
+        }
+    }
+
+    #[test]
+    fn decodes_utf8_across_chunks() {
+        let mut decoder = Utf8Decoder::default();
+        let bytes = "\u{4e2d}".as_bytes();
+        assert_eq!(decoder.push(&bytes[..1]), "");
+        assert_eq!(decoder.push(&bytes[1..]), "\u{4e2d}");
+    }
+
+    #[test]
+    fn streams_terminal_stdout_and_stderr() {
+        #[cfg(windows)]
+        let command = "Write-Output out; [Console]::Error.WriteLine('err')";
+        #[cfg(not(windows))]
+        let command = "printf out; printf err >&2";
+        let mut emitter = RecordingEmitter::default();
+        let control = StreamControl::new();
+        let outcome = terminal(&json!({ "command": command }), &control, &mut emitter)
+            .expect("runs the terminal");
+        assert!(outcome.ok);
+        assert!(outcome.summary.contains("exit 0"));
+        let stdout: String = emitter
+            .chunks
+            .iter()
+            .filter(|(stream, _)| *stream == OutputStream::Stdout)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let stderr: String = emitter
+            .chunks
+            .iter()
+            .filter(|(stream, _)| *stream == OutputStream::Stderr)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(stdout.trim(), "out");
+        assert_eq!(stderr.trim(), "err");
+        assert!(outcome.output.contains("out"));
+        assert!(outcome.output.contains("[stderr]"));
+        assert!(outcome.output.contains("err"));
+    }
 
     #[test]
     fn formats_questions_and_recommendations() {

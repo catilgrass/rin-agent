@@ -132,6 +132,106 @@ pub fn preview(body: &str, end: PreviewEnd, max_lines: usize, max_chars: usize) 
     }
 }
 
+/// Kind of one highlighted token in a shell command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTokenKind {
+    /// Executable or command word.
+    Command,
+    /// Option flag starting with `-`.
+    Flag,
+    /// Quoted string argument.
+    String,
+    /// Shell control operator such as `|`, `&&` or `>`.
+    Operator,
+}
+
+/// One highlighted UTF-8 byte range of a shell command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandToken {
+    /// Byte range inside the command text.
+    pub range: Range<usize>,
+    /// How the range is highlighted.
+    pub kind: CommandTokenKind,
+}
+
+/// Splits a shell command into highlighted tokens.
+///
+/// Plain words and whitespace are omitted so the renderer keeps its default text style.
+pub fn highlight_command(command: &str) -> Vec<CommandToken> {
+    let chars: Vec<(usize, char)> = command.char_indices().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    let mut first_word = true;
+    while index < chars.len() {
+        let (start, ch) = chars[index];
+        if ch.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            index += 1;
+            while index < chars.len() && chars[index].1 != quote {
+                index += 1;
+            }
+            if index < chars.len() {
+                index += 1;
+            }
+            let end = chars
+                .get(index)
+                .map_or(command.len(), |(offset, _)| *offset);
+            tokens.push(CommandToken {
+                range: start..end,
+                kind: CommandTokenKind::String,
+            });
+            continue;
+        }
+        if matches!(ch, '|' | '&' | ';' | '<' | '>') {
+            index += 1;
+            while index < chars.len() && matches!(chars[index].1, '|' | '&' | ';' | '<' | '>') {
+                index += 1;
+            }
+            let end = chars
+                .get(index)
+                .map_or(command.len(), |(offset, _)| *offset);
+            tokens.push(CommandToken {
+                range: start..end,
+                kind: CommandTokenKind::Operator,
+            });
+            continue;
+        }
+        index += 1;
+        while index < chars.len() {
+            let current = chars[index].1;
+            if current.is_whitespace()
+                || matches!(current, '\'' | '"' | '|' | '&' | ';' | '<' | '>')
+            {
+                break;
+            }
+            index += 1;
+        }
+        let end = chars
+            .get(index)
+            .map_or(command.len(), |(offset, _)| *offset);
+        let word = &command[start..end];
+        let kind = if word.starts_with('-') && word.len() > 1 {
+            Some(CommandTokenKind::Flag)
+        } else if first_word && !word.contains('=') {
+            first_word = false;
+            Some(CommandTokenKind::Command)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            tokens.push(CommandToken {
+                range: start..end,
+                kind,
+            });
+        }
+    }
+    tokens
+}
+
 /// Splits a tool body into its summary line and the foldable output below it.
 pub fn split_tool_body(body: &str) -> (&str, &str) {
     body.split_once('\n').map_or_else(
@@ -226,9 +326,9 @@ fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind, answer_lines,
-        parse_questions, preview, queue_tokens, split_tool_body, split_tool_call,
-        split_tool_result,
+        CommandTokenKind, PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind,
+        answer_lines, highlight_command, parse_questions, preview, queue_tokens, split_tool_body,
+        split_tool_call, split_tool_result,
     };
 
     #[test]
@@ -245,6 +345,26 @@ mod tests {
         assert_eq!(preview("abcdef", PreviewEnd::Head, 2, 4), "abcd...");
         assert_eq!(preview("abcdef", PreviewEnd::Tail, 2, 4), "...cdef");
         assert_eq!(preview("   \n\n", PreviewEnd::Head, 3, 10), "");
+    }
+
+    #[test]
+    fn highlights_command_words_flags_strings_and_operators() {
+        let command = "cargo test --features \"gui mode\" | tee out";
+        let tokens = highlight_command(command);
+        let parts: Vec<(&str, CommandTokenKind)> = tokens
+            .iter()
+            .map(|token| (&command[token.range.clone()], token.kind))
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                ("cargo", CommandTokenKind::Command),
+                ("--features", CommandTokenKind::Flag),
+                ("\"gui mode\"", CommandTokenKind::String),
+                ("|", CommandTokenKind::Operator),
+            ]
+        );
+        assert_eq!(highlight_command("   \n  "), Vec::new());
     }
 
     #[test]

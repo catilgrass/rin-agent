@@ -30,8 +30,8 @@ pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
     DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode,
-    PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
-    ToolResultEvent, Welcome, read_message, write_message,
+    OutputStream, PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop,
+    ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 pub use queue::{LeadSegment, has_segment, take_lead};
 pub use request::{ChatMessage, ChatRole, build_chat_messages};
