@@ -41,6 +41,7 @@ icon_set!("regular";
     folder_open => "folder-open",
     folder_simple => "folder-simple",
     gear_six => "gear-six",
+    git_fork => "git-fork",
     globe => "globe",
     hand_palm => "hand-palm",
     image => "image",

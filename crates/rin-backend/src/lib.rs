@@ -5,9 +5,12 @@
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
 
+mod agent;
 mod config;
+mod index;
 mod provider;
 mod server;
+mod tools;
 
 use std::io;
 use std::net::IpAddr;

@@ -88,6 +88,8 @@ pub enum ElementKind {
     System,
     /// Skill index.
     Skills,
+    /// Tool list of reachable MCP servers.
+    Mcp,
     /// User message from the input queue.
     User,
     /// Assistant reply.
@@ -111,6 +113,7 @@ impl ElementKind {
         match self {
             Self::System => "system",
             Self::Skills => "skills",
+            Self::Mcp => "mcp",
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Thinking => "thinking",
@@ -127,6 +130,7 @@ impl ElementKind {
         match value {
             "system" => Some(Self::System),
             "skills" => Some(Self::Skills),
+            "mcp" => Some(Self::Mcp),
             "user" => Some(Self::User),
             "assistant" => Some(Self::Assistant),
             "thinking" => Some(Self::Thinking),
@@ -611,6 +615,13 @@ First one.
         let parsed = Session::parse(&text).expect("parses");
         assert_eq!(parsed.front, front);
         assert!(parsed.render().contains("custom: kept"));
+    }
+
+    #[test]
+    fn accepts_the_mcp_kind() {
+        let session =
+            Session::parse("<!-- rin:mcp -->\n\n- `tool`: description\n").expect("parses");
+        assert_eq!(session.elements[0].kind, ElementKind::Mcp);
     }
 
     #[test]

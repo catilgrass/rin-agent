@@ -2,7 +2,7 @@
 
 ## Introduction
 
-The Rin backend service: accepts frontend connections over the loopback protocol and serves model conversations.
+The Rin backend service: accepts frontend connections over the loopback protocol and serves model conversations with streamed tool calls, blocking confirmations and questions, background project indexing and MCP tool calls.
 
 ## Boundary
 

@@ -23,6 +23,7 @@ arg-picker = "0.4"
 async-channel = "2"
 getrandom = "0.4"
 gpui = "0.3.0"
+notify = "6"
 gpui_platform = "0.3.0"
 gpui-component = "1.1.0"
 postcard = { version = "1", features = ["use-std"] }

@@ -1,15 +1,20 @@
-//! Demo values shown until usage and memory are wired to live data.
+//! Context usage estimation for the top bar ring and its popover.
 
-/// One slice of the context usage breakdown.
+use rin_core::{ElementKind, Session};
+
+/// Token budget assumed for one context window.
+pub const CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+
+/// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageKind {
-    /// System prompt.
+    /// System prompts and MCP tool listings.
     System,
     /// Skill index.
     Skills,
-    /// User elements.
+    /// User messages and answers.
     User,
-    /// Assistant elements.
+    /// Assistant replies and questions.
     Assistant,
     /// Thinking elements.
     Thinking,
@@ -17,62 +22,105 @@ pub enum UsageKind {
     Tools,
 }
 
-/// One usage slice shown in the usage popover.
+impl UsageKind {
+    const ALL: [Self; 6] = [
+        Self::System,
+        Self::Skills,
+        Self::User,
+        Self::Assistant,
+        Self::Thinking,
+        Self::Tools,
+    ];
+
+    /// Display name of the slice.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Skills => "Skills",
+            Self::User => "User",
+            Self::Assistant => "Assistant",
+            Self::Thinking => "Thinking",
+            Self::Tools => "Tools",
+        }
+    }
+
+    /// Slice color as `0xRRGGBB`.
+    #[must_use]
+    pub const fn color(self) -> u32 {
+        match self {
+            Self::System => 0x7f_8ea3,
+            Self::Skills => 0xb4_8ead,
+            Self::User => 0x85_c08b,
+            Self::Assistant => 0x6e_a0ec,
+            Self::Thinking => 0x8d_99ab,
+            Self::Tools => 0xd0_a26e,
+        }
+    }
+}
+
+/// One computed usage slice shown in the usage popover.
 #[derive(Debug, Clone, Copy)]
 pub struct UsageSlice {
+    /// Slice grouping.
     pub kind: UsageKind,
-    pub name: &'static str,
+    /// Estimated tokens in this group.
+    pub tokens: u64,
+    /// Share of the context window, rounded and capped at 100.
     pub percent: u8,
-    pub color: u32,
 }
 
-/// Context usage breakdown shown in the top bar and its popover.
-pub const USAGE: [UsageSlice; 6] = [
-    UsageSlice {
-        kind: UsageKind::System,
-        name: "System",
-        percent: 8,
-        color: 0x7f_8ea3,
-    },
-    UsageSlice {
-        kind: UsageKind::Skills,
-        name: "Skills",
-        percent: 3,
-        color: 0xb4_8ead,
-    },
-    UsageSlice {
-        kind: UsageKind::User,
-        name: "User",
-        percent: 17,
-        color: 0x85_c08b,
-    },
-    UsageSlice {
-        kind: UsageKind::Assistant,
-        name: "Assistant",
-        percent: 15,
-        color: 0x6e_a0ec,
-    },
-    UsageSlice {
-        kind: UsageKind::Thinking,
-        name: "Thinking",
-        percent: 4,
-        color: 0x8d_99ab,
-    },
-    UsageSlice {
-        kind: UsageKind::Tools,
-        name: "Tools",
-        percent: 9,
-        color: 0xd0_a26e,
-    },
-];
-
-/// Percent of the context window currently in use.
-pub fn usage_total() -> u8 {
-    USAGE.iter().map(|slice| slice.percent).sum()
+/// Estimates tokens from text: four ASCII bytes or one non-ASCII character per token.
+#[must_use]
+pub fn estimate_tokens(text: &str) -> u64 {
+    let ascii = u64::try_from(text.bytes().filter(u8::is_ascii).count()).unwrap_or(u64::MAX);
+    let other = u64::try_from(text.chars().filter(|ch| !ch.is_ascii()).count()).unwrap_or(u64::MAX);
+    ascii.saturating_add(3) / 4 + other
 }
 
-/// Indexed file count shown beside the project chip.
-pub const INDEX_COUNT: &str = "128";
+/// Computes the usage breakdown of one session.
+#[must_use]
+pub fn usage_slices(session: &Session) -> [UsageSlice; 6] {
+    let mut tokens = [0_u64; 6];
+    for element in &session.elements {
+        let index = match element.kind {
+            ElementKind::System | ElementKind::Mcp => 0,
+            ElementKind::Skills => 1,
+            ElementKind::User | ElementKind::Answer => 2,
+            ElementKind::Assistant | ElementKind::Question => 3,
+            ElementKind::Thinking => 4,
+            ElementKind::ToolCall | ElementKind::ToolResult => 5,
+        };
+        tokens[index] = tokens[index].saturating_add(estimate_tokens(&element.body));
+    }
+    UsageKind::ALL.map(|kind| {
+        let index = match kind {
+            UsageKind::System => 0,
+            UsageKind::Skills => 1,
+            UsageKind::User => 2,
+            UsageKind::Assistant => 3,
+            UsageKind::Thinking => 4,
+            UsageKind::Tools => 5,
+        };
+        let count = tokens[index];
+        let percent = count
+            .saturating_mul(100)
+            .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
+            / CONTEXT_WINDOW_TOKENS;
+        UsageSlice {
+            kind,
+            tokens: count,
+            percent: u8::try_from(percent.min(100)).unwrap_or(100),
+        }
+    })
+}
+
+/// Total estimated context usage in percent, capped at 100.
+#[must_use]
+pub fn usage_percent(slices: &[UsageSlice]) -> u8 {
+    let total: u32 = slices.iter().map(|slice| u32::from(slice.percent)).sum();
+    u8::try_from(total.min(100)).unwrap_or(100)
+}
 
 /// Request-only memory note shown after the context stream.
 pub const MEMORY: &str = "Related memory: `span_end` failures usually come from CRLF line endings that are not counted in the length.";

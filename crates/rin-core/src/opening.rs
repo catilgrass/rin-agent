@@ -1,4 +1,4 @@
-//! Opening context loading from global and project `AGENTS.md` files and skill indexes.
+//! Opening context loading from global and project `AGENTS.md` files, skill indexes and MCP tools.
 
 use std::fs;
 use std::io;
@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::directories::is_ssh_directory;
 use crate::document::{Element, ElementKind};
+use crate::mcp;
 
 /// File name of a skill entry inside a skill folder.
 const SKILL_FILE: &str = "SKILL.md";
@@ -23,29 +24,49 @@ struct SkillFrontMatter {
 
 /// Builds opening system elements from global files and associated projects.
 ///
-/// Global `~/.agents/AGENTS.md` and its skill index come first, then each local
-/// project's `AGENTS.md` and skill index in association order. SSH addresses are
-/// skipped. Missing or blank files are skipped, and `AGENTS.md` and the skill
-/// index each become their own element.
+/// Order follows the opening layout: global `AGENTS.md`, project `AGENTS.md`
+/// files, the global skill index, project skill indexes, then the tools of
+/// reachable MCP servers. SSH addresses are skipped. Missing or blank files and
+/// failed MCP connections produce no element.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when an existing file or directory cannot be read.
 pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec<Element>> {
     let mut elements = Vec::new();
-    if let Some(home) = home {
-        if let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))? {
-            elements.push(Element::new(ElementKind::System, None, body));
-        }
-        if let Some(index) = skill_index(&home.join(".agents").join("skills"))? {
-            elements.push(Element::new(ElementKind::Skills, None, index));
-        }
+    if let Some(home) = home
+        && let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))?
+    {
+        elements.push(Element::new(ElementKind::System, None, body));
     }
     for project in projects {
         if is_ssh_directory(project) {
             continue;
         }
-        elements.extend(build_project_opening(Path::new(project))?);
+        if let Some(body) = read_optional(&Path::new(project).join("AGENTS.md"))? {
+            elements.push(Element::new(ElementKind::System, None, body));
+        }
+    }
+    if let Some(home) = home
+        && let Some(index) = skill_index(&home.join(".agents").join("skills"))?
+    {
+        elements.push(Element::new(ElementKind::Skills, None, index));
+    }
+    for project in projects {
+        if is_ssh_directory(project) {
+            continue;
+        }
+        if let Some(index) = skill_index(&Path::new(project).join(".agents").join("skills"))? {
+            elements.push(Element::new(ElementKind::Skills, None, index));
+        }
+    }
+    let bindings = mcp::bindings(projects, home);
+    if !bindings.is_empty() {
+        elements.push(Element::new(
+            ElementKind::Mcp,
+            None,
+            mcp::listing(&bindings),
+        ));
     }
     Ok(elements)
 }
@@ -205,22 +226,26 @@ mod tests {
     }
 
     #[test]
-    fn indexes_global_and_project_skills_in_order() {
+    fn orders_agents_before_skills() {
         let root = tempdir().expect("temp dir");
         let home = root.path().join("home");
         let project = root.path().join("project");
         fs::create_dir_all(home.join(".agents")).expect("home dirs");
         fs::create_dir_all(&project).expect("project dir");
+        fs::write(home.join(".agents").join("AGENTS.md"), "global rules\n").expect("write");
+        fs::write(project.join("AGENTS.md"), "project rules\n").expect("write");
         write_skill(&home, "beta", "Global beta skill");
         write_skill(&project, "alpha", "Project alpha skill");
 
         let elements =
             build_opening(&[project.display().to_string()], Some(&home)).expect("opening");
-        assert_eq!(elements.len(), 2);
-        assert_eq!(elements[0].kind, ElementKind::Skills);
-        assert!(elements[0].body.contains("`beta`: Global beta skill"));
-        assert_eq!(elements[1].kind, ElementKind::Skills);
-        assert!(elements[1].body.contains("`alpha`: Project alpha skill"));
+        assert_eq!(elements.len(), 4);
+        assert_eq!(elements[0].kind, ElementKind::System);
+        assert_eq!(elements[1].kind, ElementKind::System);
+        assert_eq!(elements[2].kind, ElementKind::Skills);
+        assert!(elements[2].body.contains("`beta`: Global beta skill"));
+        assert_eq!(elements[3].kind, ElementKind::Skills);
+        assert!(elements[3].body.contains("`alpha`: Project alpha skill"));
     }
 
     #[test]

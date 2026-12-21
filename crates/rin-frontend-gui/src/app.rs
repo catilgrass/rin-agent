@@ -20,11 +20,12 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use rin_core::{
-    ChatMessage, ChatRequest, ChatRole, DeltaKind, Element, ElementKind, FrontMatter, InputLock,
-    Message, Permission, Session, SessionFile, SessionNode, Stop, add_pinned_directory,
-    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
-    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
-    rename_session, save_pinned_directories, sessions_dir, take_lead, write_message,
+    ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
+    ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
+    SessionFile, SessionNode, Stop, add_pinned_directory, build_chat_messages, build_opening,
+    build_project_opening, delete_session, has_segment, home_dir, is_ssh_directory, list_sessions,
+    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
+    sessions_dir, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -50,6 +51,10 @@ const TITLE_SYSTEM_PROMPT: &str = "You name chat sessions. Reply with a short pl
 const TITLE_MAX_CHARS: usize = 48;
 /// Longest conversation excerpt sent with a title request.
 const TITLE_EXCERPT_CHARS: usize = 4000;
+/// System prompt used to compact a conversation into a handoff summary.
+const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words.";
+/// Longest transcript sent with one compaction request.
+const COMPACT_MAX_CHARS: usize = 160_000;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -75,6 +80,13 @@ struct ElementEditor {
     target: EditTarget,
     input: Entity<TextareaState>,
     _subscription: Subscription,
+}
+
+/// Which context block the delete popup targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeleteTarget {
+    Element(usize),
+    Memory,
 }
 
 /// Which inline sessions-sheet form is open.
@@ -127,6 +139,29 @@ struct TitleStream {
     session: PathBuf,
     buffer: String,
     stop_stream: TcpStream,
+}
+
+/// Active compaction stream producing a summary for a forked session.
+struct CompactStream {
+    id: u32,
+    stop_stream: TcpStream,
+    buffer: String,
+    continue_after: bool,
+}
+
+/// Blocking confirmation request waiting for a reply.
+struct PendingConfirm {
+    stream_id: u32,
+    id: u32,
+    title: String,
+    detail: String,
+}
+
+/// Question waiting for an answer before play continues.
+struct PendingQuestion {
+    element: usize,
+    others: Vec<(usize, Entity<TextareaState>)>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Value dragged from a pinned directory row onto the context.
@@ -317,11 +352,7 @@ fn new_session_document(name: &str) -> Result<Session, String> {
 }
 
 fn ensure_loaded_opening(session: &mut Session) {
-    if session
-        .elements
-        .iter()
-        .any(|element| matches!(element.kind, ElementKind::System | ElementKind::Skills))
-    {
+    if !session.elements.is_empty() {
         return;
     }
     let home = home_dir();
@@ -337,6 +368,7 @@ pub struct RinView {
     session_tree: Vec<SessionNode>,
     pinned_dirs: Vec<String>,
     sheet_form: Option<SheetForm>,
+    delete_confirm: Option<DeleteTarget>,
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
@@ -346,6 +378,10 @@ pub struct RinView {
     stick: bool,
     live: Option<LiveStream>,
     title_stream: Option<TitleStream>,
+    compact_stream: Option<CompactStream>,
+    pending_confirm: Option<PendingConfirm>,
+    pending_question: Option<PendingQuestion>,
+    resume: bool,
     next_stream_id: u32,
     error: Option<String>,
     host: IpAddr,
@@ -412,12 +448,13 @@ impl RinView {
                 cx.notify();
             }
         });
-        Self {
+        let view = Self {
             session: startup.session,
             current_session: startup.path,
             session_tree: startup.tree,
             pinned_dirs,
             sheet_form: None,
+            delete_confirm: None,
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
@@ -427,6 +464,10 @@ impl RinView {
             stick: true,
             live: None,
             title_stream: None,
+            compact_stream: None,
+            pending_confirm: None,
+            pending_question: None,
+            resume: false,
             next_stream_id: 1,
             error: startup.error.or(pinned_error),
             host,
@@ -442,7 +483,9 @@ impl RinView {
             focus,
             markdown: theme::markdown_style(1.),
             _subscriptions: vec![subscription, threshold_subscription, quit_subscription],
-        }
+        };
+        view.request_reindex();
+        view
     }
 
     fn on_input_event(
@@ -493,13 +536,26 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let key = event.keystroke.key.to_lowercase();
+        if self.delete_confirm.is_some() {
+            if key == "enter" {
+                cx.stop_propagation();
+                self.confirm_delete(window, cx);
+                return;
+            }
+            if key == "escape" {
+                cx.stop_propagation();
+                self.cancel_delete(window, cx);
+                return;
+            }
+        }
         if event.keystroke.modifiers.modified()
             || self.overlay != Overlay::Sessions
             || self.sheet_form.is_some()
         {
             return;
         }
-        match event.keystroke.key.to_lowercase().as_str() {
+        match key.as_str() {
             "f2" if !self.multi_select => {
                 if let Some(path) = self.current_session.clone() {
                     self.start_rename(path, window, cx);
@@ -520,6 +576,58 @@ impl RinView {
             }
             _ => {}
         }
+    }
+
+    fn on_request_delete(
+        &mut self,
+        target: DeleteTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.is_some() {
+            return;
+        }
+        self.commit_edit(cx);
+        self.delete_confirm = Some(target);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.delete_confirm.take().is_some() {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.delete_confirm.take() else {
+            return;
+        };
+        match target {
+            DeleteTarget::Element(index) => {
+                if index < self.session.elements.len() {
+                    self.session.elements.remove(index);
+                    self.expanded.clear();
+                    if self
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|pending| index <= pending.element)
+                    {
+                        self.pending_question = None;
+                        self.selected_options.clear();
+                    }
+                    self.save_current_session(cx);
+                }
+            }
+            DeleteTarget::Memory => self.memory.clear(),
+        }
+        self.editing = None;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
     }
 
     fn on_cycle_lock(
@@ -544,13 +652,33 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         self.toggle_play(window, cx);
+        self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
     fn on_select_option(&mut self, key: OptionKey, cx: &mut Context<'_, Self>) {
         let (element, question, _) = key;
-        self.selected_options
-            .retain(|&(row, q, _)| row != element || q != question);
-        self.selected_options.insert(key);
+        let multiple = self
+            .session
+            .elements
+            .get(element)
+            .and_then(|element| {
+                content::parse_questions(&element.body)
+                    .get(question)
+                    .cloned()
+            })
+            .is_some_and(|question| question.multiple);
+        if multiple {
+            if !self.selected_options.remove(&key) {
+                self.selected_options.insert(key);
+            }
+        } else {
+            let was_selected = self.selected_options.contains(&key);
+            self.selected_options
+                .retain(|&(row, q, _)| row != element || q != question);
+            if !was_selected {
+                self.selected_options.insert(key);
+            }
+        }
         cx.notify();
     }
 
@@ -655,6 +783,10 @@ impl RinView {
             self.stop_stream(cx);
         }
         self.cancel_title_stream();
+        self.cancel_compact_stream();
+        self.pending_question = None;
+        self.pending_confirm = None;
+        self.resume = false;
         self.persist_session(cx, true);
         let mut session = match Session::load(&path) {
             Ok(session) => session,
@@ -677,12 +809,17 @@ impl RinView {
         self.editing = None;
         self.expanded.clear();
         self.selected_options.clear();
+        self.pending_question = None;
+        self.pending_confirm = None;
+        self.resume = false;
         self.sheet_form = None;
+        self.delete_confirm = None;
         self.multi_select = false;
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
         self.scroll.scroll_to_bottom();
+        self.request_reindex();
         cx.on_next_frame(window, |this, _window, cx| {
             if this.stick {
                 this.scroll.scroll_to_bottom();
@@ -710,6 +847,7 @@ impl RinView {
             self.session.front.projects.push(path.to_string());
             self.insert_project_opening(path, cx);
             self.save_current_session(cx);
+            self.request_reindex();
         }
         self.overlay = Overlay::None;
         self.sheet_form = None;
@@ -733,14 +871,31 @@ impl RinView {
             return;
         }
         self.commit_edit(cx);
-        let index = self
+        let mut system_index = self
             .session
             .elements
             .iter()
-            .take_while(|element| matches!(element.kind, ElementKind::System | ElementKind::Skills))
+            .take_while(|element| element.kind == ElementKind::System)
             .count();
-        for (offset, element) in elements.into_iter().enumerate() {
-            self.session.elements.insert(index + offset, element);
+        let mut skill_index = self
+            .session
+            .elements
+            .iter()
+            .position(|element| !matches!(element.kind, ElementKind::System | ElementKind::Skills))
+            .unwrap_or(self.session.elements.len());
+        for element in elements {
+            match element.kind {
+                ElementKind::System => {
+                    self.session.elements.insert(system_index, element);
+                    system_index += 1;
+                    skill_index += 1;
+                }
+                ElementKind::Skills => {
+                    self.session.elements.insert(skill_index, element);
+                    skill_index += 1;
+                }
+                _ => {}
+            }
         }
         self.expanded.clear();
         self.selected_options.clear();
@@ -771,6 +926,7 @@ impl RinView {
         self.expanded.clear();
         self.selected_options.clear();
         self.save_current_session(cx);
+        self.request_reindex();
         cx.notify();
     }
 
@@ -896,6 +1052,7 @@ impl RinView {
             self.stop_stream(cx);
         }
         self.cancel_title_stream();
+        self.cancel_compact_stream();
         self.persist_session(cx, true);
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
@@ -907,11 +1064,16 @@ impl RinView {
         self.editing = None;
         self.expanded.clear();
         self.selected_options.clear();
+        self.pending_question = None;
+        self.pending_confirm = None;
+        self.resume = false;
         self.sheet_form = None;
+        self.delete_confirm = None;
         self.overlay = Overlay::None;
         self.multi_select = false;
         self.checked_sessions.clear();
         self.refresh_sessions(cx);
+        self.request_reindex();
         self.stick = true;
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -1082,6 +1244,7 @@ impl RinView {
                 self.stop_stream(cx);
             }
             self.cancel_title_stream();
+            self.cancel_compact_stream();
         }
         let mut error_message = None;
         let mut removed_current = false;
@@ -1107,6 +1270,9 @@ impl RinView {
             self.editing = None;
             self.expanded.clear();
             self.selected_options.clear();
+            self.pending_question = None;
+            self.pending_confirm = None;
+            self.resume = false;
             self.live = None;
             self.refresh_sessions(cx);
             if let Some(next) = first_session_path(&self.session_tree) {
@@ -1245,54 +1411,119 @@ impl RinView {
     }
 
     fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.compact_stream.is_some() {
+            self.cancel_compact_stream();
+            return;
+        }
         if self.live.is_some() {
-            self.stop_stream(cx);
+            if self.pending_confirm.is_some() {
+                self.reply_confirm(true, cx);
+            } else {
+                self.stop_stream(cx);
+            }
+            return;
+        }
+        if self.pending_question.is_some() {
+            let Some(answer) = self.answer_text(cx) else {
+                return;
+            };
+            self.commit_edit(cx);
+            self.error = None;
+            let round = self
+                .pending_question
+                .as_ref()
+                .and_then(|pending| self.session.elements.get(pending.element))
+                .and_then(|element| element.round)
+                .unwrap_or_else(|| self.session.next_round());
+            let mut messages = build_chat_messages(&self.session);
+            messages.push(ChatMessage {
+                role: ChatRole::User,
+                text: answer.clone(),
+            });
+            let queue = self.input.read(cx).value().to_string();
+            if self.send_chat(messages, round, queue, window, cx) {
+                self.session.push(ElementKind::Answer, Some(round), answer);
+                self.pending_question = None;
+                self.selected_options.clear();
+                self.save_current_session(cx);
+            }
             return;
         }
         let queue = self.input.read(cx).value().to_string();
         let Some((segment, rest)) = take_lead(&queue) else {
+            if self.resume && self.conversation_len() > 0 {
+                self.commit_edit(cx);
+                self.error = None;
+                let round = self
+                    .session
+                    .elements
+                    .iter()
+                    .filter_map(|element| element.round)
+                    .max()
+                    .unwrap_or(1);
+                let messages = build_chat_messages(&self.session);
+                if self.send_chat(messages, round, queue, window, cx) {
+                    self.save_current_session(cx);
+                }
+            }
             return;
         };
         self.commit_edit(cx);
         self.error = None;
-        let mut stream = match client::connect(self.host, self.port) {
-            Ok(stream) => stream,
-            Err(message) => {
-                self.show_error(message, cx);
-                return;
-            }
-        };
-        let stream_id = self.next_stream_id;
-        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        let round = self.session.next_round();
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage {
             role: ChatRole::User,
             text: segment.text.clone(),
         });
+        if self.send_chat(messages, round, rest.clone(), window, cx) {
+            self.session.input.clone_from(&rest);
+            self.session
+                .push(ElementKind::User, Some(round), segment.text);
+            self.input.update(cx, |state, cx| {
+                state.set_value(queue_content(&rest), window, cx);
+            });
+            self.save_current_session(cx);
+        }
+    }
+
+    fn send_chat(
+        &mut self,
+        messages: Vec<ChatMessage>,
+        round: u32,
+        queue: String,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let mut stream = match client::connect(self.host, self.port) {
+            Ok(stream) => stream,
+            Err(message) => {
+                self.show_error(message, cx);
+                return false;
+            }
+        };
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
         let request = Message::Chat(ChatRequest {
             stream_id,
             messages,
             model: None,
+            permission: self.session.front.permission,
+            input_lock: self.session.front.input_lock,
+            projects: self.session.front.projects.clone(),
+            queue,
         });
         if let Err(error) = write_message(&mut stream, &request) {
             self.show_error(format!("Cannot send the chat request: {error}"), cx);
-            return;
+            return false;
         }
         let read_stream = match stream.try_clone() {
             Ok(stream) => stream,
             Err(error) => {
                 self.show_error(format!("Cannot open the backend stream: {error}"), cx);
-                return;
+                return false;
             }
         };
-        let round = self.session.next_round();
-        self.session.input.clone_from(&rest);
-        self.session
-            .push(ElementKind::User, Some(round), segment.text);
-        self.input.update(cx, |state, cx| {
-            state.set_value(queue_content(&rest), window, cx);
-        });
-        self.save_current_session(cx);
         let (sender, receiver) = async_channel::unbounded();
         client::spawn_reader(read_stream, stream_id, sender);
         cx.spawn_in(window, async move |this, cx| {
@@ -1319,16 +1550,85 @@ impl RinView {
             thinking_index: None,
             assistant_index: None,
         });
+        self.pending_confirm = None;
+        self.resume = false;
         if self.stick {
             self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+        true
+    }
+
+    fn answer_text(&self, cx: &App) -> Option<String> {
+        let pending = self.pending_question.as_ref()?;
+        let element = self.session.elements.get(pending.element)?;
+        let questions = content::parse_questions(&element.body);
+        if questions.is_empty() {
+            return None;
+        }
+        let mut answered = false;
+        let mut lines = Vec::with_capacity(questions.len());
+        for (question_index, question) in questions.iter().enumerate() {
+            let mut selected = Vec::new();
+            for (option_index, option) in question.options.iter().enumerate() {
+                if self
+                    .selected_options
+                    .contains(&(pending.element, question_index, option_index))
+                {
+                    let letter = option.text.chars().next().unwrap_or('?');
+                    selected.push(letter.to_string());
+                }
+            }
+            let other = pending
+                .others
+                .iter()
+                .find(|(index, _)| *index == question_index)
+                .map_or_default(|(_, input)| input.read(cx).value().trim().to_string());
+            let mut answer = selected.join(" ");
+            if !other.is_empty() {
+                if !answer.is_empty() {
+                    answer.push_str("; ");
+                }
+                answer.push_str(&other);
+            }
+            if answer.is_empty() {
+                answer = "(no answer)".to_string();
+            } else {
+                answered = true;
+            }
+            lines.push(format!("Question {}: {answer}", question_index + 1));
+        }
+        answered.then(|| lines.join("\n"))
+    }
+
+    fn reply_confirm(&mut self, allow: bool, cx: &mut Context<'_, Self>) {
+        let Some(confirm) = self.pending_confirm.take() else {
+            return;
+        };
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        if live.id != confirm.stream_id {
+            return;
+        }
+        let message = Message::ConfirmReply(ConfirmReply {
+            stream_id: confirm.stream_id,
+            id: confirm.id,
+            allow,
+        });
+        let mut stream = &live.stop_stream;
+        if let Err(error) = write_message(&mut stream, &message) {
+            eprintln!("rin: cannot send confirmation reply: {error}");
         }
         cx.notify();
     }
 
     fn stop_stream(&mut self, cx: &mut Context<'_, Self>) {
+        self.pending_confirm = None;
         let Some(live) = self.live.take() else {
             return;
         };
+        self.resume = true;
         let stop = Message::Stop(Stop { stream_id: live.id });
         let mut stream = &live.stop_stream;
         if let Err(error) = write_message(&mut stream, &stop) {
@@ -1339,6 +1639,36 @@ impl RinView {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    fn request_reindex(&self) {
+        let projects = self.session.front.projects.clone();
+        if projects.is_empty() {
+            return;
+        }
+        let host = self.host;
+        let port = self.port;
+        std::thread::spawn(move || {
+            let mut last_error = None;
+            for _ in 0..10 {
+                match client::connect(host, port) {
+                    Ok(mut stream) => {
+                        let request = Message::Reindex(ReindexRequest { projects });
+                        if let Err(error) = write_message(&mut stream, &request) {
+                            eprintln!("rin: cannot send reindex request: {error}");
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+            if let Some(error) = last_error {
+                eprintln!("rin: cannot reach backend to reindex: {error}");
+            }
+        });
     }
 
     fn on_backend_event(
@@ -1352,41 +1682,250 @@ impl RinView {
                 stream_id,
                 kind,
                 text,
-            } => {
-                let active = self.live.as_ref().is_some_and(|live| live.id == stream_id);
-                if !active || text.is_empty() {
-                    return;
-                }
-                let Some(index) = self.ensure_live_element(kind) else {
-                    return;
-                };
-                if let Some(element) = self.session.elements.get_mut(index) {
-                    element.body.push_str(&text);
-                }
-                if self.stick {
-                    self.scroll.scroll_to_bottom();
-                }
-                cx.notify();
+            } => self.on_live_delta(stream_id, kind, &text, cx),
+            BackendEvent::ToolCall {
+                stream_id,
+                name,
+                summary,
+                arguments,
+            } => self.on_live_tool_call(stream_id, &name, &summary, &arguments, cx),
+            BackendEvent::ToolResult {
+                stream_id,
+                name,
+                ok,
+                summary,
+                output,
+            } => self.on_live_tool_result(stream_id, &name, ok, &summary, &output, cx),
+            BackendEvent::Question { stream_id, body } => {
+                self.on_live_question(stream_id, body, window, cx);
             }
-            BackendEvent::Done { stream_id } => {
-                if self.live.as_ref().is_some_and(|live| live.id == stream_id) {
-                    self.live = None;
-                    self.save_current_session(cx);
-                    if self.stick {
-                        self.scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                    self.maybe_start_title_stream(window, cx);
-                    let next = self.input.read(cx).value();
-                    if take_lead(&next).is_some_and(|(segment, _)| !segment.is_keep) {
-                        self.toggle_play(window, cx);
-                    }
-                }
+            BackendEvent::Queue { stream_id, content } => {
+                self.on_live_queue(stream_id, &content, window, cx);
             }
+            BackendEvent::Confirm {
+                stream_id,
+                id,
+                title,
+                detail,
+            } => self.on_live_confirm(stream_id, id, title, detail, cx),
+            BackendEvent::Done { stream_id } => self.on_live_done(stream_id, window, cx),
             BackendEvent::Error { stream_id, message } => self.fail_stream(stream_id, message, cx),
             BackendEvent::Closed { stream_id, message } => {
                 self.fail_stream(Some(stream_id), message, cx);
             }
+        }
+    }
+
+    // `Context::notify` takes `&mut self`; the lint misreads the deref call.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    fn finish_live_update(&mut self, cx: &mut Context<'_, Self>) {
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn on_live_delta(
+        &mut self,
+        stream_id: u32,
+        kind: DeltaKind,
+        text: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) || text.is_empty() {
+            return;
+        }
+        let Some(index) = self.ensure_live_element(kind) else {
+            return;
+        };
+        if let Some(element) = self.session.elements.get_mut(index) {
+            element.body.push_str(text);
+        }
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_tool_call(
+        &mut self,
+        stream_id: u32,
+        name: &str,
+        summary: &str,
+        arguments: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        let round = self.live.as_ref().map(|live| live.round);
+        let summary = summary.trim();
+        let head = if summary.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {summary}")
+        };
+        let body = if arguments.trim().is_empty() {
+            head
+        } else {
+            format!("{head}\n{}", arguments.trim_end())
+        };
+        let index = self.session.elements.len();
+        self.session
+            .elements
+            .push(Element::new(ElementKind::ToolCall, round, body));
+        if name == "terminal" {
+            self.expanded.insert(index);
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.thinking_index = None;
+            live.assistant_index = None;
+        }
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_tool_result(
+        &mut self,
+        stream_id: u32,
+        name: &str,
+        ok: bool,
+        summary: &str,
+        output: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        let round = self.live.as_ref().map(|live| live.round);
+        let body = if output.trim().is_empty() {
+            summary.to_string()
+        } else {
+            format!("{summary}\n{}", output.trim_end())
+        };
+        let index = self.session.elements.len();
+        self.session
+            .elements
+            .push(Element::new(ElementKind::ToolResult, round, body));
+        if name == "terminal" || !ok {
+            self.expanded.insert(index);
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.thinking_index = None;
+            live.assistant_index = None;
+        }
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_question(
+        &mut self,
+        stream_id: u32,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        let round = self.live.as_ref().map(|live| live.round);
+        let parsed = content::parse_questions(&body);
+        let mut others = Vec::new();
+        let mut subscriptions = Vec::new();
+        for (question_index, question) in parsed.iter().enumerate() {
+            if question.other.is_some() {
+                let initial = question.other.clone().unwrap_or_default();
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(1, 4)
+                        .placeholder("Other")
+                        .default_value(initial)
+                });
+                let subscription = cx.subscribe(&input, |_this, _input, event: &InputEvent, cx| {
+                    if matches!(
+                        event,
+                        InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                    ) {
+                        cx.notify();
+                    }
+                });
+                others.push((question_index, input));
+                subscriptions.push(subscription);
+            }
+        }
+        let index = self.session.elements.len();
+        self.session.push(ElementKind::Question, round, body);
+        self.pending_question = Some(PendingQuestion {
+            element: index,
+            others,
+            _subscriptions: subscriptions,
+        });
+        self.selected_options.clear();
+        if let Some(live) = self.live.as_mut() {
+            live.thinking_index = None;
+            live.assistant_index = None;
+        }
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_queue(
+        &mut self,
+        stream_id: u32,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        self.session.input = content.to_string();
+        self.input.update(cx, |state, cx| {
+            state.set_value(queue_content(content), window, cx);
+        });
+        self.save_current_session(cx);
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_confirm(
+        &mut self,
+        stream_id: u32,
+        id: u32,
+        title: String,
+        detail: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            stream_id,
+            id,
+            title,
+            detail,
+        });
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_done(&mut self, stream_id: u32, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        self.live = None;
+        self.pending_confirm = None;
+        self.resume = false;
+        self.save_current_session(cx);
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+        self.maybe_start_title_stream(window, cx);
+        if self.pending_question.is_some() {
+            return;
+        }
+        if self.should_auto_compact() {
+            let next = self.input.read(cx).value();
+            let continue_after = take_lead(&next).is_some();
+            self.start_compact(continue_after, window, cx);
+            return;
+        }
+        let next = self.input.read(cx).value();
+        if take_lead(&next).is_some() {
+            self.toggle_play(window, cx);
         }
     }
 
@@ -1430,6 +1969,8 @@ impl RinView {
         };
         if active {
             self.live = None;
+            self.pending_confirm = None;
+            self.resume = false;
             self.save_current_session(cx);
             self.show_error(message, cx);
         }
@@ -1467,7 +2008,7 @@ impl RinView {
         };
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1);
-        let request = Message::Chat(ChatRequest {
+        let request = Message::Complete(CompleteRequest {
             stream_id,
             messages: vec![
                 ChatMessage {
@@ -1552,8 +2093,285 @@ impl RinView {
             BackendEvent::Delta { .. }
             | BackendEvent::Done { .. }
             | BackendEvent::Error { .. }
-            | BackendEvent::Closed { .. } => {}
+            | BackendEvent::Closed { .. }
+            | BackendEvent::ToolCall { .. }
+            | BackendEvent::ToolResult { .. }
+            | BackendEvent::Question { .. }
+            | BackendEvent::Queue { .. }
+            | BackendEvent::Confirm { .. } => {}
         }
+    }
+
+    fn should_auto_compact(&self) -> bool {
+        self.settings.auto_compact
+            && self.compact_stream.is_none()
+            && self.conversation_len() > 0
+            && f32::from(self.usage_percent()) >= self.threshold_percent
+    }
+
+    fn conversation_len(&self) -> usize {
+        self.session
+            .elements
+            .iter()
+            .filter(|element| {
+                !matches!(
+                    element.kind,
+                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
+                )
+            })
+            .count()
+    }
+
+    fn compact_now(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.live.is_some() || self.compact_stream.is_some() {
+            return;
+        }
+        self.commit_edit(cx);
+        if self.conversation_len() == 0 {
+            return;
+        }
+        self.overlay = Overlay::None;
+        self.persist_session(cx, true);
+        self.start_compact(false, window, cx);
+    }
+
+    fn start_compact(&mut self, continue_after: bool, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.compact_stream.is_some() {
+            return;
+        }
+        let transcript = compact_transcript(&self.session);
+        if transcript.trim().is_empty() {
+            return;
+        }
+        let mut stream = match client::connect(self.host, self.port) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.show_error(error, cx);
+                return;
+            }
+        };
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        let request = Message::Complete(CompleteRequest {
+            stream_id,
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::System,
+                    text: COMPACT_SYSTEM_PROMPT.to_string(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: format!("Summarize this conversation so far:\n\n{transcript}"),
+                },
+            ],
+            model: None,
+        });
+        if let Err(error) = write_message(&mut stream, &request) {
+            self.show_error(format!("Cannot send the compaction request: {error}"), cx);
+            return;
+        }
+        let read_stream = match stream.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.show_error(format!("Cannot open the backend stream: {error}"), cx);
+                return;
+            }
+        };
+        let (sender, receiver) = async_channel::unbounded();
+        client::spawn_reader(read_stream, stream_id, sender);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                let terminal = event.is_terminal();
+                if this
+                    .update_in(cx, |view, window, cx| {
+                        view.on_compact_event(stream_id, event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.compact_stream = Some(CompactStream {
+            id: stream_id,
+            stop_stream: stream,
+            buffer: String::new(),
+            continue_after,
+        });
+        cx.notify();
+    }
+
+    fn on_compact_event(
+        &mut self,
+        stream_id: u32,
+        event: BackendEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.compact_stream.as_ref().map(|stream| stream.id) != Some(stream_id) {
+            return;
+        }
+        match event {
+            BackendEvent::Delta {
+                kind: DeltaKind::Text,
+                text,
+                ..
+            } => {
+                if let Some(stream) = self.compact_stream.as_mut() {
+                    stream.buffer.push_str(&text);
+                }
+                cx.notify();
+            }
+            BackendEvent::Done { .. } => {
+                let Some(stream) = self.compact_stream.take() else {
+                    return;
+                };
+                self.apply_compaction(&stream, window, cx);
+            }
+            BackendEvent::Error { message, .. } | BackendEvent::Closed { message, .. } => {
+                self.compact_stream = None;
+                self.show_error(message, cx);
+            }
+            BackendEvent::Delta { .. }
+            | BackendEvent::ToolCall { .. }
+            | BackendEvent::ToolResult { .. }
+            | BackendEvent::Question { .. }
+            | BackendEvent::Queue { .. }
+            | BackendEvent::Confirm { .. } => {}
+        }
+    }
+
+    fn cancel_compact_stream(&mut self) {
+        let Some(stream) = self.compact_stream.take() else {
+            return;
+        };
+        let stop = Message::Stop(Stop {
+            stream_id: stream.id,
+        });
+        let mut writer = &stream.stop_stream;
+        if let Err(error) = write_message(&mut writer, &stop) {
+            eprintln!("rin: cannot stop compaction stream: {error}");
+        }
+    }
+
+    fn apply_compaction(
+        &mut self,
+        stream: &CompactStream,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let summary = stream.buffer.trim();
+        if summary.is_empty() {
+            self.show_error("Compaction returned an empty summary".to_string(), cx);
+            return;
+        }
+        let Some(root) = sessions_dir() else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        let parent = self.parent_session_name();
+        let round = self
+            .session
+            .elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(0);
+        let name = format!("{} compacted", self.session_title());
+        let path = match new_session_path(&root, &name) {
+            Ok(path) => path,
+            Err(message) => {
+                self.show_error(message, cx);
+                return;
+            }
+        };
+        let opening: Vec<Element> = self
+            .session
+            .elements
+            .iter()
+            .take_while(|element| {
+                matches!(
+                    element.kind,
+                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
+                )
+            })
+            .cloned()
+            .collect();
+        let mut compacted = Session::new(self.session.front.clone());
+        compacted.input = self.input.read(cx).value().to_string();
+        compacted.front.desc = Some(name);
+        compacted.front.fork = Some(ForkInfo { parent, round });
+        compacted.elements = opening;
+        compacted.push(
+            ElementKind::User,
+            Some(1),
+            format!("Context summary of the previous conversation:\n\n{summary}"),
+        );
+        if let Err(error) = compacted.save(&path) {
+            self.show_error(
+                format!("Cannot save session `{}`: {error}", path.display()),
+                cx,
+            );
+            return;
+        }
+        self.refresh_sessions(cx);
+        self.open_session(path, window, cx);
+        if stream.continue_after {
+            let queue = self.input.read(cx).value().to_string();
+            if take_lead(&queue).is_some() {
+                self.toggle_play(window, cx);
+            }
+        }
+    }
+
+    fn fork_session(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.live.is_some() || self.compact_stream.is_some() {
+            return;
+        }
+        self.commit_edit(cx);
+        self.persist_session(cx, true);
+        let Some(root) = sessions_dir() else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        let parent = self.parent_session_name();
+        let round = self
+            .session
+            .elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(0);
+        let name = format!("{} fork", self.session_title());
+        let path = match new_session_path(&root, &name) {
+            Ok(path) => path,
+            Err(message) => {
+                self.show_error(message, cx);
+                return;
+            }
+        };
+        let mut fork = self.session.clone();
+        fork.input = self.input.read(cx).value().to_string();
+        fork.front.desc = Some(name);
+        fork.front.fork = Some(ForkInfo { parent, round });
+        if let Err(error) = fork.save(&path) {
+            self.show_error(
+                format!("Cannot save session `{}`: {error}", path.display()),
+                cx,
+            );
+            return;
+        }
+        self.refresh_sessions(cx);
+        self.overlay = Overlay::None;
+        self.open_session(path, window, cx);
+    }
+
+    fn usage_percent(&self) -> u8 {
+        sample::usage_percent(&sample::usage_slices(&self.session))
     }
 
     fn apply_ai_title(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
@@ -1645,6 +2463,16 @@ impl RinView {
         .into_any_element()
     }
 
+    fn parent_session_name(&self) -> String {
+        self.current_session
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map_or_else(
+                || self.session_title(),
+                |stem| stem.to_string_lossy().into_owned(),
+            )
+    }
+
     fn session_title(&self) -> String {
         self.session
             .front
@@ -1684,7 +2512,7 @@ impl RinView {
             this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
         let usage = with_tooltip(
-            Self::usage_button(s, sample::usage_total())
+            Self::usage_button(s, self.usage_percent())
                 .when(self.overlay == Overlay::Usage, |button| {
                     button.bg(rgb(theme::BG_HOVER))
                 }),
@@ -1812,29 +2640,41 @@ impl RinView {
                     .flex_wrap()
                     .children(chips),
             )
-            .child(with_tooltip(
-                div()
-                    .id("index-count")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(3.))
-                    .flex_none()
-                    .child(
-                        icons::database()
-                            .size(s.px(10.))
-                            .text_color(tone(theme::FG_FAINT, 0.9)),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_FAINT))
-                            .child(sample::INDEX_COUNT),
-                    ),
-                "Indexed files",
-            ))
+            .child(Self::reindex_button(s, cx))
             .into_any_element()
+    }
+
+    fn reindex_button(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        with_tooltip(
+            div()
+                .id("index-rebuild")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(s.px(20.))
+                .rounded(s.px(4.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                    if this.session.front.projects.is_empty() {
+                        this.show_error(
+                            "Associate a project before rebuilding the index".to_string(),
+                            cx,
+                        );
+                        return;
+                    }
+                    this.request_reindex();
+                }))
+                .child(
+                    icons::database()
+                        .size(s.px(11.))
+                        .text_color(tone(theme::FG, 0.55)),
+                ),
+            "Rebuild project index",
+        )
+        .into_any_element()
     }
 
     fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
@@ -1848,6 +2688,7 @@ impl RinView {
             content.push(self.render_error(cx));
         }
         let input = self.render_input_box(&mono, window, cx);
+        let confirm = self.render_confirm_bar(&mono, cx);
         div()
             .id("context")
             .flex()
@@ -1884,6 +2725,7 @@ impl RinView {
                     .min_h(relative(1.))
                     .children(content)
                     .child(div().flex_1())
+                    .child(confirm)
                     .child(input),
             )
             .into_any_element()
@@ -1902,17 +2744,69 @@ impl RinView {
             .editing
             .as_ref()
             .is_some_and(|editor| editor.target == EditTarget::Element(index));
+        let (icon, label, body) = self.element_heading(s, mono, index, element, cx);
+        let body = if editing {
+            self.render_editor(
+                s,
+                matches!(
+                    element.kind,
+                    ElementKind::ToolCall | ElementKind::ToolResult
+                ),
+                cx,
+            )
+        } else {
+            body
+        };
+        let target = DeleteTarget::Element(index);
+        let gutter = vec![
+            Self::gutter_icon(s, ("gutter", index), icon, label),
+            Self::edit_gutter_button(
+                s,
+                view_id("edit", index, 0),
+                row_id.clone(),
+                EditTarget::Element(index),
+                editing,
+                self.live.is_none(),
+                cx,
+            ),
+            Self::delete_gutter_button(
+                s,
+                view_id("delete", index, 0),
+                row_id.clone(),
+                target,
+                self.delete_confirm == Some(target),
+                self.live.is_none(),
+                cx,
+            ),
+        ];
+        let popup = (self.delete_confirm == Some(target)).then(|| Self::delete_popup(s, cx));
+        Self::element_row(s, row_id, gutter, body, None, popup)
+    }
+
+    fn element_heading(
+        &self,
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        cx: &Context<'_, Self>,
+    ) -> (Svg, &'static str, AnyElement) {
         let (thinking_fade, assistant_fade) = self.live_fades(index);
         let md = |slot: usize, text: &str, fade: bool| {
             self.markdown(view_id("md", index, slot), text, fade)
         };
-        let (icon, label, body): (Svg, &'static str, AnyElement) = match element.kind {
+        match element.kind {
             ElementKind::System => (
                 icons::gear_six(),
                 "System prompt",
                 md(0, &element.body, false),
             ),
             ElementKind::Skills => (icons::books(), "Skill index", md(0, &element.body, false)),
+            ElementKind::Mcp => (
+                icons::plugs_connected(),
+                "MCP tools",
+                md(0, &element.body, false),
+            ),
             ElementKind::User => {
                 let mut body = vec![md(0, &element.body, false)];
                 if index == sample::IMAGE.element {
@@ -1969,36 +2863,14 @@ impl RinView {
                 "Answer",
                 Self::answer_body(s, &element.body),
             ),
-        };
-        let body = if editing {
-            self.render_editor(
-                s,
-                matches!(
-                    element.kind,
-                    ElementKind::ToolCall | ElementKind::ToolResult
-                ),
-                cx,
-            )
-        } else {
-            body
-        };
-        let gutter = vec![
-            Self::gutter_icon(s, ("gutter", index), icon, label),
-            Self::edit_gutter_button(
-                s,
-                view_id("edit", index, 0),
-                row_id.clone(),
-                EditTarget::Element(index),
-                editing,
-                self.live.is_none(),
-                cx,
-            ),
-        ];
-        Self::element_row(s, row_id, gutter, body, None)
+        }
     }
 
     fn render_memory(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
+        if self.memory.trim().is_empty() {
+            return div().into_any_element();
+        }
         let row_id = SharedString::from("el-memory");
         let editing = self
             .editing
@@ -2039,10 +2911,32 @@ impl RinView {
                 self.live.is_none(),
                 cx,
             ),
+            Self::delete_gutter_button(
+                s,
+                SharedString::from("delete-memory"),
+                row_id.clone(),
+                DeleteTarget::Memory,
+                self.delete_confirm == Some(DeleteTarget::Memory),
+                self.live.is_none(),
+                cx,
+            ),
         ];
         let opacity = if editing { None } else { Some(0.62) };
-        let memory = Self::element_row(s, row_id, gutter, body, opacity);
-        let tail = div()
+        let popup =
+            (self.delete_confirm == Some(DeleteTarget::Memory)).then(|| Self::delete_popup(s, cx));
+        let memory = Self::element_row(s, row_id, gutter, body, opacity, popup);
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(memory)
+            .child(Self::request_tail(s))
+            .into_any_element()
+    }
+
+    fn request_tail(s: Scale) -> AnyElement {
+        div()
             .id("req-tail")
             .group("req-tail")
             .relative()
@@ -2084,14 +2978,6 @@ impl RinView {
                     .group_hover("req-tail", |style| style.opacity(1.))
                     .child(sample::TAIL_NOTE),
             )
-            .into_any_element();
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .child(memory)
-            .child(tail)
             .into_any_element()
     }
 
@@ -2191,6 +3077,83 @@ impl RinView {
                     .child(cancel)
                     .child(save),
             )
+            .into_any_element()
+    }
+
+    fn delete_gutter_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        target: DeleteTarget,
+        active: bool,
+        can_delete: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        if !can_delete {
+            return div().into_any_element();
+        }
+        let color: Hsla = if active {
+            rgb(theme::RED).into()
+        } else {
+            tone(theme::FG, 0.55)
+        };
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .when(!active, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.on_request_delete(target, window, cx);
+            }))
+            .child(icons::trash().size(s.px(11.)).text_color(color));
+        with_tooltip(button, "Delete block").into_any_element()
+    }
+
+    fn delete_popup(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "delete-cancel", icons::x(), tone(theme::FG, 0.6)),
+            "Cancel (Esc)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cancel_delete(window, cx);
+        }));
+        let confirm = with_tooltip(
+            Self::small_icon_button(s, "delete-confirm", icons::trash(), rgb(theme::RED).into()),
+            "Delete (Enter)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.confirm_delete(window, cx);
+        }));
+        div()
+            .occlude()
+            .absolute()
+            .left(s.px(32.))
+            .top(s.px(4.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(2.))
+            .p(s.px(2.))
+            .rounded(s.px(5.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .child(cancel)
+            .child(confirm)
             .into_any_element()
     }
 
@@ -2346,36 +3309,57 @@ impl RinView {
 
     fn play_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
-        let playing = self.live.is_some();
+        let confirming = self.pending_confirm.is_some();
+        let playing = self.live.is_some() || self.compact_stream.is_some();
         let has = has_segment(&self.input.read(cx).value());
-        let enabled = playing || has;
-        let tip = if playing {
+        let has_answer = self.pending_question.is_some() && self.answer_text(cx).is_some();
+        let can_resume =
+            self.resume && self.pending_question.is_none() && self.conversation_len() > 0;
+        let can_send = has_answer || (self.pending_question.is_none() && (has || can_resume));
+        let enabled = playing || can_send;
+        let tip = if confirming {
+            "Allow and continue"
+        } else if self.compact_stream.is_some() {
+            "Stop compacting"
+        } else if playing {
             "Stop playing"
+        } else if self.pending_question.is_some() {
+            if has_answer {
+                "Send the answer and continue (Ctrl+Enter)"
+            } else {
+                "Answer the question to continue"
+            }
         } else if has {
             "Continue playing (Ctrl+Enter)"
+        } else if can_resume {
+            "Continue generating (Ctrl+Enter)"
         } else {
             "Queue is empty, nothing to send"
         };
-        let hover = if playing {
+        let hover = if playing && !confirming {
             tone(theme::RED, 0.2)
         } else {
             tone(theme::ACCENT, 0.22)
         };
-        let background = if playing {
+        let background = if confirming {
+            Some(tone(theme::ACCENT, 0.13))
+        } else if playing {
             Some(tone(theme::RED, 0.13))
-        } else if has {
+        } else if can_send {
             Some(tone(theme::ACCENT, 0.13))
         } else {
             None
         };
-        let color: Hsla = if playing {
+        let color: Hsla = if confirming {
+            rgb(theme::ACCENT).into()
+        } else if playing {
             rgb(theme::RED).into()
-        } else if has {
+        } else if can_send {
             rgb(theme::ACCENT).into()
         } else {
             tone(theme::FG, 0.22)
         };
-        let icon = if playing {
+        let icon = if playing && !confirming {
             icons::stop_fill()
         } else {
             icons::play_fill()
@@ -2497,6 +3481,85 @@ impl RinView {
             .flex_col()
             .w_full()
             .children(parts)
+            .into_any_element()
+    }
+
+    fn render_confirm_bar(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let Some(confirm) = self.pending_confirm.as_ref() else {
+            return div().into_any_element();
+        };
+        let deny = with_tooltip(
+            Self::small_icon_button(s, "confirm-deny", icons::x(), tone(theme::FG, 0.65)),
+            "Deny this operation",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.reply_confirm(false, cx);
+        }));
+        let allow = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "confirm-allow",
+                icons::check(),
+                rgb(theme::ACCENT).into(),
+            ),
+            "Allow and continue",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.reply_confirm(true, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(7.))
+            .flex_none()
+            .w_full()
+            .px(s.px(12.))
+            .py(s.px(7.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .bg(tone(theme::AMBER, 0.07))
+            .child(
+                icons::warning()
+                    .size(s.px(13.))
+                    .flex_none()
+                    .mt(s.px(1.))
+                    .text_color(rgb(theme::AMBER)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(s.px(2.))
+                    .child(
+                        div()
+                            .text_size(s.px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::FG_STRONG))
+                            .child(confirm.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .max_h(s.px(64.))
+                            .overflow_hidden()
+                            .child(confirm.detail.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(deny)
+                    .child(allow),
+            )
             .into_any_element()
     }
 
@@ -2622,10 +3685,10 @@ impl RinView {
                             )
                         }),
                 );
-                let other = question
-                    .other
-                    .as_ref()
-                    .map(|value| Self::question_other(s, value));
+                let other = question.other.as_ref().map(|value| {
+                    let input = self.question_other_input(index, question_index);
+                    Self::question_other(s, input, value)
+                });
                 div()
                     .flex()
                     .flex_col()
@@ -2693,7 +3756,54 @@ impl RinView {
         }
     }
 
-    fn question_other(s: Scale, value: &str) -> AnyElement {
+    fn question_other_input(
+        &self,
+        element: usize,
+        question: usize,
+    ) -> Option<Entity<TextareaState>> {
+        let pending = self.pending_question.as_ref()?;
+        if pending.element != element {
+            return None;
+        }
+        pending
+            .others
+            .iter()
+            .find(|(index, _)| *index == question)
+            .map(|(_, input)| input.clone())
+    }
+
+    fn question_other(s: Scale, input: Option<Entity<TextareaState>>, value: &str) -> AnyElement {
+        let field = input.map_or_else(
+            || {
+                div()
+                    .min_w(s.px(60.))
+                    .min_h(s.px(15.))
+                    .border_b_1()
+                    .border_color(rgb(theme::LINE_STRONG))
+                    .pl(s.px(2.))
+                    .pr(s.px(4.))
+                    .text_size(s.px(12.5))
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child(value.to_owned())
+                    .into_any_element()
+            },
+            |input| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(rgb(theme::LINE_STRONG))
+                    .child(
+                        Textarea::new(&input)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .text_size(s.px(12.5))
+                            .text_color(rgb(theme::FG_STRONG)),
+                    )
+                    .into_any_element()
+            },
+        );
         div()
             .flex()
             .flex_row()
@@ -2711,18 +3821,7 @@ impl RinView {
                     .text_color(rgb(theme::FG_DIM))
                     .child("Other:"),
             )
-            .child(
-                div()
-                    .min_w(s.px(60.))
-                    .min_h(s.px(15.))
-                    .border_b_1()
-                    .border_color(rgb(theme::LINE_STRONG))
-                    .pl(s.px(2.))
-                    .pr(s.px(4.))
-                    .text_size(s.px(12.5))
-                    .text_color(rgb(theme::FG_STRONG))
-                    .child(value.to_owned()),
-            )
+            .child(field)
             .into_any_element()
     }
 
@@ -2835,10 +3934,12 @@ impl RinView {
         gutter: Vec<AnyElement>,
         body: AnyElement,
         opacity: Option<f32>,
+        popup: Option<AnyElement>,
     ) -> AnyElement {
         let row = div()
             .id(group.clone())
             .group(group)
+            .relative()
             .flex()
             .flex_row()
             .items_start()
@@ -2864,6 +3965,7 @@ impl RinView {
                     .children(gutter),
             )
             .child(div().flex().flex_col().flex_1().min_w_0().child(body))
+            .when_some(popup, gpui::ParentElement::child)
             .into_any_element()
     }
 
@@ -2997,6 +4099,7 @@ impl RinView {
     fn render_usage_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
+        let slices = sample::usage_slices(&self.session);
         div()
             .id("usage-pop")
             .occlude()
@@ -3020,32 +4123,90 @@ impl RinView {
                     .flex_row()
                     .items_center()
                     .gap(s.px(10.))
-                    .child(Self::usage_donut(s))
-                    .child(Self::usage_legend(s, &mono)),
+                    .child(Self::usage_donut(s, &slices))
+                    .child(Self::usage_legend(s, &mono, &slices)),
             )
             .child(self.usage_controls(s, cx))
+            .child(Self::usage_actions(s, &mono, &slices, cx))
             .into_any_element()
     }
 
-    fn usage_donut(s: Scale) -> AnyElement {
+    fn usage_actions(
+        s: Scale,
+        mono: &SharedString,
+        slices: &[sample::UsageSlice],
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let tokens: u64 = slices.iter().map(|slice| slice.tokens).sum();
+        let compact = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "usage-compact",
+                icons::arrows_in(),
+                tone(theme::FG, 0.65),
+            ),
+            "Compact the context into a new session",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.compact_now(window, cx);
+        }));
+        let fork = with_tooltip(
+            Self::small_icon_button(s, "usage-fork", icons::git_fork(), tone(theme::FG, 0.65)),
+            "Fork this session",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.fork_session(window, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(s.px(6.))
+            .mt(s.px(6.))
+            .pt(s.px(6.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(s.px(10.))
+                    .text_color(rgb(theme::FG_FAINT))
+                    .child(format!("~{tokens} tokens")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(compact)
+                    .child(fork),
+            )
+            .into_any_element()
+    }
+
+    fn usage_donut(s: Scale, slices: &[sample::UsageSlice]) -> AnyElement {
         let size = s.px(68.);
         let mut cumulative = 0_f32;
         // One Svg layer per slice because an Svg is a single-color alpha mask.
-        let mut arcs: Vec<AnyElement> = Vec::with_capacity(sample::USAGE.len());
-        for slice in &sample::USAGE {
+        let mut arcs: Vec<AnyElement> = Vec::with_capacity(slices.len());
+        for slice in slices {
             let percent = f32::from(slice.percent);
-            arcs.push(
-                usage_slice_arc(percent, cumulative)
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size(size)
-                    .text_color(rgb(slice.color))
-                    .into_any_element(),
-            );
+            if percent > 0. {
+                arcs.push(
+                    usage_slice_arc(percent, cumulative)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(size)
+                        .text_color(rgb(slice.kind.color()))
+                        .into_any_element(),
+                );
+            }
             cumulative += percent;
         }
-        let total = sample::usage_total();
+        let total = sample::usage_percent(slices);
         div()
             .relative()
             .flex_none()
@@ -3074,10 +4235,10 @@ impl RinView {
             .into_any_element()
     }
 
-    fn usage_legend(s: Scale, mono: &SharedString) -> AnyElement {
+    fn usage_legend(s: Scale, mono: &SharedString, slices: &[sample::UsageSlice]) -> AnyElement {
         let mut left: Vec<AnyElement> = Vec::new();
         let mut right: Vec<AnyElement> = Vec::new();
-        for (index, slice) in sample::USAGE.iter().enumerate() {
+        for (index, slice) in slices.iter().enumerate() {
             let item = Self::usage_legend_item(s, mono, index, slice);
             if index % 2 == 0 {
                 left.push(item);
@@ -3118,9 +4279,9 @@ impl RinView {
         index: usize,
         slice: &sample::UsageSlice,
     ) -> AnyElement {
-        let name = slice.name;
+        let name = slice.kind.name();
         let percent = slice.percent;
-        let color = slice.color;
+        let color = slice.kind.color();
         let row = div()
             .id(("legend", index))
             .flex()
@@ -4070,6 +5231,51 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
 
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
+}
+
+fn compact_transcript(session: &Session) -> String {
+    let mut transcript = String::new();
+    for element in &session.elements {
+        let label = match element.kind {
+            ElementKind::User => "User",
+            ElementKind::Assistant => "Assistant",
+            ElementKind::Thinking => "Thinking",
+            ElementKind::ToolCall => "Tool call",
+            ElementKind::ToolResult => "Tool result",
+            ElementKind::Question => "Agent question",
+            ElementKind::Answer => "User answer",
+            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => continue,
+        };
+        let body = if element.kind == ElementKind::Assistant {
+            element
+                .body
+                .split_once(";;")
+                .map_or(element.body.as_str(), |(before, _)| before)
+        } else {
+            element.body.as_str()
+        };
+        let body = body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        transcript.push_str(label);
+        transcript.push_str(":\n");
+        transcript.push_str(body);
+        transcript.push_str("\n\n");
+    }
+    if transcript.chars().count() <= COMPACT_MAX_CHARS {
+        return transcript;
+    }
+    let head: String = transcript.chars().take(COMPACT_MAX_CHARS / 4).collect();
+    let tail: String = transcript
+        .chars()
+        .rev()
+        .take(COMPACT_MAX_CHARS * 3 / 4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}\n[...truncated...]\n{tail}")
 }
 
 fn collect_session_paths(nodes: &[SessionNode]) -> Vec<PathBuf> {

@@ -1,35 +1,133 @@
-//! OpenAI-style chat completions streaming over server-sent events.
+//! OpenAI-style chat completions streaming over server-sent events, including tool calls.
 
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use rin_core::{ChatRequest, ChatRole, FinishReason};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::{self, ProviderConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_SNIPPET_CHARS: usize = 300;
 
-/// One streamed piece of a model reply.
-pub enum Event {
+/// One assistant tool call in provider history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderToolCall {
+    /// Provider-assigned call identifier.
+    pub id: String,
+    /// Function name.
+    pub name: String,
+    /// Raw JSON arguments.
+    pub arguments: String,
+}
+
+/// One message in provider chat history.
+#[derive(Debug, Clone)]
+pub struct ProviderMessage {
+    /// `OpenAI` role name.
+    pub role: &'static str,
+    /// Message text, omitted when empty.
+    pub content: Option<String>,
+    /// Assistant tool calls.
+    pub tool_calls: Vec<ProviderToolCall>,
+    /// Tool call identifier for tool result messages.
+    pub tool_call_id: Option<String>,
+}
+
+impl ProviderMessage {
+    /// Builds a system message.
+    #[must_use]
+    pub fn system(text: &str) -> Self {
+        Self::text("system", text)
+    }
+
+    /// Builds a user message.
+    #[must_use]
+    pub fn user(text: &str) -> Self {
+        Self::text("user", text)
+    }
+
+    /// Builds an assistant text message.
+    #[must_use]
+    pub fn assistant(text: &str) -> Self {
+        Self::text("assistant", text)
+    }
+
+    /// Builds an assistant message carrying tool calls.
+    #[must_use]
+    pub fn assistant_tool_calls(text: &str, tool_calls: Vec<ProviderToolCall>) -> Self {
+        let content = (!text.is_empty()).then(|| text.to_string());
+        Self {
+            role: "assistant",
+            content,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// Builds a tool result message.
+    #[must_use]
+    pub fn tool(call_id: &str, text: &str) -> Self {
+        Self {
+            role: "tool",
+            content: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.to_string()),
+        }
+    }
+
+    fn text(role: &'static str, text: &str) -> Self {
+        Self {
+            role,
+            content: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+/// Tool definition sent to the provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSpec {
+    /// Tool name.
+    pub name: String,
+    /// Tool description for the model.
+    pub description: String,
+    /// JSON schema of the tool arguments.
+    pub parameters: Value,
+}
+
+/// One streamed piece from the provider.
+pub enum StreamEvent {
     /// Visible answer text.
     Text(String),
     /// Model reasoning text.
     Thinking(String),
+    /// Incremental tool call fragment.
+    ToolCallDelta {
+        /// Provider call index within the reply.
+        index: usize,
+        /// Call identifier, usually sent once.
+        id: Option<String>,
+        /// Function name fragment.
+        name: Option<String>,
+        /// JSON argument fragment.
+        arguments: Option<String>,
+    },
 }
 
 /// How a stream ended when no provider error occurred.
 pub enum Outcome {
     /// The provider finished the reply.
-    Done(FinishReason),
+    Done,
     /// The client cancelled the stream.
     Stopped,
 }
 
-/// Streams one chat completion, forwarding deltas to `emit`.
+/// Streams one chat completion with optional tools, forwarding events to `emit`.
 ///
 /// `cancel` is checked between streamed chunks; a blocking read cannot be
 /// interrupted portably, so a cancellation lands when the next chunk arrives
@@ -39,22 +137,26 @@ pub enum Outcome {
 ///
 /// Returns an error message when the config is unusable, the request fails,
 /// the provider returns an error or the stream cannot be decoded.
-pub fn stream_chat(
-    request: &ChatRequest,
+pub fn stream_completion(
+    messages: &[ProviderMessage],
+    tools: &[ToolSpec],
+    model: Option<&str>,
     cancel: &AtomicBool,
-    emit: &mut dyn FnMut(Event) -> Result<(), String>,
+    emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
     let config = config::load()?;
-    stream_chat_with_config(request, &config, cancel, emit)
+    stream_completion_with_config(messages, tools, model, &config, cancel, emit)
 }
 
-fn stream_chat_with_config(
-    request: &ChatRequest,
+fn stream_completion_with_config(
+    messages: &[ProviderMessage],
+    tools: &[ToolSpec],
+    model: Option<&str>,
     config: &ProviderConfig,
     cancel: &AtomicBool,
-    emit: &mut dyn FnMut(Event) -> Result<(), String>,
+    emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let body = build_body(request, config);
+    let body = build_body(messages, tools, model, config);
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(concat!("rin/", env!("CARGO_PKG_VERSION")))
@@ -75,38 +177,62 @@ fn stream_chat_with_config(
     read_stream(BufReader::new(response), cancel, emit)
 }
 
-fn build_body<'a>(request: &'a ChatRequest, config: &ProviderConfig) -> RequestBody<'a> {
-    let model = request
-        .model
-        .as_deref()
+fn build_body<'a>(
+    messages: &'a [ProviderMessage],
+    tools: &'a [ToolSpec],
+    model: Option<&str>,
+    config: &ProviderConfig,
+) -> RequestBody<'a> {
+    let model = model
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map_or_else(|| config.model.clone(), str::to_string);
-    let messages = request
-        .messages
+    let messages = messages
         .iter()
         .map(|message| WireMessage {
-            role: match message.role {
-                ChatRole::System => "system",
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-            },
-            content: &message.text,
+            role: message.role,
+            content: message.content.as_deref(),
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| WireOutCall {
+                    id: &call.id,
+                    kind: "function",
+                    function: WireOutFunction {
+                        name: &call.name,
+                        arguments: &call.arguments,
+                    },
+                })
+                .collect(),
+            tool_call_id: message.tool_call_id.as_deref(),
         })
         .collect();
+    let tools = (!tools.is_empty()).then(|| {
+        tools
+            .iter()
+            .map(|tool| WireTool {
+                kind: "function",
+                function: WireToolFunction {
+                    name: &tool.name,
+                    description: &tool.description,
+                    parameters: &tool.parameters,
+                },
+            })
+            .collect()
+    });
     RequestBody {
         model,
         messages,
         stream: true,
+        tools,
     }
 }
 
 fn read_stream(
     reader: impl BufRead,
     cancel: &AtomicBool,
-    emit: &mut dyn FnMut(Event) -> Result<(), String>,
+    emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let mut finish = None;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
@@ -130,35 +256,40 @@ fn read_stream(
             if cancel.load(Ordering::Relaxed) {
                 return Ok(Outcome::Stopped);
             }
-            if let Some(reason) = choice.finish_reason.as_deref() {
-                finish = Some(map_finish(reason));
-            }
-            let WireDelta {
-                content,
-                reasoning_content,
-                reasoning,
-            } = choice.delta;
-            if let Some(text) = reasoning_content
-                .or(reasoning)
+            let delta = choice.delta;
+            if let Some(text) = delta
+                .reasoning_content
+                .or(delta.reasoning)
                 .filter(|text| !text.is_empty())
             {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Outcome::Stopped);
                 }
-                emit(Event::Thinking(text))?;
+                emit(StreamEvent::Thinking(text))?;
             }
-            if let Some(text) = content.filter(|text| !text.is_empty()) {
+            if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Outcome::Stopped);
                 }
-                emit(Event::Text(text))?;
+                emit(StreamEvent::Text(text))?;
+            }
+            for call in delta.tool_calls {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Outcome::Stopped);
+                }
+                emit(StreamEvent::ToolCallDelta {
+                    index: call.index,
+                    id: call.id,
+                    name: call.function.as_ref().and_then(|f| f.name.clone()),
+                    arguments: call.function.and_then(|f| f.arguments),
+                })?;
             }
         }
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Stopped);
     }
-    Ok(Outcome::Done(finish.unwrap_or(FinishReason::Stop)))
+    Ok(Outcome::Done)
 }
 
 fn sse_data(line: &str) -> Option<&str> {
@@ -183,25 +314,52 @@ fn http_error(status: StatusCode, body: &str) -> String {
     }
 }
 
-fn map_finish(reason: &str) -> FinishReason {
-    if reason == "length" {
-        FinishReason::Length
-    } else {
-        FinishReason::Stop
-    }
-}
-
 #[derive(Serialize)]
 struct RequestBody<'a> {
     model: String,
     messages: Vec<WireMessage<'a>>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<WireTool<'a>>>,
 }
 
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'static str,
-    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<WireOutCall<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct WireOutCall<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireOutFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct WireOutFunction<'a> {
+    name: &'a str,
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct WireTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireToolFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct WireToolFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
 }
 
 #[derive(Deserialize)]
@@ -222,8 +380,6 @@ struct ApiError {
 struct StreamChoice {
     #[serde(default)]
     delta: WireDelta,
-    #[serde(default)]
-    finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -235,23 +391,57 @@ struct WireDelta {
     // Some compatible servers name the reasoning field without the `_content` suffix.
     #[serde(default)]
     reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct WireToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct WireFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Outcome, http_error, read_stream, sse_data, stream_chat_with_config};
+    use super::{
+        Outcome, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec, http_error, read_stream,
+        sse_data, stream_completion_with_config,
+    };
     use crate::config::{Provider, ProviderConfig};
     use reqwest::StatusCode;
-    use rin_core::{ChatMessage, ChatRequest, ChatRole, FinishReason};
+    use serde_json::json;
     use std::io::{Cursor, Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
     use std::thread;
 
-    fn label(event: Event) -> String {
+    fn label(event: StreamEvent) -> String {
         match event {
-            Event::Text(text) => format!("text:{text}"),
-            Event::Thinking(text) => format!("thinking:{text}"),
+            StreamEvent::Text(text) => format!("text:{text}"),
+            StreamEvent::Thinking(text) => format!("thinking:{text}"),
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => format!(
+                "tool:{index}:{}:{}:{}",
+                id.unwrap_or_default(),
+                name.unwrap_or_default(),
+                arguments.unwrap_or_default()
+            ),
         }
     }
 
@@ -318,8 +508,24 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let (outcome, events) = collect(body);
-        assert!(matches!(outcome, Ok(Outcome::Done(FinishReason::Length))));
+        assert!(matches!(outcome, Ok(Outcome::Done)));
         assert_eq!(events, vec!["thinking:think ", "text:Hello", "text: world"]);
+    }
+
+    #[test]
+    fn accumulates_tool_call_fragments() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (outcome, events) = collect(body);
+        assert!(matches!(outcome, Ok(Outcome::Done)));
+        assert_eq!(
+            events,
+            vec!["tool:0:call_1:read_file:{\"path\":", "tool:0:::\"a.rs\"}"]
+        );
     }
 
     #[test]
@@ -372,28 +578,62 @@ mod tests {
             url,
             api_key: Some("secret".to_string()),
         };
-        let request = ChatRequest {
-            stream_id: 1,
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                text: "hello".to_string(),
-            }],
-            model: None,
-        };
+        let messages = vec![ProviderMessage::user("hello")];
+        let tools = vec![ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object"}),
+        }];
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        let outcome = stream_chat_with_config(&request, &config, &cancel, &mut |event| {
-            events.push(label(event));
-            Ok(())
-        })
+        let outcome = stream_completion_with_config(
+            &messages,
+            &tools,
+            None,
+            &config,
+            &cancel,
+            &mut |event| {
+                events.push(label(event));
+                Ok(())
+            },
+        )
         .expect("streams");
-        assert!(matches!(outcome, Outcome::Done(FinishReason::Stop)));
+        assert!(matches!(outcome, Outcome::Done));
         assert_eq!(events, vec!["thinking:plan", "text:Hi"]);
         let request_text = server.join().expect("joins mock server");
         let lowered = request_text.to_ascii_lowercase();
         assert!(lowered.contains("bearer secret"));
         assert!(lowered.contains("\"model\":\"test-model\""));
         assert!(lowered.contains("\"stream\":true"));
+        assert!(lowered.contains("\"tools\""));
+        assert!(lowered.contains("read_file"));
+    }
+
+    #[test]
+    fn serializes_tool_history() {
+        let messages = vec![
+            ProviderMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "call_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{\"path\":\"a.rs\"}".to_string(),
+                }],
+            ),
+            ProviderMessage::tool("call_1", "file body"),
+        ];
+        let config = ProviderConfig {
+            provider: Provider::OpenAiCompatible,
+            model: "test-model".to_string(),
+            url: "http://example.test".to_string(),
+            api_key: None,
+        };
+        let body = super::build_body(&messages, &[], None, &config);
+        let value = serde_json::to_value(&body).expect("serializes body");
+        assert_eq!(value["messages"][0]["role"], "assistant");
+        assert_eq!(value["messages"][0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(value["messages"][1]["role"], "tool");
+        assert_eq!(value["messages"][1]["tool_call_id"], "call_1");
     }
 
     #[test]

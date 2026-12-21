@@ -28,12 +28,12 @@ pub fn sessions_dir() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn config_root(home: &Path) -> PathBuf {
+pub(crate) fn config_root(home: &Path) -> PathBuf {
     home.join(".rin")
 }
 
 #[cfg(not(windows))]
-fn config_root(home: &Path) -> PathBuf {
+pub(crate) fn config_root(home: &Path) -> PathBuf {
     home.join(".config").join("rin")
 }
 

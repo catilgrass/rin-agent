@@ -16,6 +16,8 @@ pub struct QuestionOption {
 pub struct Question {
     /// The question title without the `Question N:` prefix.
     pub title: String,
+    /// Whether several options may be selected.
+    pub multiple: bool,
     /// Selectable options in body order.
     pub options: Vec<QuestionOption>,
     /// Free-text answer slot, when the body has an `Other:` line.
@@ -34,8 +36,12 @@ pub fn parse_questions(body: &str) -> Vec<Question> {
             continue;
         }
         if let Some(title) = question_title(line) {
+            let (title, multiple) = title
+                .strip_suffix("(multiple)")
+                .map_or((title, false), |rest| (rest.trim_end(), true));
             questions.push(Question {
                 title: title.to_string(),
+                multiple,
                 options: Vec::new(),
                 other: None,
             });
@@ -192,6 +198,7 @@ mod tests {
             questions.first(),
             Some(&Question {
                 title: "Pick one".to_string(),
+                multiple: false,
                 options: vec![
                     QuestionOption {
                         text: "A. First".to_string(),
@@ -209,6 +216,7 @@ mod tests {
             questions.get(1),
             Some(&Question {
                 title: "Keep going?".to_string(),
+                multiple: false,
                 options: vec![
                     QuestionOption {
                         text: "A. Stop".to_string(),

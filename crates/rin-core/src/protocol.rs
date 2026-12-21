@@ -1,5 +1,6 @@
 //! Loopback wire protocol: LEB128-length frames with an opcode and postcard payload.
 
+use crate::document::{InputLock, Permission};
 use crate::request::ChatMessage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -34,6 +35,22 @@ pub enum Opcode {
     Done = 5,
     /// Server error.
     Error = 6,
+    /// Server tool call element.
+    ToolCall = 7,
+    /// Server tool result element.
+    ToolResult = 8,
+    /// Server blocking question element.
+    Question = 9,
+    /// Server input queue replacement.
+    Queue = 10,
+    /// Server blocking confirmation request.
+    Confirm = 11,
+    /// Client confirmation reply.
+    ConfirmReply = 12,
+    /// Client index rebuild request.
+    Reindex = 13,
+    /// Client plain completion request without tools.
+    Complete = 14,
 }
 
 impl Opcode {
@@ -54,6 +71,14 @@ impl Opcode {
             4 => Some(Self::Delta),
             5 => Some(Self::Done),
             6 => Some(Self::Error),
+            7 => Some(Self::ToolCall),
+            8 => Some(Self::ToolResult),
+            9 => Some(Self::Question),
+            10 => Some(Self::Queue),
+            11 => Some(Self::Confirm),
+            12 => Some(Self::ConfirmReply),
+            13 => Some(Self::Reindex),
+            14 => Some(Self::Complete),
             _ => None,
         }
     }
@@ -84,6 +109,18 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Optional model override.
     pub model: Option<String>,
+    /// Tool access level for this session.
+    #[serde(default)]
+    pub permission: Permission,
+    /// Input queue lock level for this session.
+    #[serde(default)]
+    pub input_lock: InputLock,
+    /// Associated project directories.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Input queue snapshot for queue tools.
+    #[serde(default)]
+    pub queue: String,
 }
 
 /// Client request to cancel an active stream.
@@ -144,6 +181,94 @@ pub struct ServerError {
     pub message: String,
 }
 
+/// Streamed tool call element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Tool name.
+    pub name: String,
+    /// One-line argument summary.
+    pub summary: String,
+    /// Pretty-printed argument JSON.
+    pub arguments: String,
+}
+
+/// Streamed tool result element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Tool name.
+    pub name: String,
+    /// Whether the tool succeeded.
+    pub ok: bool,
+    /// One-line result summary.
+    pub summary: String,
+    /// Tool output body.
+    pub output: String,
+}
+
+/// Streamed blocking question element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Question body in the line-based question format.
+    pub body: String,
+}
+
+/// Input queue replacement sent by the backend after a queue tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// New input queue text.
+    pub content: String,
+}
+
+/// Blocking confirmation request for a permission-gated operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Confirmation identifier echoed by the reply.
+    pub id: u32,
+    /// Short question title.
+    pub title: String,
+    /// Operation detail shown under the title.
+    pub detail: String,
+}
+
+/// Client reply to a blocking confirmation request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmReply {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Confirmation identifier from the request.
+    pub id: u32,
+    /// Whether the operation is allowed.
+    pub allow: bool,
+}
+
+/// Client request to rebuild the search index for some projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReindexRequest {
+    /// Project directories to reindex.
+    pub projects: Vec<String>,
+}
+
+/// Client request for a streamed completion without tools or an agent loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteRequest {
+    /// Client-allocated stream identifier.
+    pub stream_id: u32,
+    /// Chat messages to complete.
+    pub messages: Vec<ChatMessage>,
+    /// Optional model override.
+    pub model: Option<String>,
+}
+
 /// One protocol message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -161,6 +286,22 @@ pub enum Message {
     Done(Done),
     /// Server error.
     Error(ServerError),
+    /// Server tool call element.
+    ToolCall(ToolCallEvent),
+    /// Server tool result element.
+    ToolResult(ToolResultEvent),
+    /// Server blocking question element.
+    Question(QuestionEvent),
+    /// Server input queue replacement.
+    Queue(QueueEvent),
+    /// Server blocking confirmation request.
+    Confirm(ConfirmEvent),
+    /// Client confirmation reply.
+    ConfirmReply(ConfirmReply),
+    /// Client index rebuild request.
+    Reindex(ReindexRequest),
+    /// Client plain completion request without tools.
+    Complete(CompleteRequest),
 }
 
 /// Error returned when a frame cannot be encoded or decoded.
@@ -223,6 +364,14 @@ impl Message {
             Self::Delta(_) => Opcode::Delta,
             Self::Done(_) => Opcode::Done,
             Self::Error(_) => Opcode::Error,
+            Self::ToolCall(_) => Opcode::ToolCall,
+            Self::ToolResult(_) => Opcode::ToolResult,
+            Self::Question(_) => Opcode::Question,
+            Self::Queue(_) => Opcode::Queue,
+            Self::Confirm(_) => Opcode::Confirm,
+            Self::ConfirmReply(_) => Opcode::ConfirmReply,
+            Self::Reindex(_) => Opcode::Reindex,
+            Self::Complete(_) => Opcode::Complete,
         }
     }
 
@@ -241,6 +390,14 @@ impl Message {
             Self::Delta(payload) => encode_payload(Opcode::Delta, payload),
             Self::Done(payload) => encode_payload(Opcode::Done, payload),
             Self::Error(payload) => encode_payload(Opcode::Error, payload),
+            Self::ToolCall(payload) => encode_payload(Opcode::ToolCall, payload),
+            Self::ToolResult(payload) => encode_payload(Opcode::ToolResult, payload),
+            Self::Question(payload) => encode_payload(Opcode::Question, payload),
+            Self::Queue(payload) => encode_payload(Opcode::Queue, payload),
+            Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
+            Self::ConfirmReply(payload) => encode_payload(Opcode::ConfirmReply, payload),
+            Self::Reindex(payload) => encode_payload(Opcode::Reindex, payload),
+            Self::Complete(payload) => encode_payload(Opcode::Complete, payload),
         }
     }
 }
@@ -287,6 +444,14 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::Delta => Message::Delta(decode_payload(payload)?),
         Opcode::Done => Message::Done(decode_payload(payload)?),
         Opcode::Error => Message::Error(decode_payload(payload)?),
+        Opcode::ToolCall => Message::ToolCall(decode_payload(payload)?),
+        Opcode::ToolResult => Message::ToolResult(decode_payload(payload)?),
+        Opcode::Question => Message::Question(decode_payload(payload)?),
+        Opcode::Queue => Message::Queue(decode_payload(payload)?),
+        Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
+        Opcode::ConfirmReply => Message::ConfirmReply(decode_payload(payload)?),
+        Opcode::Reindex => Message::Reindex(decode_payload(payload)?),
+        Opcode::Complete => Message::Complete(decode_payload(payload)?),
     };
     Ok(Some(message))
 }
@@ -351,9 +516,12 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatRequest, Delta, DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES,
-        Message, Opcode, PROTOCOL_VERSION, ServerError, Stop, Welcome, read_message, write_message,
+        ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
+        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
+        QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
+        ToolResultEvent, Welcome, read_message, write_message,
     };
+    use crate::document::{InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole};
     use std::io::Cursor;
 
@@ -382,6 +550,10 @@ mod tests {
                 text: "Hello".to_string(),
             }],
             model: Some("model".to_string()),
+            permission: Permission::AskTerminal,
+            input_lock: InputLock::HalfOpen,
+            projects: vec!["D:\\rin".to_string()],
+            queue: "next".to_string(),
         }));
         round_trip(&Message::Stop(Stop { stream_id: 7 }));
         round_trip(&Message::Delta(Delta {
@@ -401,6 +573,49 @@ mod tests {
         round_trip(&Message::Error(ServerError {
             stream_id: Some(7),
             message: "failed".to_string(),
+        }));
+        round_trip(&Message::ToolCall(ToolCallEvent {
+            stream_id: 7,
+            name: "read_file".to_string(),
+            summary: "src/main.rs".to_string(),
+            arguments: "{}".to_string(),
+        }));
+        round_trip(&Message::ToolResult(ToolResultEvent {
+            stream_id: 7,
+            name: "read_file".to_string(),
+            ok: true,
+            summary: "read src/main.rs, 3 lines".to_string(),
+            output: "1: fn main() {}".to_string(),
+        }));
+        round_trip(&Message::Question(QuestionEvent {
+            stream_id: 7,
+            body: "Question 1: Pick one".to_string(),
+        }));
+        round_trip(&Message::Queue(QueueEvent {
+            stream_id: 7,
+            content: "/keep continue".to_string(),
+        }));
+        round_trip(&Message::Confirm(ConfirmEvent {
+            stream_id: 7,
+            id: 1,
+            title: "Allow this operation?".to_string(),
+            detail: "terminal: ls".to_string(),
+        }));
+        round_trip(&Message::ConfirmReply(ConfirmReply {
+            stream_id: 7,
+            id: 1,
+            allow: true,
+        }));
+        round_trip(&Message::Reindex(ReindexRequest {
+            projects: vec!["D:\\rin".to_string()],
+        }));
+        round_trip(&Message::Complete(CompleteRequest {
+            stream_id: 7,
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                text: "Summarize".to_string(),
+            }],
+            model: None,
         }));
     }
 

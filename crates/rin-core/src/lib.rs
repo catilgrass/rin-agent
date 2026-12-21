@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod directories;
 pub mod document;
+pub mod mcp;
 pub mod opening;
 pub mod paths;
 pub mod protocol;
@@ -23,12 +24,14 @@ pub use directories::{
 pub use document::{
     DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
 };
+pub use mcp::{McpBinding, McpServer, McpTool};
 pub use opening::{build_opening, build_project_opening};
 pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
-    ChatRequest, DEFAULT_HOST, DEFAULT_PORT, Delta, DeltaKind, Done, FinishReason, FrameError,
-    Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION, ServerError, Stop, Welcome,
-    read_message, write_message,
+    ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
+    DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode,
+    PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
+    ToolResultEvent, Welcome, read_message, write_message,
 };
 pub use queue::{LeadSegment, has_segment, take_lead};
 pub use request::{ChatMessage, ChatRole, build_chat_messages};

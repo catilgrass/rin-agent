@@ -4,22 +4,24 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rin_core::{
-    ChatRequest, Delta, DeltaKind, Done, FinishReason, FrameError, Message, PROTOCOL_VERSION,
-    ServerError, Stop, Welcome, read_message, write_message,
+    ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done, FinishReason,
+    FrameError, Message, PROTOCOL_VERSION, QuestionEvent, QueueEvent, ServerError, Stop,
+    ToolCallEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
-use crate::provider::{self, Event, Outcome};
+use crate::agent::{self, RunOutcome, StreamControl};
+use crate::index;
+use crate::tools::{self, Decision, Emitter};
 
 /// Timeout for the handshake and for writing to a client that stops reading.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-type ActiveStreams = Arc<Mutex<HashMap<u32, Arc<AtomicBool>>>>;
+type ActiveStreams = Arc<Mutex<HashMap<u32, Arc<StreamControl>>>>;
 
 enum Handshake {
     Accepted,
@@ -27,6 +29,7 @@ enum Handshake {
 }
 
 pub fn serve(config: &ServerConfig) -> io::Result<()> {
+    tools::init_shell();
     let token = if config.token_auth {
         Some(rin_core::load_or_create_token().map_err(io::Error::other)?)
     } else {
@@ -64,7 +67,10 @@ fn handle_connection(stream: TcpStream, expected_token: Option<&str>) -> io::Res
     loop {
         match read_message(&mut reader) {
             Ok(Some(Message::Chat(request))) => start_stream(request, &writer, &active),
+            Ok(Some(Message::Complete(request))) => start_complete(request, &writer, &active),
             Ok(Some(Message::Stop(stop))) => cancel_stream(&stop, &active),
+            Ok(Some(Message::ConfirmReply(reply))) => reply_confirm(&reply, &active),
+            Ok(Some(Message::Reindex(request))) => index::rebuild(&request.projects),
             Ok(Some(Message::Hello(_))) => {
                 if let Err(error) = send_error(&writer, None, "connection is already authenticated")
                 {
@@ -130,13 +136,16 @@ fn handshake(
     Ok(Handshake::Accepted)
 }
 
-fn start_stream(request: ChatRequest, writer: &Arc<Mutex<TcpStream>>, active: &ActiveStreams) {
-    let stream_id = request.stream_id;
-    let cancel = Arc::new(AtomicBool::new(false));
+fn register_stream(
+    stream_id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    active: &ActiveStreams,
+) -> Option<Arc<StreamControl>> {
+    let control = Arc::new(StreamControl::new());
     let duplicate = {
         let mut map = lock(active);
         if let Entry::Vacant(slot) = map.entry(stream_id) {
-            slot.insert(Arc::clone(&cancel));
+            slot.insert(Arc::clone(&control));
             false
         } else {
             true
@@ -147,25 +156,87 @@ fn start_stream(request: ChatRequest, writer: &Arc<Mutex<TcpStream>>, active: &A
         if let Err(error) = send_error(writer, Some(stream_id), &message) {
             eprintln!("rin: backend send failed: {error}");
         }
-        return;
+        return None;
     }
+    Some(control)
+}
+
+fn start_stream(request: ChatRequest, writer: &Arc<Mutex<TcpStream>>, active: &ActiveStreams) {
+    let stream_id = request.stream_id;
+    let Some(control) = register_stream(stream_id, writer, active) else {
+        return;
+    };
     let writer = Arc::clone(writer);
     let active = Arc::clone(active);
-    std::thread::spawn(move || run_stream(stream_id, &request, &writer, &active, &cancel));
+    std::thread::spawn(move || run_stream(stream_id, &request, &writer, &control, &active));
+}
+
+fn start_complete(
+    request: CompleteRequest,
+    writer: &Arc<Mutex<TcpStream>>,
+    active: &ActiveStreams,
+) {
+    let stream_id = request.stream_id;
+    let Some(control) = register_stream(stream_id, writer, active) else {
+        return;
+    };
+    let writer = Arc::clone(writer);
+    let active = Arc::clone(active);
+    std::thread::spawn(move || run_complete(stream_id, &request, &writer, &control, &active));
 }
 
 fn run_stream(
     stream_id: u32,
     request: &ChatRequest,
     writer: &Arc<Mutex<TcpStream>>,
+    control: &Arc<StreamControl>,
     active: &ActiveStreams,
-    cancel: &Arc<AtomicBool>,
 ) {
-    let mut emit = |event: Event| send_delta(writer, stream_id, event);
-    let result = provider::stream_chat(request, cancel, &mut emit);
+    let mut sink = StreamSink {
+        writer: Arc::clone(writer),
+        stream_id,
+        control: Arc::clone(control),
+    };
+    finish_stream(
+        stream_id,
+        agent::run(request, control, &mut sink),
+        writer,
+        active,
+    );
+}
+
+fn run_complete(
+    stream_id: u32,
+    request: &CompleteRequest,
+    writer: &Arc<Mutex<TcpStream>>,
+    control: &Arc<StreamControl>,
+    active: &ActiveStreams,
+) {
+    let mut sink = StreamSink {
+        writer: Arc::clone(writer),
+        stream_id,
+        control: Arc::clone(control),
+    };
+    finish_stream(
+        stream_id,
+        agent::complete(request, control, &mut sink),
+        writer,
+        active,
+    );
+}
+
+fn finish_stream(
+    stream_id: u32,
+    result: Result<RunOutcome, String>,
+    writer: &Arc<Mutex<TcpStream>>,
+    active: &ActiveStreams,
+) {
     let message = match result {
-        Ok(Outcome::Done(finish)) => Message::Done(Done { stream_id, finish }),
-        Ok(Outcome::Stopped) => Message::Done(Done {
+        Ok(RunOutcome::Done) => Message::Done(Done {
+            stream_id,
+            finish: FinishReason::Stop,
+        }),
+        Ok(RunOutcome::Stopped) => Message::Done(Done {
             stream_id,
             finish: FinishReason::Stopped,
         }),
@@ -180,20 +251,80 @@ fn run_stream(
     lock(active).remove(&stream_id);
 }
 
-fn send_delta(writer: &Arc<Mutex<TcpStream>>, stream_id: u32, event: Event) -> Result<(), String> {
-    let (kind, text) = match event {
-        Event::Text(text) => (DeltaKind::Text, text),
-        Event::Thinking(text) => (DeltaKind::Thinking, text),
-    };
-    send(
-        writer,
-        &Message::Delta(Delta {
-            stream_id,
+struct StreamSink {
+    writer: Arc<Mutex<TcpStream>>,
+    stream_id: u32,
+    control: Arc<StreamControl>,
+}
+
+impl StreamSink {
+    fn send(&self, message: &Message) -> Result<(), String> {
+        send(&self.writer, message).map_err(|error| format!("connection write failed: {error}"))
+    }
+}
+
+impl Emitter for StreamSink {
+    fn delta(&mut self, kind: DeltaKind, text: &str) -> Result<(), String> {
+        self.send(&Message::Delta(Delta {
+            stream_id: self.stream_id,
             kind,
-            text,
-        }),
-    )
-    .map_err(|error| format!("connection write failed: {error}"))
+            text: text.to_string(),
+        }))
+    }
+
+    fn tool_call(&mut self, name: &str, summary: &str, arguments: &str) -> Result<(), String> {
+        self.send(&Message::ToolCall(ToolCallEvent {
+            stream_id: self.stream_id,
+            name: name.to_string(),
+            summary: summary.to_string(),
+            arguments: arguments.to_string(),
+        }))
+    }
+
+    fn tool_result(
+        &mut self,
+        name: &str,
+        ok: bool,
+        summary: &str,
+        output: &str,
+    ) -> Result<(), String> {
+        self.send(&Message::ToolResult(ToolResultEvent {
+            stream_id: self.stream_id,
+            name: name.to_string(),
+            ok,
+            summary: summary.to_string(),
+            output: output.to_string(),
+        }))
+    }
+
+    fn question(&mut self, body: &str) -> Result<(), String> {
+        self.send(&Message::Question(QuestionEvent {
+            stream_id: self.stream_id,
+            body: body.to_string(),
+        }))
+    }
+
+    fn queue(&mut self, content: &str) -> Result<(), String> {
+        self.send(&Message::Queue(QueueEvent {
+            stream_id: self.stream_id,
+            content: content.to_string(),
+        }))
+    }
+
+    fn confirm(&mut self, title: &str, detail: &str) -> Result<Decision, String> {
+        let id = self.control.begin_confirm();
+        self.send(&Message::Confirm(ConfirmEvent {
+            stream_id: self.stream_id,
+            id,
+            title: title.to_string(),
+            detail: detail.to_string(),
+        }))?;
+        match self.control.wait_confirm(id) {
+            Some(true) => Ok(Decision::Allow),
+            Some(false) => Ok(Decision::Deny),
+            None => Ok(Decision::Cancelled),
+        }
+    }
 }
 
 fn send(writer: &Arc<Mutex<TcpStream>>, message: &Message) -> io::Result<()> {
@@ -219,16 +350,28 @@ fn send_error(
 }
 
 fn cancel_stream(stop: &Stop, active: &ActiveStreams) {
-    let cancel = lock(active).get(&stop.stream_id).cloned();
-    if let Some(cancel) = cancel {
-        cancel.store(true, Ordering::Relaxed);
+    let control = lock(active).get(&stop.stream_id).cloned();
+    if let Some(control) = control {
+        control.cancel();
+    }
+}
+
+fn reply_confirm(reply: &ConfirmReply, active: &ActiveStreams) {
+    let control = lock(active).get(&reply.stream_id).cloned();
+    if let Some(control) = control
+        && !control.reply_confirm(reply.id, reply.allow)
+    {
+        eprintln!(
+            "rin: confirmation {} for stream {} was not pending",
+            reply.id, reply.stream_id
+        );
     }
 }
 
 fn cancel_all(active: &ActiveStreams) {
-    let cancels: Vec<Arc<AtomicBool>> = lock(active).values().cloned().collect();
-    for cancel in cancels {
-        cancel.store(true, Ordering::Relaxed);
+    let controls: Vec<Arc<StreamControl>> = lock(active).values().cloned().collect();
+    for control in controls {
+        control.cancel();
     }
 }
 

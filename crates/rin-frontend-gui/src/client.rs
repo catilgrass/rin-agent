@@ -17,6 +17,32 @@ pub enum BackendEvent {
         kind: DeltaKind,
         text: String,
     },
+    /// Tool call element.
+    ToolCall {
+        stream_id: u32,
+        name: String,
+        summary: String,
+        arguments: String,
+    },
+    /// Tool result element.
+    ToolResult {
+        stream_id: u32,
+        name: String,
+        ok: bool,
+        summary: String,
+        output: String,
+    },
+    /// Blocking question element.
+    Question { stream_id: u32, body: String },
+    /// Input queue replacement.
+    Queue { stream_id: u32, content: String },
+    /// Blocking confirmation request.
+    Confirm {
+        stream_id: u32,
+        id: u32,
+        title: String,
+        detail: String,
+    },
     /// Stream completion.
     Done { stream_id: u32 },
     /// Error reported by the backend.
@@ -113,6 +139,48 @@ pub fn spawn_reader(
                         stream_id,
                         kind: delta.kind,
                         text: delta.text,
+                    },
+                    false,
+                ),
+                Ok(Some(Message::ToolCall(call))) if call.stream_id == stream_id => (
+                    BackendEvent::ToolCall {
+                        stream_id,
+                        name: call.name,
+                        summary: call.summary,
+                        arguments: call.arguments,
+                    },
+                    false,
+                ),
+                Ok(Some(Message::ToolResult(result))) if result.stream_id == stream_id => (
+                    BackendEvent::ToolResult {
+                        stream_id,
+                        name: result.name,
+                        ok: result.ok,
+                        summary: result.summary,
+                        output: result.output,
+                    },
+                    false,
+                ),
+                Ok(Some(Message::Question(question))) if question.stream_id == stream_id => (
+                    BackendEvent::Question {
+                        stream_id,
+                        body: question.body,
+                    },
+                    false,
+                ),
+                Ok(Some(Message::Queue(queue))) if queue.stream_id == stream_id => (
+                    BackendEvent::Queue {
+                        stream_id,
+                        content: queue.content,
+                    },
+                    false,
+                ),
+                Ok(Some(Message::Confirm(confirm))) if confirm.stream_id == stream_id => (
+                    BackendEvent::Confirm {
+                        stream_id,
+                        id: confirm.id,
+                        title: confirm.title,
+                        detail: confirm.detail,
                     },
                     false,
                 ),

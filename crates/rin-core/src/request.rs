@@ -26,17 +26,27 @@ pub struct ChatMessage {
 
 /// Converts context elements to chat messages for the model.
 ///
-/// Empty bodies are skipped. Element order is preserved.
+/// Empty bodies are skipped. Element order is preserved. Assistant bodies are
+/// cut at the first `;;` reply breakpoint so the hidden tail stays out of the
+/// next request.
 #[must_use]
 pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     for element in &session.elements {
-        let text = element.body.trim();
+        let body = if element.kind == ElementKind::Assistant {
+            element
+                .body
+                .split_once(";;")
+                .map_or(element.body.as_str(), |(before, _)| before)
+        } else {
+            element.body.as_str()
+        };
+        let text = body.trim();
         if text.is_empty() {
             continue;
         }
         let role = match element.kind {
-            ElementKind::System | ElementKind::Skills => ChatRole::System,
+            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => ChatRole::System,
             ElementKind::User | ElementKind::Answer | ElementKind::ToolResult => ChatRole::User,
             ElementKind::Assistant
             | ElementKind::Thinking
@@ -55,6 +65,20 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
 mod tests {
     use super::{ChatMessage, ChatRole, build_chat_messages};
     use crate::document::{ElementKind, Session};
+
+    #[test]
+    fn drops_assistant_text_after_a_reply_breakpoint() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "First");
+        session.push(
+            ElementKind::Assistant,
+            Some(1),
+            "Sent to the model;;shown dimmed in the UI",
+        );
+        let messages = build_chat_messages(&session);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].text, "Sent to the model");
+    }
 
     #[test]
     fn maps_element_kinds_to_roles_in_order() {
