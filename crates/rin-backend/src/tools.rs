@@ -1,16 +1,24 @@
 //! Built-in tool definitions and execution for the agent loop.
 
+use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use rin_core::{DeltaKind, InputLock, McpBinding, OutputStream, Permission, is_ssh_directory, mcp};
+use alacritty_terminal::event::{VoidListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Point};
+use alacritty_terminal::term::{Config as TerminalConfig, Osc52, Term};
+use alacritty_terminal::tty::{
+    self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
+};
+use alacritty_terminal::vte::ansi::Processor;
+use rin_core::{DeltaKind, InputLock, McpBinding, Permission, is_ssh_directory, mcp};
 use serde_json::{Value, json};
 
 use crate::agent::StreamControl;
@@ -23,6 +31,20 @@ const MAX_READ_LINES: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Terminal command timeout.
 const TERMINAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Terminal screen width in columns.
+const TERMINAL_COLUMNS: u16 = 120;
+/// Terminal screen height in rows.
+const TERMINAL_ROWS: u16 = 40;
+/// Scrollback lines retained by the emulated terminal.
+const TERMINAL_SCROLLBACK: usize = 2000;
+/// Minimum interval between live terminal snapshots.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+/// Poll interval for PTY output and child state.
+const READ_INTERVAL: Duration = Duration::from_millis(5);
+/// Quiet period after shell exit before the terminal content is finalized.
+const DRAIN_GRACE: Duration = Duration::from_millis(60);
+/// Grace period for a terminated shell before giving up.
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 /// Search timeout.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -50,8 +72,8 @@ pub trait Emitter {
         summary: &str,
         output: &str,
     ) -> Result<(), String>;
-    /// Sends one chunk of output from a running tool.
-    fn tool_output(&mut self, stream: OutputStream, text: &str) -> Result<(), String>;
+    /// Replaces the live output of a running tool with a rendered snapshot.
+    fn tool_output(&mut self, text: &str) -> Result<(), String>;
     /// Sends a blocking question element.
     fn question(&mut self, body: &str) -> Result<(), String>;
     /// Sends an input queue replacement.
@@ -942,43 +964,179 @@ fn find_executable(name: &str) -> Option<String> {
     None
 }
 
-struct OutputChunk {
-    stream: OutputStream,
-    bytes: Vec<u8>,
+struct ScreenSize {
+    columns: usize,
+    screen_lines: usize,
 }
 
-#[derive(Default)]
-struct Utf8Decoder {
-    pending: Vec<u8>,
-}
-
-impl Utf8Decoder {
-    fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(text) => {
-                let out = text.to_string();
-                self.pending.clear();
-                out
-            }
-            Err(error) if error.error_len().is_none() => {
-                let valid = error.valid_up_to();
-                let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                out
-            }
-            Err(_) => {
-                let out = String::from_utf8_lossy(&self.pending).into_owned();
-                self.pending.clear();
-                out
-            }
-        }
+impl Dimensions for ScreenSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
     }
 
-    fn finish(&mut self) -> String {
-        let out = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        out
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+fn terminal_config() -> TerminalConfig {
+    TerminalConfig {
+        scrolling_history: TERMINAL_SCROLLBACK,
+        osc52: Osc52::Disabled,
+        ..TerminalConfig::default()
+    }
+}
+
+fn screen_text<T>(term: &Term<T>) -> String {
+    let start = Point::new(term.topmost_line(), Column(0));
+    let end = Point::new(term.bottommost_line(), term.last_column());
+    let raw = term.bounds_to_string(start, end);
+    let lines: Vec<&str> = raw.split('\n').map(str::trim_end).collect();
+    let first = lines
+        .iter()
+        .position(|line| !line.is_empty())
+        .unwrap_or(lines.len());
+    let last = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(first, |index| index + 1);
+    lines[first..last].join("\n")
+}
+
+#[cfg(windows)]
+type ProcessId = usize;
+#[cfg(unix)]
+type ProcessId = libc::pid_t;
+
+#[cfg(windows)]
+fn process_id(pty: &tty::Pty) -> ProcessId {
+    pty.child_watcher().raw_handle().addr()
+}
+
+#[cfg(unix)]
+fn process_id(pty: &tty::Pty) -> ProcessId {
+    i32::try_from(pty.child().id()).unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn terminate_process(process: ProcessId) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    if process == 0 {
+        return false;
+    }
+    // SAFETY: the handle belongs to the live PTY child watcher and TerminateProcess does not take ownership.
+    unsafe { TerminateProcess(process as HANDLE, 1) != 0 }
+}
+
+#[cfg(unix)]
+fn terminate_process(process: ProcessId) -> bool {
+    if process <= 0 {
+        return false;
+    }
+    // SAFETY: the PTY shell is a session leader, so a negative pid targets its process group and never the backend.
+    let group = unsafe { libc::kill(-process, libc::SIGKILL) };
+    if group == 0 {
+        return true;
+    }
+    // SAFETY: falling back to the shell pid avoids killing an unrelated process group if the group already disappeared.
+    unsafe { libc::kill(process, libc::SIGKILL) == 0 }
+}
+
+#[cfg(windows)]
+fn pty_program(program: &str) -> String {
+    if program.contains(' ') || program.contains('\t') {
+        format!("\"{program}\"")
+    } else {
+        program.to_string()
+    }
+}
+
+#[cfg(not(windows))]
+fn pty_program(program: &str) -> String {
+    program.to_string()
+}
+
+fn shell_invocation(command: &str) -> (String, Vec<String>) {
+    match shell() {
+        Shell::PowerShell(program) => (
+            pty_program(program),
+            vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                command.to_string(),
+            ],
+        ),
+        Shell::Posix(program) => (
+            pty_program(program),
+            vec!["-c".to_string(), command.to_string()],
+        ),
+    }
+}
+
+fn pty_options(program: String, args: Vec<String>, cwd: &Path) -> PtyOptions {
+    #[cfg(windows)]
+    {
+        PtyOptions {
+            shell: Some(PtyShell::new(program, args)),
+            working_directory: Some(cwd.to_path_buf()),
+            drain_on_exit: true,
+            env: HashMap::new(),
+            escape_args: true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        PtyOptions {
+            shell: Some(PtyShell::new(program, args)),
+            working_directory: Some(cwd.to_path_buf()),
+            drain_on_exit: true,
+            env: HashMap::new(),
+            child_signal_mask: tty::SignalMask::current().ok(),
+        }
+    }
+}
+
+struct ActiveTerminal {
+    pty: tty::Pty,
+    term: Term<VoidListener>,
+    processor: Processor,
+    process: ProcessId,
+}
+
+impl ActiveTerminal {
+    fn start(command: &str, cwd: &Path) -> Result<Self, String> {
+        let (program, args) = shell_invocation(command);
+        let options = pty_options(program, args, cwd);
+        let window_size = WindowSize {
+            num_lines: TERMINAL_ROWS,
+            num_cols: TERMINAL_COLUMNS,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let pty = tty::new(&options, window_size, 0)
+            .map_err(|error| format!("cannot start shell in `{}`: {error}", display_path(cwd)))?;
+        let process = process_id(&pty);
+        let term = Term::new(
+            terminal_config(),
+            &ScreenSize {
+                columns: usize::from(TERMINAL_COLUMNS),
+                screen_lines: usize::from(TERMINAL_ROWS),
+            },
+            VoidListener,
+        );
+        Ok(Self {
+            pty,
+            term,
+            processor: Processor::default(),
+            process,
+        })
     }
 }
 
@@ -1005,27 +1163,27 @@ fn terminal(
     }
     let multiple = dirs.len() > 1;
     let mut runs: Vec<(PathBuf, TerminalRun)> = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        if multiple {
-            let header = format!("[cwd] {}\n", display_path(dir));
-            emitter.tool_output(OutputStream::Stdout, &header)?;
-        }
-        let mut process = shell_command(&command, dir);
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match process.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return Ok(failure(
-                    "terminal",
-                    &display,
-                    format!("cannot start shell in `{}`: {error}", display_path(dir)),
-                ));
+    let mut completed = String::new();
+    for (position, dir) in dirs.iter().enumerate() {
+        let prefix = if multiple {
+            let mut prefix = completed.clone();
+            if position > 0 {
+                prefix.push_str("\n\n");
             }
+            writeln!(prefix, "[cwd] {}", display_path(dir)).unwrap_or(());
+            prefix
+        } else {
+            String::new()
         };
-        let run = run_terminal(&mut child, control, emitter)?;
+        let active = match ActiveTerminal::start(&command, dir) {
+            Ok(active) => active,
+            Err(message) => return Ok(failure("terminal", &display, message)),
+        };
+        let run = run_terminal(active, control, emitter, &prefix)?;
+        if multiple {
+            completed = prefix;
+            completed.push_str(&run.screen);
+        }
         let cancelled = run.cancelled;
         runs.push((dir.clone(), run));
         if cancelled {
@@ -1049,7 +1207,7 @@ fn single_outcome(display: &str, run: &TerminalRun) -> ToolOutcome {
     } else {
         format!("terminal {display}, exit {code}")
     };
-    let output = format_terminal_output(&run.stdout, &run.stderr, run.cancelled, run.timed_out);
+    let output = format_terminal_output(&run.screen, run.cancelled, run.timed_out);
     ToolOutcome {
         ok,
         summary,
@@ -1068,8 +1226,7 @@ fn multiple_outcome(display: &str, runs: &[(PathBuf, TerminalRun)], total: usize
         }
         writeln!(output, "[cwd] {}", display_path(dir)).unwrap_or(());
         output.push_str(&format_terminal_output(
-            &run.stdout,
-            &run.stderr,
+            &run.screen,
             run.cancelled,
             run.timed_out,
         ));
@@ -1093,147 +1250,132 @@ fn multiple_outcome(display: &str, runs: &[(PathBuf, TerminalRun)], total: usize
     }
 }
 
-fn shell_command(command: &str, cwd: &Path) -> Command {
-    let mut process = match shell() {
-        Shell::PowerShell(shell) => {
-            let mut process = Command::new(shell);
-            process.args(["-NoLogo", "-NoProfile", "-Command", command]);
-            process
-        }
-        Shell::Posix(shell) => {
-            let mut process = Command::new(shell);
-            process.args(["-c", command]);
-            process
-        }
-    };
-    process.current_dir(cwd);
-    process
-}
-
 struct TerminalRun {
     status: Option<ExitStatus>,
     cancelled: bool,
     timed_out: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    screen: String,
 }
 
 fn run_terminal(
-    child: &mut Child,
+    mut active: ActiveTerminal,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
+    prefix: &str,
 ) -> Result<TerminalRun, String> {
-    let (sender, receiver) = mpsc::channel();
-    let stdout_reader = spawn_reader(child.stdout.take(), OutputStream::Stdout, sender.clone());
-    let stderr_reader = spawn_reader(child.stderr.take(), OutputStream::Stderr, sender);
     let start = Instant::now();
-    let mut timed_out = false;
-    let mut cancelled = false;
     let mut status = None;
-    let mut disconnected = false;
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut stdout_decoder = Utf8Decoder::default();
-    let mut stderr_decoder = Utf8Decoder::default();
+    let mut exited = false;
+    let mut exited_at = None;
+    let mut last_output = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let mut stopped_at: Option<Instant> = None;
+    let mut dirty = true;
+    let mut last_emit: Option<String> = None;
+    let mut last_snapshot: Option<Instant> = None;
+    let mut buffer = [0_u8; 8192];
+    // Poll the PTY directly because alacritty's Windows event loop drains once on child exit and can lose trailing ConPTY output.
     loop {
-        if !cancelled && !timed_out {
+        loop {
+            match active.pty.reader().read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    active.processor.advance(&mut active.term, &buffer[..read]);
+                    last_output = Instant::now();
+                    dirty = true;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        if let Some(deadline) = active.processor.sync_timeout().sync_timeout()
+            && deadline <= Instant::now()
+        {
+            active.processor.stop_sync(&mut active.term);
+            dirty = true;
+        }
+        if !exited && let Some(tty::ChildEvent::Exited(exit)) = active.pty.next_child_event() {
+            exited = true;
+            status = exit;
+            exited_at = Some(Instant::now());
+        }
+        if !exited && !cancelled && !timed_out {
             if control.is_cancelled() {
                 cancelled = true;
-                let _ = child.kill();
-                let _ = child.wait();
-            } else if status.is_none() && start.elapsed() >= TERMINAL_TIMEOUT {
+                let _ = terminate_process(active.process);
+                stopped_at = Some(Instant::now());
+            } else if start.elapsed() >= TERMINAL_TIMEOUT {
                 timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
-            } else if status.is_none() {
-                match child.try_wait() {
-                    Ok(Some(code)) => status = Some(code),
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("cannot wait for shell: {error}"));
-                    }
-                }
+                let _ = terminate_process(active.process);
+                stopped_at = Some(Instant::now());
             }
         }
-        loop {
-            match receiver.try_recv() {
-                Ok(chunk) => {
-                    let (bytes, decoder, stream) = match chunk.stream {
-                        OutputStream::Stdout => {
-                            (&mut stdout_bytes, &mut stdout_decoder, OutputStream::Stdout)
-                        }
-                        OutputStream::Stderr => {
-                            (&mut stderr_bytes, &mut stderr_decoder, OutputStream::Stderr)
-                        }
-                    };
-                    bytes.extend_from_slice(&chunk.bytes);
-                    let text = decoder.push(&chunk.bytes);
-                    if !text.is_empty() {
-                        emit_child_output(child, emitter, stream, &text)?;
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        let process_done = status.is_some() || cancelled || timed_out;
-        if process_done && disconnected {
+        if !exited && stopped_at.is_some_and(|at| at.elapsed() >= TERMINATE_GRACE) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let now = Instant::now();
+        let due = last_snapshot.is_none_or(|at| now.duration_since(at) >= SNAPSHOT_INTERVAL);
+        if dirty && due {
+            let screen = screen_text(&active.term);
+            let live = live_body(prefix, &screen);
+            if let Err(error) = emit_live(emitter, &mut last_emit, live) {
+                let _ = terminate_process(active.process);
+                return Err(error);
+            }
+            last_snapshot = Some(now);
+            dirty = false;
+        }
+        if let Some(exit_at) = exited_at
+            && exit_at.elapsed() >= DRAIN_GRACE
+            && last_output.elapsed() >= DRAIN_GRACE
+        {
+            break;
+        }
+        std::thread::sleep(READ_INTERVAL);
     }
-    let tail = stdout_decoder.finish();
-    if !tail.is_empty() {
-        emit_child_output(child, emitter, OutputStream::Stdout, &tail)?;
+    // Flush a pending synchronized update so buffered output reaches the final screen.
+    active.processor.stop_sync(&mut active.term);
+    let screen = screen_text(&active.term);
+    let live = live_body(prefix, &screen);
+    if let Err(error) = emit_live(emitter, &mut last_emit, live) {
+        let _ = terminate_process(active.process);
+        return Err(error);
     }
-    let tail = stderr_decoder.finish();
-    if !tail.is_empty() {
-        emit_child_output(child, emitter, OutputStream::Stderr, &tail)?;
-    }
-    let _ = stdout_reader.join();
-    let _ = stderr_reader.join();
     Ok(TerminalRun {
         status,
         cancelled,
         timed_out,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        screen,
     })
 }
 
-fn emit_child_output(
-    child: &mut Child,
+fn emit_live(
     emitter: &mut dyn Emitter,
-    stream: OutputStream,
-    text: &str,
+    last: &mut Option<String>,
+    live: String,
 ) -> Result<(), String> {
-    if let Err(error) = emitter.tool_output(stream, text) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+    if live.is_empty() || last.as_deref() == Some(live.as_str()) {
+        return Ok(());
     }
+    emitter.tool_output(&live)?;
+    *last = Some(live);
     Ok(())
 }
 
-fn format_terminal_output(
-    stdout: &[u8],
-    stderr: &[u8],
-    cancelled: bool,
-    timed_out: bool,
-) -> String {
-    let mut output = String::from_utf8_lossy(stdout).to_string();
-    if !stderr.is_empty() {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str("[stderr]\n");
-        output.push_str(&String::from_utf8_lossy(stderr));
+fn live_body(prefix: &str, screen: &str) -> String {
+    if prefix.is_empty() {
+        return truncate_output(screen);
     }
+    let mut text = String::with_capacity(prefix.len() + screen.len());
+    text.push_str(prefix);
+    text.push_str(screen);
+    truncate_output(&text)
+}
+
+fn format_terminal_output(screen: &str, cancelled: bool, timed_out: bool) -> String {
+    let mut output = screen.to_string();
     if cancelled {
         output.push_str("\n[cancelled]");
     }
@@ -1241,41 +1383,6 @@ fn format_terminal_output(
         output.push_str("\n[timed out]");
     }
     output
-}
-
-fn spawn_reader<R: Read + Send + 'static>(
-    reader: Option<R>,
-    stream: OutputStream,
-    sender: Sender<OutputChunk>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let Some(mut reader) = reader else {
-            return;
-        };
-        let mut buffer = [0_u8; 4096];
-        let mut sent = 0_usize;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if sent >= MAX_OUTPUT_BYTES {
-                        continue;
-                    }
-                    let take = (MAX_OUTPUT_BYTES - sent).min(read);
-                    sent += take;
-                    if sender
-                        .send(OutputChunk {
-                            stream,
-                            bytes: buffer[..take].to_vec(),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    })
 }
 
 fn truncate_output(output: &str) -> String {
@@ -1292,18 +1399,24 @@ fn truncate_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Emitter, Shell, Utf8Decoder, call_summary, format_question, only_keep_changed,
-        shell_description, terminal, terminal_dirs, workspace_note,
+        Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, call_summary,
+        format_question, only_keep_changed, screen_text, shell_description, terminal,
+        terminal_config, terminal_dirs, workspace_note,
     };
     use crate::agent::StreamControl;
-    use rin_core::{DeltaKind, OutputStream};
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::Term;
+    use alacritty_terminal::vte::ansi::Processor;
+    use rin_core::DeltaKind;
     use serde_json::json;
     use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[derive(Default)]
     struct RecordingEmitter {
-        chunks: Vec<(OutputStream, String)>,
+        snapshots: Vec<String>,
     }
 
     impl Emitter for RecordingEmitter {
@@ -1330,8 +1443,8 @@ mod tests {
             Ok(())
         }
 
-        fn tool_output(&mut self, stream: OutputStream, text: &str) -> Result<(), String> {
-            self.chunks.push((stream, text.to_string()));
+        fn tool_output(&mut self, text: &str) -> Result<(), String> {
+            self.snapshots.push(text.to_string());
             Ok(())
         }
 
@@ -1348,16 +1461,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decodes_utf8_across_chunks() {
-        let mut decoder = Utf8Decoder::default();
-        let bytes = "\u{4e2d}".as_bytes();
-        assert_eq!(decoder.push(&bytes[..1]), "");
-        assert_eq!(decoder.push(&bytes[1..]), "\u{4e2d}");
+    fn render_terminal(bytes: &[u8]) -> String {
+        let size = ScreenSize {
+            columns: usize::from(TERMINAL_COLUMNS),
+            screen_lines: usize::from(TERMINAL_ROWS),
+        };
+        let mut term = Term::new(terminal_config(), &size, VoidListener);
+        let mut processor: Processor = Processor::default();
+        processor.advance(&mut term, bytes);
+        screen_text(&term)
     }
 
     #[test]
-    fn streams_terminal_stdout_and_stderr() {
+    fn renders_terminal_control_sequences() {
+        assert_eq!(render_terminal(b"\x1b[31mred\x1b[0m\n"), "red");
+        assert_eq!(
+            render_terminal(b"progress 10%\r\x1b[Kprogress 100%\n"),
+            "progress 100%"
+        );
+        assert_eq!(render_terminal(b"old line\x1b[2K\rdone\n"), "done");
+        let width = usize::from(TERMINAL_COLUMNS);
+        let wrapped = "a".repeat(width + 5);
+        assert_eq!(render_terminal(format!("{wrapped}\n").as_bytes()), wrapped);
+    }
+
+    #[test]
+    fn streams_terminal_output_through_pty() {
         #[cfg(windows)]
         let command = "Write-Output out; [Console]::Error.WriteLine('err')";
         #[cfg(not(windows))]
@@ -1373,25 +1502,75 @@ mod tests {
             &mut emitter,
         )
         .expect("runs the terminal");
-        assert!(outcome.ok);
-        assert!(outcome.summary.contains("exit 0"));
-        let stdout: String = emitter
-            .chunks
-            .iter()
-            .filter(|(stream, _)| *stream == OutputStream::Stdout)
-            .map(|(_, text)| text.as_str())
-            .collect();
-        let stderr: String = emitter
-            .chunks
-            .iter()
-            .filter(|(stream, _)| *stream == OutputStream::Stderr)
-            .map(|(_, text)| text.as_str())
-            .collect();
-        assert_eq!(stdout.trim(), "out");
-        assert_eq!(stderr.trim(), "err");
-        assert!(outcome.output.contains("out"));
-        assert!(outcome.output.contains("[stderr]"));
-        assert!(outcome.output.contains("err"));
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert!(
+            outcome.summary.contains("exit 0"),
+            "summary: {}",
+            outcome.summary
+        );
+        #[cfg(windows)]
+        assert_eq!(outcome.output, "out\nerr", "output: {}", outcome.output);
+        #[cfg(not(windows))]
+        assert_eq!(outcome.output, "outerr", "output: {}", outcome.output);
+        assert!(!outcome.output.contains("[stderr]"));
+        let last = emitter.snapshots.last().expect("emits a snapshot");
+        assert_eq!(last, &outcome.output);
+    }
+
+    #[test]
+    fn preserves_quotes_in_terminal_commands() {
+        #[cfg(windows)]
+        let command = "Write-Output \"quoted value\"";
+        #[cfg(not(windows))]
+        let command = "printf 'quoted value'";
+        let dir = tempdir().expect("temp dir");
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut emitter = RecordingEmitter::default();
+        let control = StreamControl::new();
+        let outcome = terminal(
+            &json!({ "command": command }),
+            &dirs,
+            &control,
+            &mut emitter,
+        )
+        .expect("runs the terminal");
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert_eq!(outcome.output, "quoted value");
+    }
+
+    #[test]
+    fn cancels_terminal_command() {
+        #[cfg(windows)]
+        let command = "Start-Sleep -Seconds 10";
+        #[cfg(not(windows))]
+        let command = "sleep 10";
+        let dir = tempdir().expect("temp dir");
+        let dirs = vec![dir.path().to_path_buf()];
+        let control = Arc::new(StreamControl::new());
+        let cancel = Arc::clone(&control);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut emitter = RecordingEmitter::default();
+            let outcome = terminal(
+                &json!({ "command": command }),
+                &dirs,
+                &control,
+                &mut emitter,
+            )
+            .expect("runs the terminal");
+            let _ = sender.send(outcome);
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.cancel();
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminal stops after cancellation");
+        assert!(!outcome.ok);
+        assert!(
+            outcome.summary.contains("cancelled"),
+            "summary: {}",
+            outcome.summary
+        );
     }
 
     #[test]

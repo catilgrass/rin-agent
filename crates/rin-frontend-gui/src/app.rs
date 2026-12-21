@@ -22,11 +22,11 @@ use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
-    ElementKind, ForkInfo, FrontMatter, InputLock, Message, OutputStream, Permission,
-    ReindexRequest, Session, SessionFile, SessionNode, Stop, add_pinned_directory,
-    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
-    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
-    rename_session, save_pinned_directories, sessions_dir, take_lead, write_message,
+    ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
+    SessionFile, SessionNode, Stop, add_pinned_directory, build_chat_messages, build_opening,
+    build_project_opening, delete_session, has_segment, home_dir, is_ssh_directory, list_sessions,
+    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
+    sessions_dir, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -167,8 +167,7 @@ struct LiveStream {
 struct StreamedResult {
     index: usize,
     summary: String,
-    stdout: String,
-    stderr: String,
+    output: String,
 }
 
 /// Active title-generation stream for a session still named `untitled`.
@@ -1730,11 +1729,9 @@ impl RinView {
                 summary,
                 output,
             } => self.on_live_tool_result(stream_id, &name, ok, &summary, &output, cx),
-            BackendEvent::ToolOutput {
-                stream_id,
-                stream,
-                text,
-            } => self.on_live_tool_output(stream_id, stream, &text, cx),
+            BackendEvent::ToolOutput { stream_id, text } => {
+                self.on_live_tool_output(stream_id, &text, cx);
+            }
             BackendEvent::Question { stream_id, body } => {
                 self.on_live_question(stream_id, body, window, cx);
             }
@@ -1821,13 +1818,7 @@ impl RinView {
         self.finish_live_update(cx);
     }
 
-    fn on_live_tool_output(
-        &mut self,
-        stream_id: u32,
-        stream: OutputStream,
-        text: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn on_live_tool_output(&mut self, stream_id: u32, text: &str, cx: &mut Context<'_, Self>) {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) || text.is_empty() {
             return;
         }
@@ -1856,8 +1847,7 @@ impl RinView {
                 live.streamed_result = Some(StreamedResult {
                     index,
                     summary,
-                    stdout: String::new(),
-                    stderr: String::new(),
+                    output: String::new(),
                 });
             }
             index
@@ -1870,11 +1860,9 @@ impl RinView {
             else {
                 return;
             };
-            match stream {
-                OutputStream::Stdout => result.stdout.push_str(text),
-                OutputStream::Stderr => result.stderr.push_str(text),
-            }
-            streamed_result_body(&result.summary, &result.stdout, &result.stderr)
+            result.output.clear();
+            result.output.push_str(text);
+            streamed_result_body(&result.summary, &result.output)
         };
         if let Some(element) = self.session.elements.get_mut(index) {
             element.body = body;
@@ -2087,7 +2075,7 @@ impl RinView {
                 && let Some(element) = self.session.elements.get_mut(result.index)
             {
                 let summary = result.summary.replacen(", running", ", interrupted", 1);
-                element.body = streamed_result_body(&summary, &result.stdout, &result.stderr);
+                element.body = streamed_result_body(&summary, &result.output);
             }
             self.live = None;
             self.pending_confirm = None;
@@ -3832,7 +3820,6 @@ impl RinView {
     }
 
     fn tool_fold(s: Scale, mono: &SharedString, text: &str) -> AnyElement {
-        let mut stderr = false;
         div()
             .mt(s.px(6.))
             .w_full()
@@ -3847,14 +3834,8 @@ impl RinView {
             .font_family(mono.clone())
             .text_size(s.px(11.5))
             .text_color(rgb(theme::CODE_BLOCK_FG))
-            .children(text.lines().map(move |line| {
-                if line.starts_with("[cwd]") {
-                    stderr = false;
-                }
-                if line.trim() == "[stderr]" {
-                    stderr = true;
-                }
-                let color = if line.contains("FAILED") || stderr {
+            .children(text.lines().map(|line| {
+                let color = if line.contains("FAILED") {
                     theme::RED
                 } else {
                     theme::CODE_BLOCK_FG
@@ -5472,18 +5453,11 @@ const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
     }
 }
 
-fn streamed_result_body(summary: &str, stdout: &str, stderr: &str) -> String {
+fn streamed_result_body(summary: &str, output: &str) -> String {
     let mut body = String::from(summary);
-    if !stdout.is_empty() {
+    if !output.is_empty() {
         body.push('\n');
-        body.push_str(stdout);
-    }
-    if !stderr.is_empty() {
-        if !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str("[stderr]\n");
-        body.push_str(stderr);
+        body.push_str(output);
     }
     body
 }
@@ -5771,15 +5745,15 @@ mod tests {
     #[test]
     fn builds_streamed_terminal_bodies_like_final_output() {
         assert_eq!(
-            streamed_result_body("terminal ls, running", "out\n", "warn\n"),
-            "terminal ls, running\nout\n[stderr]\nwarn\n"
+            streamed_result_body("terminal ls, running", "out\nwarn\n"),
+            "terminal ls, running\nout\nwarn\n"
         );
         assert_eq!(
-            streamed_result_body("terminal ls, running", "", "warn"),
-            "terminal ls, running\n[stderr]\nwarn"
+            streamed_result_body("terminal ls, running", ""),
+            "terminal ls, running"
         );
         assert_eq!(
-            streamed_result_body("terminal ls, running", "out", ""),
+            streamed_result_body("terminal ls, running", "out"),
             "terminal ls, running\nout"
         );
     }
