@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod queue;
 pub mod request;
 pub mod sessions;
+pub mod ui_state;
 
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::{
@@ -38,4 +39,8 @@ pub use request::{ChatMessage, ChatRole, build_chat_messages};
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,
     new_session_path, rename_session,
+};
+pub use ui_state::{
+    UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN,
+    load_ui_state, save_ui_state, ui_state_path,
 };

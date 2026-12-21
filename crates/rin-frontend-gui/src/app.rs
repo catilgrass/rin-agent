@@ -1,13 +1,15 @@
 //! The main window view: top bar, context document and the input queue.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
-    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Div, ElementId,
+    Entity, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta,
     ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, StyledText, Subscription, Svg, Window, canvas, div, prelude::FluentBuilder as _,
@@ -23,10 +25,10 @@ use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Stop, add_pinned_directory, build_chat_messages, build_opening,
-    build_project_opening, delete_session, has_segment, home_dir, is_ssh_directory, list_sessions,
-    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
-    sessions_dir, take_lead, write_message,
+    SessionFile, SessionNode, Stop, UiState, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
+    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
+    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
+    rename_session, save_pinned_directories, save_ui_state, sessions_dir, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -38,10 +40,6 @@ use crate::theme::tone;
 
 /// Pixels above the bottom that still count as stuck to the bottom.
 const BOTTOM_SLACK: f32 = 24.;
-/// Lowest UI scale reachable with Ctrl + wheel.
-const ZOOM_MIN: f32 = 0.5;
-/// Highest UI scale reachable with Ctrl + wheel.
-const ZOOM_MAX: f32 = 3.;
 /// Scale multiplier applied per whole wheel step.
 const ZOOM_STEP: f32 = 1.1;
 /// Pixel scroll delta that counts as one wheel step before clamping.
@@ -423,6 +421,9 @@ pub struct RinView {
     host: IpAddr,
     port: u16,
     zoom: f32,
+    window_width: f32,
+    window_height: f32,
+    row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     overlay: Overlay,
     settings: Settings,
     threshold: Entity<SliderState>,
@@ -436,8 +437,16 @@ pub struct RinView {
 }
 
 impl RinView {
-    pub fn new(window: &mut Window, host: IpAddr, port: u16, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        host: IpAddr,
+        port: u16,
+        zoom: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let startup = startup_session();
+        let zoom = normalized_zoom(zoom);
+        let (window_width, window_height) = window_size(window);
         let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Queue"));
         let initial_queue = startup.session.input.clone();
         input.update(cx, |state, cx| {
@@ -463,7 +472,11 @@ impl RinView {
             });
         let quit_subscription = cx.on_app_quit(|this, cx| {
             this.persist_session(cx, false);
+            this.persist_ui_state();
             async {}
+        });
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.on_window_bounds_changed(window);
         });
         let (pinned_dirs, pinned_error) = match load_pinned_directories() {
             Ok(entries) => (entries, None),
@@ -507,7 +520,10 @@ impl RinView {
             error: startup.error.or(pinned_error),
             host,
             port,
-            zoom: 1.,
+            zoom,
+            window_width,
+            window_height,
+            row_bounds: Rc::new(RefCell::new(Vec::new())),
             overlay: Overlay::None,
             settings: Settings { auto_compact: true },
             threshold,
@@ -516,11 +532,39 @@ impl RinView {
             folds: HashMap::new(),
             selected_options: BTreeSet::new(),
             focus,
-            markdown: theme::markdown_style(1.),
-            _subscriptions: vec![subscription, threshold_subscription, quit_subscription],
+            markdown: theme::markdown_style(zoom),
+            _subscriptions: vec![
+                subscription,
+                threshold_subscription,
+                quit_subscription,
+                bounds_subscription,
+            ],
         };
         view.request_reindex();
         view
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &Window) {
+        let (width, height) = window_size(window);
+        if (width - self.window_width).abs() < f32::EPSILON
+            && (height - self.window_height).abs() < f32::EPSILON
+        {
+            return;
+        }
+        self.window_width = width;
+        self.window_height = height;
+        self.persist_ui_state();
+    }
+
+    fn persist_ui_state(&self) {
+        let state = UiState {
+            width: self.window_width,
+            height: self.window_height,
+            zoom: self.zoom,
+        };
+        if let Err(error) = save_ui_state(&state) {
+            eprintln!("rin: cannot save UI state: {error}");
+        }
     }
 
     fn on_input_event(
@@ -2549,6 +2593,7 @@ impl RinView {
         }
         self.zoom = zoom;
         self.markdown = theme::markdown_style(zoom);
+        self.persist_ui_state();
         if self.stick {
             self.scroll.scroll_to_bottom();
         }
@@ -2809,46 +2854,141 @@ impl RinView {
         }
         let input = self.render_input_box(&mono, window, cx);
         let confirm = self.render_confirm_bar(&mono, cx);
+        let row_bounds = self.row_bounds.clone();
+        let element_count = self.session.elements.len();
+        let view_id = cx.entity_id();
+        let pinned = self.render_pinned_header(&mono, cx);
         div()
-            .id("context")
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(|_this, _event: &ScrollEvent, window, cx| {
-                // The scroll offset updates after user listeners run, so read it once the
-                // frame settles.
-                cx.on_next_frame(window, |this, _window, cx| {
-                    let offset = this.scroll.offset();
-                    let max = this.scroll.max_offset();
-                    let at_bottom = near_bottom(offset.y, max.y);
-                    if this.stick != at_bottom {
-                        this.stick = at_bottom;
-                        cx.notify();
-                    }
-                });
-            }))
-            .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
-                this.on_add_project(&drag.path, cx);
-            }))
-            .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
-                style.bg(tone(theme::ACCENT, 0.04))
-            })
             .child(
                 div()
+                    .id("context")
                     .flex()
                     .flex_col()
-                    .flex_none()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .min_h(relative(1.))
-                    .children(content)
-                    .child(div().flex_1())
-                    .child(confirm)
-                    .child(input),
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|_this, _event: &ScrollEvent, window, cx| {
+                        // The scroll offset updates after user listeners run, so read it once the
+                        // frame settles.
+                        cx.on_next_frame(window, |this, _window, cx| {
+                            let offset = this.scroll.offset();
+                            let max = this.scroll.max_offset();
+                            let at_bottom = near_bottom(offset.y, max.y);
+                            if this.stick != at_bottom {
+                                this.stick = at_bottom;
+                                cx.notify();
+                            }
+                        });
+                    }))
+                    .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                        this.on_add_project(&drag.path, cx);
+                    }))
+                    .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                        style.bg(tone(theme::ACCENT, 0.04))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w_full()
+                            .min_h(relative(1.))
+                            .on_children_prepainted(move |bounds, window, _cx| {
+                                let Some(first) = bounds.first() else {
+                                    row_bounds.borrow_mut().clear();
+                                    return;
+                                };
+                                let origin = first.origin.y;
+                                let next = bounds
+                                    .iter()
+                                    .take(element_count)
+                                    .map(|bounds| {
+                                        let mut row = *bounds;
+                                        row.origin.y -= origin;
+                                        row
+                                    })
+                                    .collect::<Vec<_>>();
+                                let changed = row_bounds_changed(&row_bounds.borrow(), &next);
+                                *row_bounds.borrow_mut() = next;
+                                if changed {
+                                    window.on_next_frame(move |_window, cx| cx.notify(view_id));
+                                }
+                            })
+                            .children(content)
+                            .child(div().flex_1())
+                            .child(confirm)
+                            .child(input),
+                    ),
             )
+            .when_some(pinned, gpui::ParentElement::child)
             .into_any_element()
+    }
+
+    fn render_pinned_header(
+        &self,
+        mono: &SharedString,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let s = Scale(self.zoom);
+        let offset = self.scroll.offset();
+        if offset.y >= px(0.) {
+            return None;
+        }
+        let index = {
+            let rows = self.row_bounds.borrow();
+            pinned_title_index(&rows, self.session.elements.len(), -offset.y, s.px(8.))?
+        };
+        let element = self.session.elements.get(index)?;
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == EditTarget::Element(index));
+        if editing {
+            return None;
+        }
+        let fold = self.fold_state(index, element);
+        let is_tool = matches!(
+            element.kind,
+            ElementKind::ToolCall | ElementKind::ToolResult
+        );
+        let header = if is_tool {
+            self.tool_header(mono, index, element, fold, ("pinned-fold", index), cx)
+        } else {
+            Self::fold_title(
+                s,
+                index,
+                Self::element_label(element.kind),
+                fold,
+                ("pinned-fold-head", index),
+                cx,
+            )
+        };
+        Some(
+            div()
+                .id("pinned-header")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .py(s.px(6.))
+                .pl(s.px(38.))
+                .pr(s.px(16.))
+                .bg(rgb(theme::BG_EDITOR))
+                .border_b_1()
+                .border_color(rgb(theme::LINE))
+                .block_mouse_except_scroll()
+                .child(header)
+                .into_any_element(),
+        )
     }
 
     fn render_element(
@@ -2952,8 +3092,9 @@ impl RinView {
             ElementKind::Assistant => {
                 self.assistant_body(mono, index, &element.body, assistant_fade)
             }
-            ElementKind::ToolCall => self.tool_body(mono, index, &element.body, true, fold, cx),
-            ElementKind::ToolResult => self.tool_body(mono, index, &element.body, false, fold, cx),
+            ElementKind::ToolCall | ElementKind::ToolResult => {
+                self.tool_body(mono, index, element, fold, cx)
+            }
             ElementKind::Question => self.question_body(index, &element.body, cx),
             ElementKind::Answer => Self::answer_body(s, &element.body),
         }
@@ -2969,7 +3110,7 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
-        let title = Self::fold_title(s, index, label, fold, cx);
+        let title = Self::fold_title(s, index, label, fold, ("fold-head", index), cx);
         let mut container = div().flex().flex_col().w_full().child(title);
         match fold {
             FoldState::Collapsed => {}
@@ -3006,6 +3147,7 @@ impl RinView {
         index: usize,
         label: &'static str,
         fold: FoldState,
+        id: impl Into<ElementId>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let caret = if fold == FoldState::Collapsed {
@@ -3014,7 +3156,7 @@ impl RinView {
             icons::caret_down()
         };
         div()
-            .id(("fold-head", index))
+            .id(id)
             .flex()
             .flex_row()
             .items_center()
@@ -3693,17 +3835,18 @@ impl RinView {
             .into_any_element()
     }
 
-    fn tool_body(
+    fn tool_header(
         &self,
         mono: &SharedString,
         index: usize,
-        body: &str,
-        is_call: bool,
+        element: &Element,
         fold: FoldState,
+        id: impl Into<ElementId>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
-        let (summary, rest) = content::split_tool_body(body);
+        let is_call = element.kind == ElementKind::ToolCall;
+        let (summary, _) = content::split_tool_body(&element.body);
         let (primary, detail) = if is_call {
             content::split_tool_call(summary)
         } else {
@@ -3714,13 +3857,14 @@ impl RinView {
         } else {
             icons::caret_down()
         };
-        let row = div()
-            .id(("fold", index))
+        div()
+            .id(id)
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(6.))
             .min_w_0()
+            .w_full()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.cycle_fold(index, cx);
@@ -3749,7 +3893,21 @@ impl RinView {
                         }))
                         .child(detail.to_owned()),
                 )
-            });
+            })
+            .into_any_element()
+    }
+
+    fn tool_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        fold: FoldState,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let (_, rest) = content::split_tool_body(&element.body);
+        let row = self.tool_header(mono, index, element, fold, ("fold", index), cx);
         let content = match fold {
             FoldState::Collapsed => None,
             FoldState::Half => {
@@ -5604,6 +5762,48 @@ fn near_bottom(offset_y: Pixels, max_y: Pixels) -> bool {
     offset_y + max_y <= px(BOTTOM_SLACK)
 }
 
+fn window_size(window: &Window) -> (f32, f32) {
+    let size = window.window_bounds().get_bounds().size;
+    let state = UiState {
+        width: size.width.as_f32(),
+        height: size.height.as_f32(),
+        ..UiState::default()
+    }
+    .normalized();
+    (state.width, state.height)
+}
+
+fn normalized_zoom(zoom: f32) -> f32 {
+    UiState {
+        zoom,
+        ..UiState::default()
+    }
+    .normalized()
+    .zoom
+}
+
+fn pinned_title_index(
+    rows: &[Bounds<Pixels>],
+    count: usize,
+    viewport_top: Pixels,
+    header_pad: Pixels,
+) -> Option<usize> {
+    let index = rows
+        .iter()
+        .take(count)
+        .position(|row| row.top() <= viewport_top && viewport_top < row.bottom())?;
+    let row = rows.get(index)?;
+    (row.top() + header_pad < viewport_top).then_some(index)
+}
+
+fn row_bounds_changed(previous: &[Bounds<Pixels>], next: &[Bounds<Pixels>]) -> bool {
+    previous.len() != next.len()
+        || previous.iter().zip(next).any(|(previous, next)| {
+            (previous.origin.y.as_f32() - next.origin.y.as_f32()).abs() > 0.01
+                || (previous.size.height.as_f32() - next.size.height.as_f32()).abs() > 0.01
+        })
+}
+
 fn zoom_lines(delta: &ScrollDelta) -> f32 {
     match delta {
         ScrollDelta::Lines(delta) => delta.y,
@@ -5696,9 +5896,9 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 mod tests {
     use super::{
         FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold, near_bottom,
-        streamed_result_body, zoom_after,
+        pinned_title_index, streamed_result_body, zoom_after,
     };
-    use gpui::px;
+    use gpui::{Bounds, point, px, size};
     use rin_core::{Element, ElementKind};
 
     #[test]
@@ -5765,6 +5965,21 @@ mod tests {
         assert!(near_bottom(px(-90.), px(100.)));
         assert!(!near_bottom(px(0.), px(500.)));
         assert!(!near_bottom(px(-400.), px(500.)));
+    }
+
+    #[test]
+    fn pins_the_title_after_the_row_header_crosses_the_top() {
+        let rows = [
+            Bounds::new(point(px(0.), px(0.)), size(px(300.), px(100.))),
+            Bounds::new(point(px(0.), px(100.)), size(px(300.), px(120.))),
+        ];
+        assert_eq!(pinned_title_index(&rows, 2, px(0.), px(8.)), None);
+        assert_eq!(pinned_title_index(&rows, 2, px(4.), px(8.)), None);
+        assert_eq!(pinned_title_index(&rows, 2, px(12.), px(8.)), Some(0));
+        assert_eq!(pinned_title_index(&rows, 2, px(100.), px(8.)), None);
+        assert_eq!(pinned_title_index(&rows, 2, px(115.), px(8.)), Some(1));
+        assert_eq!(pinned_title_index(&rows, 2, px(250.), px(8.)), None);
+        assert_eq!(pinned_title_index(&rows, 1, px(115.), px(8.)), None);
     }
 
     #[test]
