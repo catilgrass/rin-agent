@@ -3,6 +3,7 @@ members = [
     "crates/rin",
     "crates/rin-backend",
     "crates/rin-core",
+    "crates/rin-debugger",
     "crates/rin-frontend-gui",
     "crates/rin-frontend-tui",
 ]

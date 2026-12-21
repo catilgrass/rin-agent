@@ -1,0 +1,8 @@
+[package]
+name = "rin-debugger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,2 @@
+[alias]
+debug-run = "run --package rin-debugger --bin rin-debugger"

@@ -4959,6 +4959,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rin-debugger"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "rin-frontend-gui"
 version = "0.1.0"
 dependencies = [
