@@ -34,7 +34,7 @@ pub use protocol::{
     PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
     ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
-pub use queue::{LeadSegment, has_segment, take_lead};
+pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
 pub use request::{ChatMessage, ChatRole, build_chat_messages};
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,

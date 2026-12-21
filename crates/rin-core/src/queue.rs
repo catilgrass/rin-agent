@@ -22,6 +22,26 @@ pub fn has_segment(input: &str) -> bool {
         .any(|segment| !segment.trim().is_empty())
 }
 
+/// Returns whether the queue should send its head automatically after a round.
+///
+/// A single message without a breakpoint waits for the user. A queue continues
+/// only while another non-empty segment follows, or when the text explicitly
+/// ends with a breakpoint. A `/keep` head repeats without that restriction.
+#[must_use]
+pub fn should_auto_send(input: &str) -> bool {
+    let Some((lead, _)) = take_lead(input) else {
+        return false;
+    };
+    if lead.is_keep {
+        return true;
+    }
+    let segments = input
+        .split(BREAKPOINT)
+        .filter(|segment| !segment.trim().is_empty())
+        .count();
+    segments > 1 || input.trim_end().ends_with(BREAKPOINT)
+}
+
 /// Takes the head segment of the queue and returns it with the remaining queue.
 ///
 /// Empty leading segments are skipped. A `/keep` segment stays at the head, so
@@ -74,7 +94,7 @@ fn keep_target(head: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BREAKPOINT, KEEP_PREFIX, LeadSegment, has_segment, take_lead};
+    use super::{BREAKPOINT, KEEP_PREFIX, LeadSegment, has_segment, should_auto_send, take_lead};
 
     #[test]
     fn detects_sendable_segments() {
@@ -141,6 +161,20 @@ mod tests {
         let (lead, _) = take_lead("/keep").expect("has a lead");
         assert!(!lead.is_keep);
         assert_eq!(lead.text, "/keep");
+    }
+
+    #[test]
+    fn auto_sends_only_queued_segments() {
+        assert!(!should_auto_send(""));
+        assert!(!should_auto_send("one message"));
+        assert!(!should_auto_send(";;second"));
+        assert!(should_auto_send("first;;second"));
+        assert!(should_auto_send("finish;;"));
+        assert!(should_auto_send("finish;;\n"));
+        assert!(should_auto_send("/keep goal"));
+        assert!(should_auto_send("/keep goal;;later"));
+        assert!(!should_auto_send("/keep"));
+        assert!(!should_auto_send("/keepgoing"));
     }
 
     #[test]

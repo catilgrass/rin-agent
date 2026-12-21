@@ -28,7 +28,8 @@ use rin_core::{
     SessionFile, SessionNode, Stop, UiState, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
     build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
     home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
-    rename_session, save_pinned_directories, save_ui_state, sessions_dir, take_lead, write_message,
+    rename_session, save_pinned_directories, save_ui_state, sessions_dir, should_auto_send,
+    take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -447,7 +448,11 @@ impl RinView {
         let startup = startup_session();
         let zoom = normalized_zoom(zoom);
         let (window_width, window_height) = window_size(window);
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Queue"));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Queue. Enter sends, Shift+Enter adds a newline.")
+                .submit_on_enter(true)
+        });
         let initial_queue = startup.session.input.clone();
         input.update(cx, |state, cx| {
             state.set_value(queue_content(&initial_queue), window, cx);
@@ -587,14 +592,18 @@ impl RinView {
                 }
                 cx.notify();
             }
-            InputEvent::PressEnter {
-                secondary: true, ..
-            } => self.toggle_play(window, cx),
+            InputEvent::PressEnter { secondary, shift } => {
+                if !secondary && !shift {
+                    self.toggle_play(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
             InputEvent::Blur => {
                 self.save_current_session(cx);
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } | InputEvent::Focus => cx.notify(),
+            InputEvent::Focus => cx.notify(),
         }
     }
 
@@ -2062,12 +2071,12 @@ impl RinView {
         }
         if self.should_auto_compact() {
             let next = self.input.read(cx).value();
-            let continue_after = take_lead(&next).is_some();
+            let continue_after = should_auto_send(&next);
             self.start_compact(continue_after, window, cx);
             return;
         }
         let next = self.input.read(cx).value();
-        if take_lead(&next).is_some() {
+        if should_auto_send(&next) {
             self.toggle_play(window, cx);
         }
     }
@@ -2477,14 +2486,28 @@ impl RinView {
         self.open_session(path, window, cx);
         if stream.continue_after {
             let queue = self.input.read(cx).value().to_string();
-            if take_lead(&queue).is_some() {
+            if should_auto_send(&queue) {
                 self.toggle_play(window, cx);
             }
         }
     }
 
     fn fork_session(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.fork_session_at(None, window, cx);
+    }
+
+    fn fork_session_at(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.live.is_some() || self.compact_stream.is_some() {
+            return;
+        }
+        if let Some(index) = index
+            && index >= self.session.elements.len()
+        {
             return;
         }
         self.commit_edit(cx);
@@ -2494,13 +2517,6 @@ impl RinView {
             return;
         };
         let parent = self.parent_session_name();
-        let round = self
-            .session
-            .elements
-            .iter()
-            .filter_map(|element| element.round)
-            .max()
-            .unwrap_or(0);
         let name = format!("{} fork", self.session_title());
         let path = match new_session_path(&root, &name) {
             Ok(path) => path,
@@ -2510,6 +2526,15 @@ impl RinView {
             }
         };
         let mut fork = self.session.clone();
+        if let Some(index) = index {
+            fork.elements.truncate(index + 1);
+        }
+        let round = fork
+            .elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(0);
         fork.input = self.input.read(cx).value().to_string();
         fork.front.desc = Some(name);
         fork.front.fork = Some(ForkInfo { parent, round });
@@ -3027,6 +3052,7 @@ impl RinView {
             .into_any_element();
         let actions = if self.live.is_none() {
             vec![
+                Self::fork_action_button(s, view_id("fork", index, 0), row_id.clone(), index, cx),
                 Self::edit_action_button(
                     s,
                     view_id("edit", index, 0),
@@ -3354,6 +3380,37 @@ impl RinView {
             .into_any_element()
     }
 
+    fn fork_action_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        index: usize,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.fork_session_at(Some(index), window, cx);
+            }))
+            .child(
+                icons::git_fork()
+                    .size(s.px(11.))
+                    .text_color(tone(theme::FG, 0.55)),
+            );
+        with_tooltip(button, "Fork from this element").into_any_element()
+    }
+
     fn delete_action_button(
         s: Scale,
         id: SharedString,
@@ -3411,7 +3468,7 @@ impl RinView {
             .occlude()
             .absolute()
             // Sit just left of the row actions so the delete button stays visible.
-            .right(s.px(54.))
+            .right(s.px(72.))
             .top(s.px(4.))
             .flex()
             .flex_row()
@@ -3588,14 +3645,14 @@ impl RinView {
             "Stop playing"
         } else if self.pending_question.is_some() {
             if has_answer {
-                "Send the answer and continue (Ctrl+Enter)"
+                "Send the answer and continue (Enter; Shift+Enter adds a newline)"
             } else {
                 "Answer the question to continue"
             }
         } else if has {
-            "Continue playing (Ctrl+Enter)"
+            "Continue playing (Enter; Shift+Enter adds a newline)"
         } else if can_resume {
-            "Continue generating (Ctrl+Enter)"
+            "Continue generating (Enter)"
         } else {
             "Queue is empty, nothing to send"
         };
