@@ -3095,7 +3095,7 @@ impl RinView {
             CONTEXT_TAIL_ITEM => Self::request_tail(Scale(self.zoom)),
             CONTEXT_ERROR_ITEM => self.render_error(cx),
             CONTEXT_CONFIRM_ITEM => self.render_confirm_bar(&mono, cx),
-            CONTEXT_INPUT_ITEM => self.render_input_box(&mono, window, cx),
+            CONTEXT_INPUT_ITEM => self.render_input_box(window, cx),
             _ => div().into_any_element(),
         }
     }
@@ -3665,12 +3665,7 @@ impl RinView {
         with_tooltip(button, tip).into_any_element()
     }
 
-    fn render_input_box(
-        &self,
-        mono: &SharedString,
-        window: &Window,
-        cx: &Context<'_, Self>,
-    ) -> AnyElement {
+    fn render_input_box(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let field = Textarea::new(&self.input)
@@ -3683,6 +3678,7 @@ impl RinView {
             .text_color(rgb(theme::FG_STRONG))
             .token(move |context, _window, cx| token_chip(context, cx, s));
         div()
+            .relative()
             .flex_none()
             .flex()
             .flex_col()
@@ -3695,12 +3691,27 @@ impl RinView {
                 theme::LINE
             }))
             .bg(rgb(theme::BG_EDITOR))
-            .child(div().flex_1().min_h_0().flex().flex_col().child(field))
-            .child(self.render_input_footer(mono, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pr(s.px(30.))
+                    .child(field),
+            )
+            .child(self.render_input_footer(cx))
+            .child(
+                div()
+                    .absolute()
+                    .top(s.px(8.))
+                    .right(s.px(8.))
+                    .child(self.lock_button(cx)),
+            )
             .into_any_element()
     }
 
-    fn render_input_footer(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_input_footer(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         div()
             .flex_none()
@@ -3717,59 +3728,29 @@ impl RinView {
                     .flex_row()
                     .items_center()
                     .gap(s.px(5.))
-                    .child(self.lock_button(mono, cx))
                     .child(self.play_button(cx)),
             )
             .into_any_element()
     }
 
-    fn lock_button(&self, mono: &SharedString, cx: &Context<'_, Self>) -> Stateful<Div> {
+    fn lock_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
-        let (label, icon, tip): (&str, fn() -> Svg, &'static str) =
-            match self.session.front.input_lock {
-                InputLock::Open => (
-                    "UNLOCK",
-                    icons::lock_simple_open,
-                    "Input lock: open, the model edits the queue freely",
-                ),
-                InputLock::HalfOpen => (
-                    "HALF",
-                    icons::lock_simple,
-                    "Input lock: half open, the model edits only /keep segments",
-                ),
-                InputLock::Closed => (
-                    "LOCKED",
-                    icons::lock_simple_fill,
-                    "Input lock: locked, the model asks before editing",
-                ),
-            };
-        let button = div()
-            .id("lock-btn")
-            .h(s.px(22.))
-            .w(s.px(80.))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(s.px(5.))
-            .rounded(s.px(11.))
-            .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .bg(rgb(theme::BG_RAISED))
-            .font_family(mono.clone())
-            .text_size(s.px(10.))
-            .text_color(rgb(theme::FG_DIM))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(rgb(theme::BG_HOVER))
-                    .border_color(rgb(theme::LINE_HOVER))
-            })
-            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
-            .on_click(cx.listener(Self::on_cycle_lock))
-            .child(label)
-            .child(icon().size(s.px(11.)).text_color(rgb(theme::FG_DIM)));
+        let (icon, tip): (fn() -> Svg, &'static str) = match self.session.front.input_lock {
+            InputLock::Open => (
+                icons::lock_simple_open,
+                "Input lock: open, the model edits the queue freely",
+            ),
+            InputLock::HalfOpen => (
+                icons::lock_simple,
+                "Input lock: half open, the model edits only /keep segments",
+            ),
+            InputLock::Closed => (
+                icons::lock_simple_fill,
+                "Input lock: locked, the model asks before editing",
+            ),
+        };
+        let button = Self::small_icon_button(s, "lock-btn", icon(), tone(theme::FG, 0.6))
+            .on_click(cx.listener(Self::on_cycle_lock));
         with_tooltip(button, tip)
     }
 
