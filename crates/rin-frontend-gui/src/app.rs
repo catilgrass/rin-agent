@@ -1840,6 +1840,7 @@ impl RinView {
             messages.push(ChatMessage {
                 role: ChatRole::User,
                 text: answer.clone(),
+                reasoning_content: None,
             });
             let queue = self.input.read(cx).value().to_string();
             if self.send_chat(messages, round, queue, window, cx) {
@@ -1879,6 +1880,7 @@ impl RinView {
         messages.push(ChatMessage {
             role: ChatRole::User,
             text: segment.text.clone(),
+            reasoning_content: None,
         });
         if self.send_chat(messages, round, rest.clone(), window, cx) {
             self.append_context_element(ElementKind::User, Some(round), segment.text);
@@ -1955,10 +1957,12 @@ impl RinView {
         messages.push(ChatMessage {
             role: ChatRole::System,
             text: body.clone(),
+            reasoning_content: None,
         });
         messages.push(ChatMessage {
             role: ChatRole::User,
             text: message.to_string(),
+            reasoning_content: None,
         });
         if self.send_chat(messages, round, rest.to_string(), window, cx) {
             self.append_context_element(ElementKind::Skills, Some(round), body);
@@ -2564,10 +2568,12 @@ impl RinView {
                 ChatMessage {
                     role: ChatRole::System,
                     text: TITLE_SYSTEM_PROMPT.to_string(),
+                    reasoning_content: None,
                 },
                 ChatMessage {
                     role: ChatRole::User,
                     text: format!("Name this conversation:\n\n{excerpt}"),
+                    reasoning_content: None,
                 },
             ],
             model: None,
@@ -2709,10 +2715,12 @@ impl RinView {
                 ChatMessage {
                     role: ChatRole::System,
                     text: COMPACT_SYSTEM_PROMPT.to_string(),
+                    reasoning_content: None,
                 },
                 ChatMessage {
                     role: ChatRole::User,
                     text: format!("Summarize this conversation so far:\n\n{transcript}"),
+                    reasoning_content: None,
                 },
             ],
             model: None,

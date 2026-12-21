@@ -9,7 +9,7 @@ use rin_core::{DsmlEvent, DsmlFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{self, ProviderConfig};
+use crate::config::{self, Provider, ProviderConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest silence tolerated while waiting for response headers or the next stream chunk.
@@ -37,6 +37,8 @@ pub struct ProviderMessage {
     pub role: &'static str,
     /// Message text, omitted when empty.
     pub content: Option<String>,
+    /// Model reasoning paired with an assistant message.
+    pub reasoning_content: Option<String>,
     /// Assistant tool calls.
     pub tool_calls: Vec<ProviderToolCall>,
     /// Tool call identifier for tool result messages.
@@ -62,13 +64,29 @@ impl ProviderMessage {
         Self::text("assistant", text)
     }
 
+    /// Builds an assistant text message with reasoning for thinking mode.
+    #[must_use]
+    pub fn assistant_with_reasoning(text: &str, reasoning: Option<&str>) -> Self {
+        let mut message = Self::assistant(text);
+        message.reasoning_content = reasoning
+            .filter(|reasoning| !reasoning.is_empty())
+            .map(str::to_string);
+        message
+    }
+
     /// Builds an assistant message carrying tool calls.
     #[must_use]
-    pub fn assistant_tool_calls(text: &str, tool_calls: Vec<ProviderToolCall>) -> Self {
-        let content = (!text.is_empty()).then(|| text.to_string());
+    pub fn assistant_tool_calls(
+        text: &str,
+        reasoning: Option<&str>,
+        tool_calls: Vec<ProviderToolCall>,
+    ) -> Self {
         Self {
             role: "assistant",
-            content,
+            content: Some(text.to_string()),
+            reasoning_content: reasoning
+                .filter(|reasoning| !reasoning.is_empty())
+                .map(str::to_string),
             tool_calls,
             tool_call_id: None,
         }
@@ -80,6 +98,7 @@ impl ProviderMessage {
         Self {
             role: "tool",
             content: Some(text.to_string()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
         }
@@ -89,6 +108,7 @@ impl ProviderMessage {
         Self {
             role,
             content: Some(text.to_string()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -198,22 +218,31 @@ fn build_body<'a>(
         .map_or_else(|| config.model.clone(), str::to_string);
     let messages = messages
         .iter()
-        .map(|message| WireMessage {
-            role: message.role,
-            content: message.content.as_deref(),
-            tool_calls: message
-                .tool_calls
-                .iter()
-                .map(|call| WireOutCall {
-                    id: &call.id,
-                    kind: "function",
-                    function: WireOutFunction {
-                        name: &call.name,
-                        arguments: &call.arguments,
-                    },
-                })
-                .collect(),
-            tool_call_id: message.tool_call_id.as_deref(),
+        .map(|message| {
+            // Thinking mode requires every assistant message to carry
+            // `reasoning_content` whenever tools are declared; keep an empty
+            // string for older elements that have no thinking block.
+            let reasoning_content = message.reasoning_content.as_deref().or_else(|| {
+                (config.provider == Provider::DeepSeek && message.role == "assistant").then_some("")
+            });
+            WireMessage {
+                role: message.role,
+                content: message.content.as_deref(),
+                reasoning_content,
+                tool_calls: message
+                    .tool_calls
+                    .iter()
+                    .map(|call| WireOutCall {
+                        id: &call.id,
+                        kind: "function",
+                        function: WireOutFunction {
+                            name: &call.name,
+                            arguments: &call.arguments,
+                        },
+                    })
+                    .collect(),
+                tool_call_id: message.tool_call_id.as_deref(),
+            }
         })
         .collect();
     let tools = (!tools.is_empty()).then(|| {
@@ -378,6 +407,8 @@ struct WireMessage<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireOutCall<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -728,6 +759,7 @@ mod tests {
         let messages = vec![
             ProviderMessage::assistant_tool_calls(
                 "",
+                None,
                 vec![ProviderToolCall {
                     id: "call_1".to_string(),
                     name: "read_file".to_string(),
@@ -748,6 +780,35 @@ mod tests {
         assert_eq!(value["messages"][0]["tool_calls"][0]["id"], "call_1");
         assert_eq!(value["messages"][1]["role"], "tool");
         assert_eq!(value["messages"][1]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn passes_reasoning_content_back_for_thinking_mode() {
+        let messages = vec![
+            ProviderMessage::assistant_with_reasoning("answer", Some("plan")),
+            ProviderMessage::assistant("plain"),
+            ProviderMessage::user("next"),
+        ];
+        let deepseek = ProviderConfig {
+            provider: Provider::DeepSeek,
+            model: "deepseek-flash".to_string(),
+            url: "http://example.test".to_string(),
+            api_key: None,
+        };
+        let body = serde_json::to_value(super::build_body(&messages, &[], None, &deepseek))
+            .expect("serializes body");
+        assert_eq!(body["messages"][0]["reasoning_content"], "plan");
+        assert_eq!(body["messages"][1]["reasoning_content"], "");
+        assert!(body["messages"][2].get("reasoning_content").is_none());
+
+        let compatible = ProviderConfig {
+            provider: Provider::OpenAiCompatible,
+            ..deepseek
+        };
+        let body = serde_json::to_value(super::build_body(&messages, &[], None, &compatible))
+            .expect("serializes body");
+        assert_eq!(body["messages"][0]["reasoning_content"], "plan");
+        assert!(body["messages"][1].get("reasoning_content").is_none());
     }
 
     #[test]

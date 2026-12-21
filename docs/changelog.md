@@ -24,3 +24,4 @@ All notable changes to this project will be documented in this file.
 
 - Strip leaked DSML tool markup from replies and compaction
 - Keep tool calls and results out of saved context
+- Pass reasoning_content back to thinking-mode providers

@@ -207,7 +207,12 @@ pub fn run(
         if control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
-        let (outcome, calls, assistant_text) = stream_round(
+        let RoundResult {
+            outcome,
+            calls,
+            assistant_text,
+            reasoning_content,
+        } = stream_round(
             &messages,
             &specs,
             request.model.as_deref(),
@@ -217,9 +222,13 @@ pub fn run(
         if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
+        let reasoning = (!reasoning_content.is_empty()).then_some(reasoning_content.as_str());
         if matches!(outcome, Outcome::Length) {
-            if !assistant_text.is_empty() {
-                messages.push(ProviderMessage::assistant(&assistant_text));
+            if !assistant_text.is_empty() || reasoning.is_some() {
+                messages.push(ProviderMessage::assistant_with_reasoning(
+                    &assistant_text,
+                    reasoning,
+                ));
             }
             messages.push(ProviderMessage::user(CONTINUE_PROMPT));
             continue;
@@ -235,6 +244,7 @@ pub fn run(
         }
         messages.push(ProviderMessage::assistant_tool_calls(
             &assistant_text,
+            reasoning,
             ordered.clone(),
         ));
         for call in &ordered {
@@ -261,9 +271,19 @@ fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
         .map(|message| match message.role {
             ChatRole::System => ProviderMessage::system(&message.text),
             ChatRole::User => ProviderMessage::user(&message.text),
-            ChatRole::Assistant => ProviderMessage::assistant(&message.text),
+            ChatRole::Assistant => ProviderMessage::assistant_with_reasoning(
+                &message.text,
+                message.reasoning_content.as_deref(),
+            ),
         })
         .collect()
+}
+
+struct RoundResult {
+    outcome: Outcome,
+    calls: BTreeMap<usize, ProviderToolCall>,
+    assistant_text: String,
+    reasoning_content: String,
 }
 
 fn stream_round(
@@ -272,9 +292,10 @@ fn stream_round(
     model: Option<&str>,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
-) -> Result<(Outcome, BTreeMap<usize, ProviderToolCall>, String), String> {
+) -> Result<RoundResult, String> {
     let mut calls: BTreeMap<usize, ProviderToolCall> = BTreeMap::new();
     let mut assistant_text = String::new();
+    let mut reasoning_content = String::new();
     let outcome = {
         let mut on_event = |event: StreamEvent| -> Result<(), String> {
             match event {
@@ -282,7 +303,10 @@ fn stream_round(
                     assistant_text.push_str(&text);
                     emitter.delta(DeltaKind::Text, &text)
                 }
-                StreamEvent::Thinking(text) => emitter.delta(DeltaKind::Thinking, &text),
+                StreamEvent::Thinking(text) => {
+                    reasoning_content.push_str(&text);
+                    emitter.delta(DeltaKind::Thinking, &text)
+                }
                 StreamEvent::ToolCallDelta {
                     index,
                     id,
@@ -315,7 +339,12 @@ fn stream_round(
             &mut on_event,
         )?
     };
-    Ok((outcome, calls, assistant_text))
+    Ok(RoundResult {
+        outcome,
+        calls,
+        assistant_text,
+        reasoning_content,
+    })
 }
 
 fn trim_tool_outputs(messages: &mut [ProviderMessage], budget: usize) {
@@ -387,8 +416,11 @@ fn execute_call(
 
 #[cfg(test)]
 mod tests {
-    use super::{ELIDED_TOOL_OUTPUT, TURN_TOOL_OUTPUT_BUDGET, trim_tool_outputs};
+    use super::{
+        ELIDED_TOOL_OUTPUT, TURN_TOOL_OUTPUT_BUDGET, provider_messages, trim_tool_outputs,
+    };
     use crate::provider::ProviderMessage;
+    use rin_core::{ChatMessage, ChatRole};
 
     #[test]
     fn keeps_recent_tool_outputs_and_elides_older_ones() {
@@ -407,6 +439,17 @@ mod tests {
         assert_eq!(first, format!("read a, 1 line\n{ELIDED_TOOL_OUTPUT}"));
         assert_eq!(messages[0].content.as_deref(), Some("question"));
         assert_eq!(messages[3].content.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn forwards_reasoning_content_from_chat_messages() {
+        let messages = provider_messages(&[ChatMessage {
+            role: ChatRole::Assistant,
+            text: "answer".to_string(),
+            reasoning_content: Some("plan".to_string()),
+        }]);
+        assert_eq!(messages[0].content.as_deref(), Some("answer"));
+        assert_eq!(messages[0].reasoning_content.as_deref(), Some("plan"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -563,8 +563,9 @@ mod tests {
         round_trip(&Message::Chat(ChatRequest {
             stream_id: 7,
             messages: vec![ChatMessage {
-                role: ChatRole::User,
+                role: ChatRole::Assistant,
                 text: "Hello".to_string(),
+                reasoning_content: Some("Plan".to_string()),
             }],
             model: Some("model".to_string()),
             permission: Permission::AskTerminal,
@@ -635,6 +636,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: ChatRole::User,
                 text: "Summarize".to_string(),
+                reasoning_content: None,
             }],
             model: None,
         }));
