@@ -8,13 +8,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
-    FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Decorations, DispatchPhase, Div,
+    ElementId, Entity, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState,
-    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
-    canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
+    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
+use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
     TextareaState,
@@ -26,11 +28,11 @@ use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Skill, Stop, UiState, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
-    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
-    home_dir, is_ssh_directory, list_sessions, list_skills, load_pinned_directories,
-    new_session_path, rename_session, save_pinned_directories, save_ui_state, sessions_dir,
-    should_auto_send, strip_dsml_markup, take_lead, write_message,
+    SessionFile, SessionNode, Skill, Stop, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
+    add_pinned_directory, build_chat_messages, build_opening, build_project_opening,
+    delete_session, has_segment, home_dir, is_ssh_directory, list_sessions, list_skills,
+    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
+    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -245,6 +247,20 @@ impl SlashCompletion {
             dismissed: false,
         }
     }
+}
+
+/// Tracks a press on the title bar before it becomes a window move.
+#[derive(Default)]
+struct WindowDrag {
+    should_move: bool,
+}
+
+/// One action of a self-drawn window control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    Minimize,
+    Maximize,
+    Close,
 }
 
 /// Value dragged from a pinned directory row onto the context.
@@ -485,9 +501,11 @@ pub struct RinView {
     error: Option<String>,
     host: IpAddr,
     port: u16,
+    window_style: WindowStyle,
     zoom: f32,
     window_width: f32,
     window_height: f32,
+    window_drag: WindowDrag,
     usage: RefCell<sample::UsageCache>,
     overlay: Overlay,
     settings: Settings,
@@ -533,6 +551,7 @@ impl RinView {
         host: IpAddr,
         port: u16,
         ui_state: &UiState,
+        window_style: WindowStyle,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let startup = startup_session(ui_state.last_session.as_deref());
@@ -608,9 +627,11 @@ impl RinView {
             error: startup.error.or(pinned_error),
             host,
             port,
+            window_style,
             zoom,
             window_width,
             window_height,
+            window_drag: WindowDrag::default(),
             usage: RefCell::new(usage),
             overlay: Overlay::None,
             settings: Settings { auto_compact: true },
@@ -3140,7 +3161,7 @@ impl RinView {
             .unwrap_or_else(|| "rin".to_string())
     }
 
-    fn render_top_bar(&self, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_top_bar(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let title = self.session_title();
         let (perm_icon, perm_color) = permission_icon(self.session.front.permission);
@@ -3175,6 +3196,19 @@ impl RinView {
             this.toggle_overlay(Overlay::Usage, window, cx);
         }));
         let reindex = Self::reindex_button(s, cx);
+        let shows_frame = !cfg!(target_os = "linux")
+            || matches!(window.window_decorations(), Decorations::Client { .. });
+        let show_controls = self.window_style != WindowStyle::TilingWm && shows_frame;
+        let drag_enabled = if cfg!(target_os = "linux") {
+            self.window_style != WindowStyle::TilingWm && shows_frame
+        } else {
+            true
+        };
+        let mac = show_controls && self.window_style == WindowStyle::Mac;
+        let windows = show_controls && self.window_style == WindowStyle::Windows;
+        let start_controls = mac.then(|| Self::render_mac_controls(s, cx));
+        let end_controls = windows.then(|| Self::render_windows_controls(s, window, cx));
+        let drag = Self::render_title_drag(s, title, drag_enabled, cx);
         div()
             .flex()
             .flex_row()
@@ -3182,10 +3216,12 @@ impl RinView {
             .gap(s.px(6.))
             .h(s.px(36.))
             .flex_none()
-            .px(s.px(8.))
+            .pl(s.px(if mac { 10. } else { 8. }))
+            .when(!windows, |this| this.pr(s.px(8.)))
             .bg(rgb(theme::BG_CHROME))
             .border_b_1()
             .border_color(rgb(theme::LINE))
+            .when_some(start_controls, gpui::ParentElement::child)
             .child(
                 div()
                     .flex()
@@ -3195,15 +3231,7 @@ impl RinView {
                     .flex_1()
                     .min_w_0()
                     .child(tree)
-                    .child(
-                        div()
-                            .text_size(s.px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::FG_STRONG))
-                            .pl(s.px(2.))
-                            .truncate()
-                            .child(title),
-                    ),
+                    .child(drag),
             )
             .child(
                 div()
@@ -3216,6 +3244,269 @@ impl RinView {
                     .child(reindex)
                     .child(usage),
             )
+            .when_some(end_controls, gpui::ParentElement::child)
+            .into_any_element()
+    }
+
+    fn render_title_drag(
+        s: Scale,
+        title: String,
+        drag_enabled: bool,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("top-drag")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .h_full()
+            .when(drag_enabled, |this| {
+                this.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
+                    .on_mouse_down_out(cx.listener(Self::on_title_mouse_down_out))
+                    .on_mouse_move(cx.listener(Self::on_title_mouse_move))
+                    .on_double_click(|_event: &ClickEvent, window, _cx| {
+                        Self::toggle_titlebar_double_click(window);
+                    })
+            })
+            .child(
+                div()
+                    .text_size(s.px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::FG_STRONG))
+                    .pl(s.px(2.))
+                    .truncate()
+                    .child(title),
+            )
+    }
+
+    fn on_title_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        self.window_drag.should_move = !window.default_prevented();
+    }
+
+    const fn on_title_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        self.window_drag.should_move = false;
+    }
+
+    const fn on_title_mouse_down_out(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        self.window_drag.should_move = false;
+    }
+
+    fn on_title_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.window_drag.should_move = false;
+            return;
+        }
+        if self.window_drag.should_move {
+            self.window_drag.should_move = false;
+            window.start_window_move();
+        }
+    }
+
+    fn toggle_titlebar_double_click(window: &Window) {
+        // Windows already toggles maximize through the caption hit test.
+        if cfg!(target_os = "macos") {
+            window.titlebar_double_click();
+        } else if !cfg!(target_os = "windows") {
+            window.zoom_window();
+        }
+    }
+
+    fn on_window_action(action: WindowAction, window: &mut Window, cx: &mut Context<'_, Self>) {
+        match action {
+            WindowAction::Minimize => window.minimize_window(),
+            WindowAction::Maximize => {
+                window.zoom_window();
+                cx.notify();
+            }
+            WindowAction::Close => window.remove_window(),
+        }
+    }
+
+    fn window_control_button(
+        id: &'static str,
+        action: WindowAction,
+        area: WindowControlArea,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let button = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .h_full();
+        if cfg!(target_os = "windows") {
+            button.window_control_area(area)
+        } else {
+            button.on_click(cx.listener(move |_this, _event: &ClickEvent, window, cx| {
+                Self::on_window_action(action, window, cx);
+            }))
+        }
+    }
+
+    fn render_windows_controls(s: Scale, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let ink = tone(theme::FG, 0.86);
+        let maximized = window.is_maximized();
+        let minimize = Self::window_control_button(
+            "window-minimize",
+            WindowAction::Minimize,
+            WindowControlArea::Min,
+            cx,
+        )
+        .w(s.px(46.))
+        .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+        .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+        .child(div().w(s.px(10.)).h(s.px(1.)).bg(ink));
+        let maximize = Self::window_control_button(
+            "window-maximize",
+            WindowAction::Maximize,
+            WindowControlArea::Max,
+            cx,
+        )
+        .w(s.px(46.))
+        .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+        .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+        .child(Self::maximize_icon(s, maximized, ink));
+        let close = Self::window_control_button(
+            "window-close",
+            WindowAction::Close,
+            WindowControlArea::Close,
+            cx,
+        )
+        .w(s.px(46.))
+        .hover(|style| style.bg(rgb(theme::WINDOW_CLOSE_HOVER)))
+        .active(|style| style.bg(rgb(theme::WINDOW_CLOSE_ACTIVE)))
+        .child(icons::x().size(s.px(12.)).text_color(rgb(theme::FG_STRONG)));
+        let maximize_tip = if maximized { "Restore" } else { "Maximize" };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .flex_none()
+            .child(with_tooltip(minimize, "Minimize"))
+            .child(with_tooltip(maximize, maximize_tip))
+            .child(with_tooltip(close, "Close"))
+            .into_any_element()
+    }
+
+    fn maximize_icon(s: Scale, maximized: bool, color: Hsla) -> AnyElement {
+        if maximized {
+            return div()
+                .relative()
+                .size(s.px(10.))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .size(s.px(7.))
+                        .border_1()
+                        .border_color(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .size(s.px(7.))
+                        .border_1()
+                        .border_color(color),
+                )
+                .into_any_element();
+        }
+        div()
+            .size(s.px(9.))
+            .border_1()
+            .border_color(color)
+            .into_any_element()
+    }
+
+    fn render_mac_controls(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let ink = tone(0x00_0000, 0.55);
+        let light = |id: &'static str,
+                     action: WindowAction,
+                     area: WindowControlArea,
+                     color: u32,
+                     glyph: AnyElement| {
+            let group = SharedString::from(format!("{id}-light"));
+            let glyph = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .child(glyph);
+            Self::window_control_button(id, action, area, cx)
+                .group(group)
+                .w(s.px(20.))
+                .child(
+                    div()
+                        .size(s.px(12.))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(glyph),
+                )
+        };
+        let close = light(
+            "window-close",
+            WindowAction::Close,
+            WindowControlArea::Close,
+            theme::WINDOW_MAC_CLOSE,
+            icons::x().size(s.px(7.)).text_color(ink).into_any_element(),
+        );
+        let minimize = light(
+            "window-minimize",
+            WindowAction::Minimize,
+            WindowControlArea::Min,
+            theme::WINDOW_MAC_MINIMIZE,
+            div().w(s.px(6.)).h(s.px(1.)).bg(ink).into_any_element(),
+        );
+        let maximize = light(
+            "window-maximize",
+            WindowAction::Maximize,
+            WindowControlArea::Max,
+            theme::WINDOW_MAC_ZOOM,
+            icons::plus()
+                .size(s.px(7.))
+                .text_color(ink)
+                .into_any_element(),
+        );
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h_full()
+            .flex_none()
+            .child(with_tooltip(close, "Close"))
+            .child(with_tooltip(minimize, "Minimize"))
+            .child(with_tooltip(maximize, "Zoom"))
             .into_any_element()
     }
 
@@ -6056,7 +6347,7 @@ impl Render for RinView {
             .text_color(rgb(theme::FG))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
-            .child(self.render_top_bar(cx))
+            .child(self.render_top_bar(window, cx))
             .child(self.render_meta(&mono, cx))
             .child(self.render_context(window, cx))
             .when(!self.stick, |this| {

@@ -10,7 +10,7 @@ use arg_picker::value::Flag;
 use arg_picker::{
     IntoPicker, Pickable, PickerArg, PickerArgAttr, PickerArgInfo, PickerArgResult, TagPhaseContext,
 };
-use rin_core::{DEFAULT_HOST, DEFAULT_PORT};
+use rin_core::{DEFAULT_HOST, DEFAULT_PORT, WindowStyle};
 
 /// Frontend selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,8 @@ pub struct Cli {
     pub port: u16,
     /// Whether connections must present the handshake token.
     pub token_auth: bool,
+    /// Window frame style override; absent means detect from the machine.
+    pub window_style: Option<WindowStyle>,
 }
 
 /// A command line that cannot be run.
@@ -140,12 +142,13 @@ impl Cli {
     pub fn parse(args: &[String]) -> Result<Self, CliError> {
         // UNWRAP: every option returns `Parsed`, whether given or absent, and none is required,
         // so the picker can only produce a value for each slot.
-        let (frontend, backend, host, port, no_token_auth, unmatched) = args
+        let (frontend, backend, host, port, no_token_auth, window_style, unmatched) = args
             .pick(arg![frontend: RawValue])
             .pick(arg![backend: RawValue])
             .pick(arg![host: RawValue])
             .pick(arg![port: RawValue])
             .pick(arg![no_token_auth: Flag])
+            .pick(arg![window_style: RawValue])
             .pick(&UNMATCHED)
             .unwrap();
 
@@ -181,6 +184,18 @@ impl Cli {
                 .map_err(|_| CliError::invalid_value("--port", &value, "expected a port number"))?,
         };
 
+        let window_style = match window_style {
+            RawValue::Absent => None,
+            RawValue::Missing => return Err(CliError::missing_value("--window-style")),
+            RawValue::Value(value) => Some(WindowStyle::named(&value).ok_or_else(|| {
+                CliError::invalid_value(
+                    "--window-style",
+                    &value,
+                    "expected windows, mac or tilingwm",
+                )
+            })?),
+        };
+
         let (frontend, backend) = resolve(frontend, backend)?;
 
         Ok(Self {
@@ -189,6 +204,7 @@ impl Cli {
             host,
             port,
             token_auth: !no_token_auth.bool(),
+            window_style,
         })
     }
 }
@@ -235,7 +251,7 @@ fn default_host() -> IpAddr {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliError, Frontend};
+    use super::{Cli, CliError, Frontend, WindowStyle};
     use std::net::{IpAddr, Ipv4Addr};
 
     fn parse(args: &[&str]) -> Result<Cli, CliError> {
@@ -250,6 +266,7 @@ mod tests {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 4797,
             token_auth: true,
+            window_style: None,
         }
     }
 
@@ -306,8 +323,21 @@ mod tests {
                 host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 port: 5000,
                 token_auth: false,
+                window_style: None,
             }
         );
+    }
+
+    #[test]
+    fn window_style_accepts_the_three_names() {
+        let cli = parse(&["--window-style", "windows"]).expect("parses");
+        assert_eq!(cli.window_style, Some(WindowStyle::Windows));
+
+        let cli = parse(&["--window-style=MAC"]).expect("parses");
+        assert_eq!(cli.window_style, Some(WindowStyle::Mac));
+
+        let cli = parse(&["--window-style", "TilingWM"]).expect("parses");
+        assert_eq!(cli.window_style, Some(WindowStyle::TilingWm));
     }
 
     #[test]
@@ -338,6 +368,9 @@ mod tests {
 
         let error = parse(&["--port"]).expect_err("rejects");
         assert_eq!(error.to_string(), "`--port` needs a value");
+
+        let error = parse(&["--window-style"]).expect_err("rejects");
+        assert_eq!(error.to_string(), "`--window-style` needs a value");
     }
 
     #[test]
@@ -364,6 +397,12 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "invalid value for `--port`: `70000` (expected a port number)"
+        );
+
+        let error = parse(&["--window-style=gnome"]).expect_err("rejects");
+        assert_eq!(
+            error.to_string(),
+            "invalid value for `--window-style`: `gnome` (expected windows, mac or tilingwm)"
         );
     }
 }

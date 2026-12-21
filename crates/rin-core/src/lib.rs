@@ -17,6 +17,7 @@ pub mod queue;
 pub mod request;
 pub mod sessions;
 pub mod ui_state;
+pub mod window;
 
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::{
@@ -46,3 +47,4 @@ pub use ui_state::{
     UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN,
     load_ui_state, save_ui_state, ui_state_path,
 };
+pub use window::WindowStyle;

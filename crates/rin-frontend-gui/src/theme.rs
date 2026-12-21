@@ -31,6 +31,11 @@ pub const CODE_BLOCK_FG: u32 = 0xae_b8c6;
 pub const AMBER: u32 = 0xd0_a26e;
 pub const RED: u32 = 0xd9_7c7c;
 pub const RING_TRACK: u32 = 0x2b_303a;
+pub const WINDOW_CLOSE_HOVER: u32 = 0xc4_2b1c;
+pub const WINDOW_CLOSE_ACTIVE: u32 = 0xa5_25_1a;
+pub const WINDOW_MAC_CLOSE: u32 = 0xff_5f57;
+pub const WINDOW_MAC_MINIMIZE: u32 = 0xfe_bc_2e;
+pub const WINDOW_MAC_ZOOM: u32 = 0x28_c8_40;
 
 /// Builds a color with an explicit alpha factor.
 pub fn tone(hex: u32, alpha: f32) -> Hsla {

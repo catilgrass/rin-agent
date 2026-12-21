@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Move the input lock to an icon in the input box corner
+- Draw window controls in the top bar and add --window-style
 
 ### Fixed
 
