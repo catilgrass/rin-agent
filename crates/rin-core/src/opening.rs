@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -12,6 +12,28 @@ use crate::mcp;
 
 /// File name of a skill entry inside a skill folder.
 const SKILL_FILE: &str = "SKILL.md";
+
+/// One skill discovered in a skills directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    /// Skill name from front matter, or its folder or file name.
+    pub name: String,
+    /// Short description from the skill front matter.
+    pub description: String,
+    /// Path to the skill Markdown file.
+    pub path: PathBuf,
+}
+
+impl Skill {
+    /// Reads the skill Markdown file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the skill file cannot be read.
+    pub fn content(&self) -> io::Result<String> {
+        fs::read_to_string(&self.path)
+    }
+}
 
 /// Built-in system prompt added before loaded project instructions.
 const DEFAULT_PROMPT: &str = include_str!("../../../DEFAULT_PROMPT.md");
@@ -97,13 +119,62 @@ pub fn build_project_opening(project_root: &Path) -> io::Result<Vec<Element>> {
     Ok(elements)
 }
 
+/// Lists global and project skills in opening order.
+///
+/// Global skills come first, then each local project in association order.
+/// SSH projects are skipped. Missing skills directories yield no skills.
+///
+/// # Errors
+///
+/// Returns an I/O error when an existing skills directory or skill file cannot
+/// be read.
+pub fn list_skills(projects: &[String], home: Option<&Path>) -> io::Result<Vec<Skill>> {
+    let mut skills = Vec::new();
+    if let Some(home) = home {
+        skills.extend(read_skills(&home.join(".agents").join("skills"))?);
+    }
+    for project in projects {
+        if is_ssh_directory(project) {
+            continue;
+        }
+        skills.extend(read_skills(
+            &Path::new(project).join(".agents").join("skills"),
+        )?);
+    }
+    Ok(skills)
+}
+
 fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
+    let skills = read_skills(skills_dir)?;
+    if skills.is_empty() {
+        return Ok(None);
+    }
+    let body = skills
+        .into_iter()
+        .map(|skill| {
+            if skill.description.is_empty() {
+                format!("- `{}` (`{}`)", skill.name, skill.path.display())
+            } else {
+                format!(
+                    "- `{}`: {} (`{}`)",
+                    skill.name,
+                    skill.description,
+                    skill.path.display()
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(body))
+}
+
+fn read_skills(skills_dir: &Path) -> io::Result<Vec<Skill>> {
     let entries = match fs::read_dir(skills_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut skills = Vec::new();
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
@@ -124,7 +195,7 @@ fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
         let folder = entry.file_name().to_string_lossy().into_owned();
         let fallback = skill_file
             .file_stem()
-            .map_or_else(|| folder, |stem| stem.to_string_lossy().into_owned());
+            .map_or(folder, |stem| stem.to_string_lossy().into_owned());
         let name = meta
             .name
             .map(|value| value.trim().to_string())
@@ -133,23 +204,14 @@ fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
         let description = meta
             .description
             .map_or_else(String::new, |value| value.trim().to_string());
-        let row = if description.is_empty() {
-            format!("- `{name}` (`{}`)", skill_file.display())
-        } else {
-            format!("- `{name}`: {description} (`{}`)", skill_file.display())
-        };
-        rows.push((name.to_lowercase(), row));
+        skills.push(Skill {
+            name,
+            description,
+            path: skill_file,
+        });
     }
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-    let body = rows
-        .into_iter()
-        .map(|(_, row)| row)
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(Some(body))
+    skills.sort_by_key(|skill| skill.name.to_lowercase());
+    Ok(skills)
 }
 
 fn has_markdown_extension(path: &Path) -> bool {
@@ -193,7 +255,7 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_PROMPT, build_opening, build_project_opening};
+    use super::{DEFAULT_PROMPT, build_opening, build_project_opening, list_skills};
     use crate::document::ElementKind;
     use std::fs;
     use std::path::Path;
@@ -265,6 +327,26 @@ mod tests {
         assert!(elements[3].body.contains("`beta`: Global beta skill"));
         assert_eq!(elements[4].kind, ElementKind::Skills);
         assert!(elements[4].body.contains("`alpha`: Project alpha skill"));
+    }
+
+    #[test]
+    fn lists_skills_with_paths_and_content() {
+        let root = tempdir().expect("temp dir");
+        let home = root.path().join("home");
+        let project = root.path().join("project");
+        write_skill(&home, "beta", "Global beta skill");
+        write_skill(&project, "alpha", "Project alpha skill");
+
+        let skills = list_skills(&[project.display().to_string()], Some(&home)).expect("skills");
+        let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert_eq!(names, vec!["beta", "alpha"]);
+        assert_eq!(skills[0].description, "Global beta skill");
+        assert_eq!(skills[1].description, "Project alpha skill");
+        assert!(skills[0].path.ends_with("beta/SKILL.md"));
+        assert!(skills[1].content().expect("content").contains("# alpha"));
+
+        let empty = list_skills(&[], None).expect("no skills");
+        assert_eq!(empty, Vec::new());
     }
 
     #[test]

@@ -312,6 +312,51 @@ pub fn queue_tokens(text: &str) -> Vec<QueueToken> {
     tokens
 }
 
+/// A leading slash-command token being typed at the start of the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashQuery {
+    /// Byte range of the command token including the leading slash.
+    pub range: Range<usize>,
+    /// Text after the leading slash.
+    pub query: String,
+}
+
+/// Finds the leading slash-command token under the cursor.
+///
+/// Leading whitespace before the slash is allowed. The menu only appears while
+/// the cursor stays inside the command token, so a trailing space or a later
+/// line closes it.
+pub fn slash_query(text: &str, cursor: usize) -> Option<SlashQuery> {
+    let start = text.len() - text.trim_start().len();
+    let rest = text.get(start..)?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let end = start + token_len;
+    if cursor < start || cursor > end {
+        return None;
+    }
+    Some(SlashQuery {
+        range: start..end,
+        query: rest.get(1..token_len)?.to_string(),
+    })
+}
+
+/// Splits a leading slash command into its name and the message after it.
+///
+pub fn split_slash_command(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = rest.get(..name_end)?;
+    if name.is_empty() {
+        return None;
+    }
+    let message = rest.get(name_end..)?.trim();
+    Some((name, message))
+}
+
 fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
     let segment = &text[start..end];
     let trimmed = segment.trim_start();
@@ -327,8 +372,8 @@ fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
 mod tests {
     use super::{
         CommandTokenKind, PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind,
-        answer_lines, highlight_command, parse_questions, preview, queue_tokens, split_tool_body,
-        split_tool_call, split_tool_result,
+        SlashQuery, answer_lines, highlight_command, parse_questions, preview, queue_tokens,
+        slash_query, split_slash_command, split_tool_body, split_tool_call, split_tool_result,
     };
 
     #[test]
@@ -513,5 +558,48 @@ mod tests {
         assert_eq!(queue_tokens("/keep").first(), None);
         assert_eq!(queue_tokens("/keep ").first(), None);
         assert_eq!(queue_tokens("hello\n/keep a").first(), None);
+    }
+
+    #[test]
+    fn finds_a_leading_slash_command_under_the_cursor() {
+        assert_eq!(
+            slash_query("/", 1),
+            Some(SlashQuery {
+                range: 0..1,
+                query: String::new(),
+            })
+        );
+        assert_eq!(
+            slash_query("/com", 4),
+            Some(SlashQuery {
+                range: 0..4,
+                query: "com".to_string(),
+            })
+        );
+        assert_eq!(
+            slash_query("  /bsc", 6),
+            Some(SlashQuery {
+                range: 2..6,
+                query: "bsc".to_string(),
+            })
+        );
+        assert_eq!(slash_query("/keep x", 7), None);
+        assert_eq!(
+            slash_query("/keep x", 5).map(|query| query.range),
+            Some(0..5)
+        );
+        assert_eq!(slash_query("text /bsc", 9), None);
+        assert_eq!(slash_query(";;/compact", 10), None);
+    }
+
+    #[test]
+    fn splits_a_slash_command_from_its_message() {
+        assert_eq!(
+            split_slash_command("/bsc build the widget"),
+            Some(("bsc", "build the widget"))
+        );
+        assert_eq!(split_slash_command("/compact"), Some(("compact", "")));
+        assert_eq!(split_slash_command("/"), None);
+        assert_eq!(split_slash_command("plain text"), None);
     }
 }

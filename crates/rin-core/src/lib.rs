@@ -28,7 +28,7 @@ pub use document::{
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{McpBinding, McpServer, McpTool};
-pub use opening::{build_opening, build_project_opening};
+pub use opening::{Skill, build_opening, build_project_opening, list_skills};
 pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,

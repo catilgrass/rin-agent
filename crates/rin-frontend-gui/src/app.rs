@@ -1,15 +1,16 @@
 //! The main window view: top bar, context document and the input queue.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, TcpStream};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
     FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
     canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
@@ -25,11 +26,11 @@ use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Stop, UiState, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
+    SessionFile, SessionNode, Skill, Stop, UiState, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
     build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
-    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
-    rename_session, save_pinned_directories, save_ui_state, sessions_dir, should_auto_send,
-    strip_dsml_markup, take_lead, write_message,
+    home_dir, is_ssh_directory, list_sessions, list_skills, load_pinned_directories,
+    new_session_path, rename_session, save_pinned_directories, save_ui_state, sessions_dir,
+    should_auto_send, strip_dsml_markup, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -205,6 +206,45 @@ struct PendingQuestion {
     element: usize,
     others: Vec<(usize, Entity<TextareaState>)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One slash-command completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlashCandidate {
+    /// Display label including the leading slash.
+    label: String,
+    /// Short description shown beside the label.
+    detail: String,
+}
+
+/// The active leading slash-command menu.
+struct SlashMenu {
+    /// Byte range of the typed command token, including the leading slash.
+    range: Range<usize>,
+    /// Matching candidates in display order.
+    candidates: Vec<SlashCandidate>,
+    /// Highlighted candidate index.
+    selected: usize,
+}
+
+/// Slash-command completion state for the input.
+struct SlashCompletion {
+    /// Skills visible to the slash menu.
+    skills: Vec<Skill>,
+    /// Highlighted candidate index.
+    selected: usize,
+    /// Whether the menu was dismissed for the current command token.
+    dismissed: bool,
+}
+
+impl SlashCompletion {
+    const fn new(skills: Vec<Skill>) -> Self {
+        Self {
+            skills,
+            selected: 0,
+            dismissed: false,
+        }
+    }
 }
 
 /// Value dragged from a pinned directory row onto the context.
@@ -431,6 +471,7 @@ pub struct RinView {
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
+    slash: SlashCompletion,
     editing: Option<ElementEditor>,
     context_list: ListState,
     stick: bool,
@@ -461,6 +502,32 @@ pub struct RinView {
 }
 
 impl RinView {
+    fn subscribe_completion_keys(cx: &mut Context<'_, Self>) -> Subscription {
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let handled = view
+                .update(cx, |view, cx| view.on_completion_key(event, window, cx))
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+    }
+
+    fn new_threshold_state(cx: &mut Context<'_, Self>) -> (Entity<SliderState>, Subscription) {
+        let threshold = cx.new(|_| {
+            SliderState::new()
+                .min(50.)
+                .max(95.)
+                .step(1.)
+                .default_value(80.)
+        });
+        let subscription = cx.subscribe(&threshold, |this, _state, event: &SliderEvent, cx| {
+            this.on_threshold_event(event, cx);
+        });
+        (threshold, subscription)
+    }
+
     pub fn new(
         window: &mut Window,
         host: IpAddr,
@@ -469,6 +536,7 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let startup = startup_session(ui_state.last_session.as_deref());
+        let skills = load_skills(&startup.session.front.projects);
         let zoom = normalized_zoom(ui_state.zoom);
         let (window_width, window_height) = window_size(window);
         let input = cx.new(|cx| {
@@ -487,17 +555,8 @@ impl RinView {
                 this.on_input_event(input, window, event, cx);
             },
         );
-        let threshold = cx.new(|_| {
-            SliderState::new()
-                .min(50.)
-                .max(95.)
-                .step(1.)
-                .default_value(80.)
-        });
-        let threshold_subscription =
-            cx.subscribe(&threshold, |this, _state, event: &SliderEvent, cx| {
-                this.on_threshold_event(event, cx);
-            });
+        let slash_subscription = Self::subscribe_completion_keys(cx);
+        let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = cx.on_app_quit(|this, cx| {
             this.persist_session(cx, false);
             this.persist_ui_state();
@@ -535,6 +594,7 @@ impl RinView {
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
+            slash: SlashCompletion::new(skills),
             editing: None,
             context_list,
             stick: true,
@@ -566,6 +626,7 @@ impl RinView {
                 threshold_subscription,
                 quit_subscription,
                 bounds_subscription,
+                slash_subscription,
             ],
         };
         view.request_reindex();
@@ -605,6 +666,8 @@ impl RinView {
     ) {
         match event {
             InputEvent::Change => {
+                self.slash.selected = 0;
+                self.slash.dismissed = false;
                 let text = input.read(cx).value();
                 self.session.input = text.to_string();
                 let content = queue_content(&text);
@@ -624,11 +687,155 @@ impl RinView {
                 }
             }
             InputEvent::Blur => {
+                self.slash.dismissed = true;
                 self.save_current_session(cx);
                 cx.notify();
             }
-            InputEvent::Focus => cx.notify(),
+            InputEvent::Focus => {
+                self.slash.dismissed = false;
+                cx.notify();
+            }
         }
+    }
+
+    fn on_completion_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self.input.read(cx).focus_handle(cx).is_focused(window)
+            || event.keystroke.modifiers.modified()
+        {
+            return false;
+        }
+        let key = event.keystroke.key.to_lowercase();
+        if !matches!(key.as_str(), "up" | "down" | "tab" | "enter" | "escape") {
+            return false;
+        }
+        let Some(menu) = self.slash_menu(cx) else {
+            return false;
+        };
+        if key == "enter" {
+            let text = self.input.read(cx).value();
+            let typed = text
+                .get(menu.range.clone())
+                .unwrap_or_default()
+                .strip_prefix('/')
+                .unwrap_or_default();
+            let exact = !typed.is_empty()
+                && menu.candidates.iter().any(|candidate| {
+                    candidate
+                        .label
+                        .strip_prefix('/')
+                        .is_some_and(|name| name.eq_ignore_ascii_case(typed))
+                });
+            if exact {
+                self.slash.dismissed = true;
+                cx.notify();
+                return false;
+            }
+        }
+        match key.as_str() {
+            "up" => {
+                let count = menu.candidates.len();
+                self.slash.selected = (menu.selected + count - 1) % count;
+                cx.notify();
+                true
+            }
+            "down" => {
+                let count = menu.candidates.len();
+                self.slash.selected = (menu.selected + 1) % count;
+                cx.notify();
+                true
+            }
+            "escape" => {
+                self.slash.dismissed = true;
+                cx.notify();
+                true
+            }
+            "tab" | "enter" => {
+                self.accept_slash_candidate(menu.selected, window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn slash_menu(&self, cx: &Context<'_, Self>) -> Option<SlashMenu> {
+        if self.slash.dismissed || self.overlay != Overlay::None {
+            return None;
+        }
+        self.raw_slash_menu(cx)
+    }
+
+    fn raw_slash_menu(&self, cx: &Context<'_, Self>) -> Option<SlashMenu> {
+        let input = self.input.read(cx);
+        let text = input.value();
+        let query = content::slash_query(&text, input.cursor())?;
+        let candidates = slash_candidates(&self.slash.skills, &query.query);
+        if candidates.is_empty() {
+            return None;
+        }
+        let selected = self.slash.selected.min(candidates.len() - 1);
+        Some(SlashMenu {
+            range: query.range,
+            candidates,
+            selected,
+        })
+    }
+
+    fn accept_slash_candidate(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(menu) = self.raw_slash_menu(cx) else {
+            return;
+        };
+        let Some(candidate) = menu.candidates.get(index) else {
+            return;
+        };
+        let text = self.input.read(cx).value().to_string();
+        let mut end = menu.range.end;
+        if let Some(rest) = text.get(end..)
+            && let Some(ch) = rest.chars().next()
+            && ch.is_whitespace()
+        {
+            end += ch.len_utf8();
+        }
+        let inserted = format!("{} ", candidate.label);
+        let mut updated = String::with_capacity(text.len() + inserted.len());
+        updated.push_str(text.get(..menu.range.start).unwrap_or_default());
+        updated.push_str(&inserted);
+        updated.push_str(text.get(end..).unwrap_or_default());
+        let cursor = menu.range.start + inserted.len();
+        self.session.input.clone_from(&updated);
+        let content = queue_content(&updated);
+        self.input.update(cx, |state, cx| {
+            state.set_value(content, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+            state.focus(window, cx);
+        });
+        self.slash.selected = 0;
+        self.slash.dismissed = true;
+        cx.notify();
+    }
+
+    fn replace_queue_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.session.input = text.to_string();
+        let content = queue_content(text);
+        self.input.update(cx, |state, cx| {
+            state.set_value(content, window, cx);
+        });
+        self.slash.selected = 0;
+        self.slash.dismissed = true;
+    }
+
+    fn refresh_skills(&mut self) {
+        self.slash.skills = load_skills(&self.session.front.projects);
+        self.slash.selected = 0;
     }
 
     fn on_jump_click(
@@ -956,6 +1163,7 @@ impl RinView {
             .any(|project| project == path)
         {
             self.session.front.projects.push(path.to_string());
+            self.refresh_skills();
             self.insert_project_opening(path, cx);
             self.save_current_session(cx);
             self.request_reindex();
@@ -1018,6 +1226,7 @@ impl RinView {
         }
         self.commit_edit(cx);
         let path = self.session.front.projects.remove(index);
+        self.refresh_skills();
         if !is_ssh_directory(&path) {
             match build_project_opening(Path::new(&path)) {
                 Ok(elements) => {
@@ -1587,6 +1796,9 @@ impl RinView {
         };
         self.commit_edit(cx);
         self.clear_error();
+        if self.run_slash_command(&segment.text, &rest, window, cx) {
+            return;
+        }
         let round = self.session.next_round();
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage {
@@ -1594,11 +1806,89 @@ impl RinView {
             text: segment.text.clone(),
         });
         if self.send_chat(messages, round, rest.clone(), window, cx) {
-            self.session.input.clone_from(&rest);
             self.append_context_element(ElementKind::User, Some(round), segment.text);
-            self.input.update(cx, |state, cx| {
-                state.set_value(queue_content(&rest), window, cx);
-            });
+            self.replace_queue_input(&rest, window, cx);
+            self.save_current_session(cx);
+        }
+    }
+
+    fn run_slash_command(
+        &mut self,
+        text: &str,
+        rest: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if text.trim() == "/compact" {
+            if self.conversation_len() == 0 {
+                self.show_error("Nothing to compact".to_string(), cx);
+            } else {
+                self.replace_queue_input(rest, window, cx);
+                self.save_current_session(cx);
+                let continue_after = should_auto_send(rest);
+                self.start_compact(continue_after, window, cx);
+            }
+            return true;
+        }
+        let Some((name, message)) = content::split_slash_command(text) else {
+            return false;
+        };
+        if matches!(name, "keep" | "compact") {
+            return false;
+        }
+        let Some(skill) = self
+            .slash
+            .skills
+            .iter()
+            .find(|skill| skill.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        self.send_skill_message(&skill, message, rest, window, cx);
+        true
+    }
+
+    fn send_skill_message(
+        &mut self,
+        skill: &Skill,
+        message: &str,
+        rest: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let content = match skill.content() {
+            Ok(content) => content,
+            Err(error) => {
+                self.show_error(format!("Cannot read skill `{}`: {error}", skill.name), cx);
+                return;
+            }
+        };
+        let body = skill_context_body(skill, &content);
+        let round = self.session.next_round();
+        if message.is_empty() {
+            self.replace_queue_input(rest, window, cx);
+            self.append_context_element(ElementKind::Skills, Some(round), body);
+            self.save_current_session(cx);
+            if self.stick {
+                self.context_list.scroll_to_end();
+            }
+            cx.notify();
+            return;
+        }
+        let mut messages = build_chat_messages(&self.session);
+        messages.push(ChatMessage {
+            role: ChatRole::System,
+            text: body.clone(),
+        });
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            text: message.to_string(),
+        });
+        if self.send_chat(messages, round, rest.to_string(), window, cx) {
+            self.append_context_element(ElementKind::Skills, Some(round), body);
+            self.append_context_element(ElementKind::User, Some(round), message);
+            self.replace_queue_input(rest, window, cx);
             self.save_current_session(cx);
         }
     }
@@ -2626,6 +2916,8 @@ impl RinView {
             .elements
             .retain(|element| !element.kind.is_tool_trace());
         self.session = session;
+        self.refresh_skills();
+        self.slash.dismissed = false;
         self.usage.borrow_mut().reset(&self.session);
         self.context_list
             .reset(self.session.elements.len() + CONTEXT_TRAILING_ITEMS);
@@ -3042,9 +3334,10 @@ impl RinView {
         .into_any_element()
     }
 
-    fn render_context(&self, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let mono = theme::mono(cx);
         let pinned = self.render_pinned_header(&mono, cx);
+        let slash_menu = self.render_slash_menu(&mono, window, cx);
         div()
             .relative()
             .flex()
@@ -3077,7 +3370,80 @@ impl RinView {
                     .vertical_scrollbar(&self.context_list),
             )
             .when_some(pinned, gpui::ParentElement::child)
+            .when_some(slash_menu, gpui::ParentElement::child)
             .into_any_element()
+    }
+
+    fn render_slash_menu(
+        &self,
+        mono: &SharedString,
+        window: &Window,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let menu = self.slash_menu(cx)?;
+        let s = Scale(self.zoom);
+        let items = menu
+            .candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let selected = index == menu.selected;
+                let label = div()
+                    .flex_none()
+                    .font_family(mono.clone())
+                    .text_size(s.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child(candidate.label);
+                let detail = div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(s.px(11.))
+                    .text_color(tone(theme::FG, 0.55))
+                    .child(candidate.detail);
+                div()
+                    .id(("slash-candidate", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(8.))
+                    .w_full()
+                    .px(s.px(9.))
+                    .py(s.px(5.))
+                    .rounded(s.px(4.))
+                    .when(selected, |row| row.bg(tone(theme::ACCENT, 0.16)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                        this.accept_slash_candidate(index, window, cx);
+                    }))
+                    .child(label)
+                    .child(detail)
+            });
+        Some(
+            div()
+                .id("slash-menu")
+                .occlude()
+                .absolute()
+                .left(s.px(12.))
+                .bottom(s.px(112.))
+                .w(s.px(360.))
+                .flex()
+                .flex_col()
+                .gap(s.px(1.))
+                .p(s.px(4.))
+                .rounded(s.px(6.))
+                .border_1()
+                .border_color(rgb(theme::LINE_STRONG))
+                .bg(rgb(theme::BG_RAISED))
+                .shadow_lg()
+                .children(items)
+                .into_any_element(),
+        )
     }
 
     fn render_context_item(
@@ -5673,7 +6039,7 @@ impl RinView {
 }
 
 impl Render for RinView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.stick = self.context_list.is_following_tail();
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
@@ -5692,7 +6058,7 @@ impl Render for RinView {
             .text_size(s.px(13.))
             .child(self.render_top_bar(cx))
             .child(self.render_meta(&mono, cx))
-            .child(self.render_context(cx))
+            .child(self.render_context(window, cx))
             .when(!self.stick, |this| {
                 this.child(Self::render_jump_button(s, cx))
             })
@@ -5722,6 +6088,69 @@ impl Render for RinView {
         }
         root.child(Self::zoom_canvas(cx))
     }
+}
+
+fn load_skills(projects: &[String]) -> Vec<Skill> {
+    let home = home_dir();
+    let skills = match list_skills(projects, home.as_deref()) {
+        Ok(skills) => skills,
+        Err(error) => {
+            eprintln!("rin: cannot list skills: {error}");
+            return Vec::new();
+        }
+    };
+    let mut by_name = BTreeMap::new();
+    for skill in skills {
+        by_name.insert(skill.name.to_lowercase(), skill);
+    }
+    by_name.into_values().collect()
+}
+
+fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandidate> {
+    let query = query.to_lowercase();
+    let matches_query = |name: &str| name.to_lowercase().starts_with(&query);
+    let mut candidates = Vec::new();
+    if matches_query("keep") {
+        candidates.push(SlashCandidate {
+            label: "/keep".to_string(),
+            detail: "Keep the segment in the queue after sending".to_string(),
+        });
+    }
+    for skill in skills {
+        let name = skill.name.trim();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("keep")
+            || name.eq_ignore_ascii_case("compact")
+            || !matches_query(name)
+        {
+            continue;
+        }
+        let detail = skill.description.trim();
+        candidates.push(SlashCandidate {
+            label: format!("/{name}"),
+            detail: if detail.is_empty() {
+                "Inject this skill".to_string()
+            } else {
+                detail.to_string()
+            },
+        });
+    }
+    if matches_query("compact") {
+        candidates.push(SlashCandidate {
+            label: "/compact".to_string(),
+            detail: "Compact the conversation into a new session".to_string(),
+        });
+    }
+    candidates
+}
+
+fn skill_context_body(skill: &Skill, content: &str) -> String {
+    format!(
+        "Skill: `{}`\nPath: `{}`\n\n{}",
+        skill.name,
+        skill.path.display(),
+        content.trim()
+    )
 }
 
 fn queue_content(text: &str) -> InputContent {
@@ -6088,12 +6517,40 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 mod tests {
     use super::{
         FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, compact_transcript,
-        default_fold, pinned_title_index, startup_session_path, streamed_result_body, zoom_after,
+        default_fold, pinned_title_index, slash_candidates, startup_session_path,
+        streamed_result_body, zoom_after,
     };
     use gpui::px;
-    use rin_core::{Element, ElementKind, Session, list_sessions};
+    use rin_core::{Element, ElementKind, Session, Skill, list_sessions};
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn lists_only_keep_plus_skills_plus_compact() {
+        let skills = vec![
+            Skill {
+                name: "bsc".to_string(),
+                description: "BSC compiler".to_string(),
+                path: PathBuf::from("bsc/SKILL.md"),
+            },
+            Skill {
+                name: "compact".to_string(),
+                description: "Shadowed by the built-in".to_string(),
+                path: PathBuf::from("compact/SKILL.md"),
+            },
+        ];
+        let labels: Vec<String> = slash_candidates(&skills, "")
+            .into_iter()
+            .map(|candidate| candidate.label)
+            .collect();
+        assert_eq!(labels, vec!["/keep", "/bsc", "/compact"]);
+        let filtered: Vec<String> = slash_candidates(&skills, "CO")
+            .into_iter()
+            .map(|candidate| candidate.label)
+            .collect();
+        assert_eq!(filtered, vec!["/compact"]);
+    }
 
     #[test]
     fn prefers_the_remembered_session_at_startup() {
