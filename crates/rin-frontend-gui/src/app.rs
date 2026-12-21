@@ -3341,6 +3341,7 @@ impl RinView {
             .w_full()
             .font_family(family)
             .text_size(size)
+            .line_height(s.px(20.))
             .text_color(rgb(theme::FG_STRONG));
         let save = with_tooltip(
             Self::small_icon_button(s, "edit-save", icons::check(), rgb(theme::ACCENT).into()),
@@ -3535,6 +3536,7 @@ impl RinView {
             .size_full()
             .font_family("Noto Sans")
             .text_size(s.px(13.))
+            .line_height(s.px(20.))
             .text_color(rgb(theme::FG_STRONG))
             .token(move |context, _window, cx| token_chip(context, cx, s));
         div()
@@ -4205,6 +4207,7 @@ impl RinView {
                             .bordered(false)
                             .w_full()
                             .text_size(s.px(12.5))
+                            .line_height(s.px(20.))
                             .text_color(rgb(theme::FG_STRONG)),
                     )
                     .into_any_element()
@@ -4976,6 +4979,7 @@ impl RinView {
             .w_full()
             .font_family(mono)
             .text_size(s.px(11.))
+            .line_height(s.px(20.))
             .text_color(rgb(theme::FG_STRONG));
         let confirm = with_tooltip(
             Self::small_icon_button(
@@ -5400,6 +5404,7 @@ impl RinView {
             .w_full()
             .font_family(mono)
             .text_size(s.px(11.))
+            .line_height(s.px(20.))
             .text_color(rgb(theme::FG_STRONG));
         let confirm = with_tooltip(
             Self::small_icon_button(s, "rename-save", icons::check(), rgb(theme::ACCENT).into()),
