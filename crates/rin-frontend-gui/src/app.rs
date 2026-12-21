@@ -1,6 +1,7 @@
 //! The main window view: top bar, context document and the input queue.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, TcpStream};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
@@ -16,8 +17,12 @@ use gpui_component::input::{
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
-use rin_core::{Element, ElementKind, InputLock, Permission, Session, has_segment};
+use rin_core::{
+    ChatMessage, ChatRequest, ChatRole, DeltaKind, Element, ElementKind, InputLock, Message,
+    Permission, Session, Stop, build_chat_messages, has_segment, take_lead, write_message,
+};
 
+use crate::client::{self, BackendEvent};
 use crate::content::{self, QueueTokenKind};
 use crate::icons;
 use crate::sample;
@@ -69,6 +74,15 @@ struct ElementEditor {
     _subscription: Subscription,
 }
 
+/// Active backend stream bound to one context round.
+struct LiveStream {
+    id: u32,
+    round: u32,
+    stop_stream: TcpStream,
+    thinking_index: Option<usize>,
+    assistant_index: Option<usize>,
+}
+
 /// Permission modes listed in the permission popover, in display order.
 const PERMISSIONS: [Permission; 5] = [
     Permission::Chat,
@@ -102,7 +116,11 @@ pub struct RinView {
     memory: String,
     scroll: ScrollHandle,
     stick: bool,
-    playing: bool,
+    live: Option<LiveStream>,
+    next_stream_id: u32,
+    error: Option<String>,
+    host: IpAddr,
+    port: u16,
     zoom: f32,
     overlay: Overlay,
     settings: Settings,
@@ -116,7 +134,7 @@ pub struct RinView {
 }
 
 impl RinView {
-    pub fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(window: &mut Window, host: IpAddr, port: u16, cx: &mut Context<'_, Self>) -> Self {
         let session = sample::build();
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
@@ -127,9 +145,13 @@ impl RinView {
             }
             state
         });
-        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
-            this.on_input_event(&input, event, cx);
-        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                this.on_input_event(input, window, event, cx);
+            },
+        );
         let threshold = cx.new(|_| {
             SliderState::new()
                 .min(50.)
@@ -159,7 +181,11 @@ impl RinView {
             memory: sample::MEMORY.to_string(),
             scroll,
             stick: true,
-            playing: false,
+            live: None,
+            next_stream_id: 1,
+            error: None,
+            host,
+            port,
             zoom: 1.,
             overlay: Overlay::None,
             settings: Settings {
@@ -179,12 +205,14 @@ impl RinView {
     fn on_input_event(
         &mut self,
         input: &Entity<TextareaState>,
+        window: &mut Window,
         event: &InputEvent,
         cx: &mut Context<'_, Self>,
     ) {
         match event {
             InputEvent::Change => {
                 let text = input.read(cx).value();
+                self.session.input = text.to_string();
                 let content = queue_content(&text);
                 if let Err(error) = input.update(cx, |state, cx| state.set_tokens(content, cx)) {
                     eprintln!("rin: queue token sync skipped: {error}");
@@ -196,7 +224,7 @@ impl RinView {
             }
             InputEvent::PressEnter {
                 secondary: true, ..
-            } => self.toggle_play(cx),
+            } => self.toggle_play(window, cx),
             InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => cx.notify(),
         }
     }
@@ -245,10 +273,10 @@ impl RinView {
     fn on_play_click(
         &mut self,
         _event: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.toggle_play(cx);
+        self.toggle_play(window, cx);
     }
 
     fn on_select_option(&mut self, key: OptionKey, cx: &mut Context<'_, Self>) {
@@ -321,7 +349,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.playing
+        if self.live.is_some()
             || self
                 .editing
                 .as_ref()
@@ -402,14 +430,196 @@ impl RinView {
         }
     }
 
-    fn toggle_play(&mut self, cx: &mut Context<'_, Self>) {
-        if self.playing {
-            self.playing = false;
-        } else if has_segment(&self.input.read(cx).value()) {
-            self.commit_edit(cx);
-            self.playing = true;
-        } else {
+    fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.live.is_some() {
+            self.stop_stream(cx);
             return;
+        }
+        let queue = self.input.read(cx).value().to_string();
+        let Some((segment, rest)) = take_lead(&queue) else {
+            return;
+        };
+        self.commit_edit(cx);
+        self.error = None;
+        let mut stream = match client::connect(self.host, self.port) {
+            Ok(stream) => stream,
+            Err(message) => {
+                self.show_error(message, cx);
+                return;
+            }
+        };
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        let mut messages = build_chat_messages(&self.session);
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            text: segment.text.clone(),
+        });
+        let request = Message::Chat(ChatRequest {
+            stream_id,
+            messages,
+            model: None,
+        });
+        if let Err(error) = write_message(&mut stream, &request) {
+            self.show_error(format!("Cannot send the chat request: {error}"), cx);
+            return;
+        }
+        let read_stream = match stream.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.show_error(format!("Cannot open the backend stream: {error}"), cx);
+                return;
+            }
+        };
+        let round = self.session.next_round();
+        self.session.input.clone_from(&rest);
+        self.session
+            .push(ElementKind::User, Some(round), segment.text);
+        self.input.update(cx, |state, cx| {
+            state.set_value(queue_content(&rest), window, cx);
+        });
+        let (sender, receiver) = async_channel::unbounded();
+        client::spawn_reader(read_stream, stream_id, sender);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                let terminal = event.is_terminal();
+                if this
+                    .update_in(cx, |view, window, cx| {
+                        view.on_backend_event(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.live = Some(LiveStream {
+            id: stream_id,
+            round,
+            stop_stream: stream,
+            thinking_index: None,
+            assistant_index: None,
+        });
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn stop_stream(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(live) = self.live.take() else {
+            return;
+        };
+        let stop = Message::Stop(Stop { stream_id: live.id });
+        let mut stream = &live.stop_stream;
+        if let Err(error) = write_message(&mut stream, &stop) {
+            eprintln!("rin: cannot send stop: {error}");
+        }
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn on_backend_event(
+        &mut self,
+        event: BackendEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            BackendEvent::Delta {
+                stream_id,
+                kind,
+                text,
+            } => {
+                let active = self.live.as_ref().is_some_and(|live| live.id == stream_id);
+                if !active || text.is_empty() {
+                    return;
+                }
+                let Some(index) = self.ensure_live_element(kind) else {
+                    return;
+                };
+                if let Some(element) = self.session.elements.get_mut(index) {
+                    element.body.push_str(&text);
+                }
+                if self.stick {
+                    self.scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            }
+            BackendEvent::Done { stream_id } => {
+                if self.live.as_ref().is_some_and(|live| live.id == stream_id) {
+                    self.live = None;
+                    if self.stick {
+                        self.scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                    let next = self.input.read(cx).value();
+                    if take_lead(&next).is_some_and(|(segment, _)| !segment.is_keep) {
+                        self.toggle_play(window, cx);
+                    }
+                }
+            }
+            BackendEvent::Error { stream_id, message } => self.fail_stream(stream_id, message, cx),
+            BackendEvent::Closed { stream_id, message } => {
+                self.fail_stream(Some(stream_id), message, cx);
+            }
+        }
+    }
+
+    fn live_fades(&self, index: usize) -> (bool, bool) {
+        let thinking = self.live.as_ref().and_then(|live| live.thinking_index) == Some(index);
+        let assistant = self.live.as_ref().and_then(|live| live.assistant_index) == Some(index);
+        (thinking, assistant)
+    }
+
+    fn ensure_live_element(&mut self, kind: DeltaKind) -> Option<usize> {
+        let live = self.live.as_ref()?;
+        let existing = match kind {
+            DeltaKind::Thinking => live.thinking_index,
+            DeltaKind::Text => live.assistant_index,
+        };
+        if let Some(index) = existing {
+            return Some(index);
+        }
+        let round = live.round;
+        let element_kind = match kind {
+            DeltaKind::Thinking => ElementKind::Thinking,
+            DeltaKind::Text => ElementKind::Assistant,
+        };
+        let index = self.session.elements.len();
+        self.session
+            .elements
+            .push(Element::new(element_kind, Some(round), String::new()));
+        if let Some(live) = self.live.as_mut() {
+            match kind {
+                DeltaKind::Thinking => live.thinking_index = Some(index),
+                DeltaKind::Text => live.assistant_index = Some(index),
+            }
+        }
+        Some(index)
+    }
+
+    fn fail_stream(&mut self, stream_id: Option<u32>, message: String, cx: &mut Context<'_, Self>) {
+        let active = match stream_id {
+            Some(id) => self.live.as_ref().is_some_and(|live| live.id == id),
+            None => true,
+        };
+        if active {
+            self.live = None;
+            self.show_error(message, cx);
+        }
+    }
+
+    fn show_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        self.error = Some(message);
+        if self.stick {
+            self.scroll.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -646,6 +856,9 @@ impl RinView {
             content.push(self.render_element(&mono, index, element, cx));
         }
         content.push(self.render_memory(cx));
+        if self.error.is_some() {
+            content.push(self.render_error(cx));
+        }
         content.push(self.render_input_box(&mono, window, cx));
         div()
             .id("context")
@@ -692,12 +905,19 @@ impl RinView {
             .editing
             .as_ref()
             .is_some_and(|editor| editor.target == EditTarget::Element(index));
-        let md = |slot: usize, text: &str| self.markdown(view_id("md", index, slot), text);
+        let (thinking_fade, assistant_fade) = self.live_fades(index);
+        let md = |slot: usize, text: &str, fade: bool| {
+            self.markdown(view_id("md", index, slot), text, fade)
+        };
         let (icon, label, body): (Svg, &'static str, AnyElement) = match element.kind {
-            ElementKind::System => (icons::gear_six(), "System prompt", md(0, &element.body)),
-            ElementKind::Skills => (icons::books(), "Skill index", md(0, &element.body)),
+            ElementKind::System => (
+                icons::gear_six(),
+                "System prompt",
+                md(0, &element.body, false),
+            ),
+            ElementKind::Skills => (icons::books(), "Skill index", md(0, &element.body, false)),
             ElementKind::User => {
-                let mut body = vec![md(0, &element.body)];
+                let mut body = vec![md(0, &element.body, false)];
                 if index == sample::IMAGE.element {
                     body.push(Self::image_chip(
                         s,
@@ -724,13 +944,13 @@ impl RinView {
                 div()
                     .opacity(0.78)
                     .italic()
-                    .child(md(0, &element.body))
+                    .child(md(0, &element.body, thinking_fade))
                     .into_any_element(),
             ),
             ElementKind::Assistant => (
                 icons::sparkle(),
                 "Assistant",
-                self.assistant_body(mono, index, &element.body),
+                self.assistant_body(mono, index, &element.body, assistant_fade),
             ),
             ElementKind::ToolCall => (
                 icons::wrench(),
@@ -773,7 +993,7 @@ impl RinView {
                 row_id.clone(),
                 EditTarget::Element(index),
                 editing,
-                !self.playing,
+                self.live.is_none(),
                 cx,
             ),
         ];
@@ -790,7 +1010,7 @@ impl RinView {
         let body = if editing {
             self.render_editor(s, false, cx)
         } else {
-            self.markdown(view_id("mem", 0, 0), &self.memory)
+            self.markdown(view_id("mem", 0, 0), &self.memory, false)
         };
         let gutter = vec![
             with_tooltip(
@@ -819,7 +1039,7 @@ impl RinView {
                 row_id.clone(),
                 EditTarget::Memory,
                 editing,
-                !self.playing,
+                self.live.is_none(),
                 cx,
             ),
         ];
@@ -875,6 +1095,50 @@ impl RinView {
             .w_full()
             .child(memory)
             .child(tail)
+            .into_any_element()
+    }
+
+    fn render_error(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let Some(message) = self.error.as_deref() else {
+            return div().into_any_element();
+        };
+        let dismiss = with_tooltip(
+            Self::small_icon_button(s, "error-dismiss", icons::x(), tone(theme::FG, 0.6)),
+            "Dismiss",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.error = None;
+            cx.notify();
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(6.))
+            .flex_none()
+            .w_full()
+            .px(s.px(14.))
+            .py(s.px(6.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .bg(tone(theme::RED, 0.06))
+            .child(
+                icons::warning()
+                    .size(s.px(13.))
+                    .flex_none()
+                    .mt(s.px(1.))
+                    .text_color(tone(theme::RED, 0.9)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(s.px(11.5))
+                    .text_color(tone(theme::RED, 0.95))
+                    .child(message.to_string()),
+            )
+            .child(dismiss)
             .into_any_element()
     }
 
@@ -1122,35 +1386,36 @@ impl RinView {
 
     fn play_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
+        let playing = self.live.is_some();
         let has = has_segment(&self.input.read(cx).value());
-        let enabled = self.playing || has;
-        let tip = if self.playing {
+        let enabled = playing || has;
+        let tip = if playing {
             "Stop playing"
         } else if has {
             "Continue playing (Ctrl+Enter)"
         } else {
             "Queue is empty, nothing to send"
         };
-        let hover = if self.playing {
+        let hover = if playing {
             tone(theme::RED, 0.2)
         } else {
             tone(theme::ACCENT, 0.22)
         };
-        let background = if self.playing {
+        let background = if playing {
             Some(tone(theme::RED, 0.13))
         } else if has {
             Some(tone(theme::ACCENT, 0.13))
         } else {
             None
         };
-        let color: Hsla = if self.playing {
+        let color: Hsla = if playing {
             rgb(theme::RED).into()
         } else if has {
             rgb(theme::ACCENT).into()
         } else {
             tone(theme::FG, 0.22)
         };
-        let icon = if self.playing {
+        let icon = if playing {
             icons::stop_fill()
         } else {
             icons::play_fill()
@@ -1205,11 +1470,12 @@ impl RinView {
         with_tooltip(button, "Jump to bottom").into_any_element()
     }
 
-    fn markdown(&self, id: SharedString, text: &str) -> AnyElement {
+    fn markdown(&self, id: SharedString, text: &str, fade: bool) -> AnyElement {
         let s = Scale(self.zoom);
         TextView::markdown(id, text.to_owned())
             .style(self.markdown.clone())
             .selectable(true)
+            .stream_fade(fade)
             .scrollable(false)
             .text_size(s.px(13.))
             .inline_code_style(theme::inline_code_refinement(self.zoom))
@@ -1217,14 +1483,20 @@ impl RinView {
             .into_any_element()
     }
 
-    fn assistant_body(&self, mono: &SharedString, index: usize, body: &str) -> AnyElement {
+    fn assistant_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        body: &str,
+        fade: bool,
+    ) -> AnyElement {
         let s = Scale(self.zoom);
         let Some((before, after)) = body.split_once(";;") else {
-            return self.markdown(view_id("md", index, 0), body);
+            return self.markdown(view_id("md", index, 0), body, fade);
         };
         let mut parts: Vec<AnyElement> = Vec::new();
         if !before.trim().is_empty() {
-            parts.push(self.markdown(view_id("md", index, 0), before));
+            parts.push(self.markdown(view_id("md", index, 0), before, fade));
         }
         parts.push(
             div()
@@ -1256,7 +1528,7 @@ impl RinView {
             parts.push(
                 div()
                     .opacity(0.5)
-                    .child(self.markdown(view_id("md", index, 1), after))
+                    .child(self.markdown(view_id("md", index, 1), after, fade))
                     .into_any_element(),
             );
         }
@@ -1360,7 +1632,7 @@ impl RinView {
         let s = Scale(self.zoom);
         let questions = content::parse_questions(body);
         if questions.is_empty() {
-            return self.markdown(view_id("md", index, 0), body);
+            return self.markdown(view_id("md", index, 0), body, false);
         }
         let items = questions
             .iter()

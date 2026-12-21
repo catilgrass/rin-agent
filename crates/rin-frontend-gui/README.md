@@ -2,7 +2,7 @@
 
 ## Introduction
 
-The GPUI frontend for Rin: the live context document window.
+The GPUI frontend for Rin: the live context document window and its backend connection.
 
 ## Boundary
 

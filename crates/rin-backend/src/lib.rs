@@ -5,11 +5,15 @@
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
 
+mod config;
+mod provider;
+mod server;
+
 use std::io;
 use std::net::IpAddr;
 
 /// Settings for the backend listener.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Address the listener binds to.
     pub host: IpAddr,
@@ -23,7 +27,8 @@ pub struct ServerConfig {
 ///
 /// # Errors
 ///
-/// Returns an error when the listener cannot bind or the server fails while running.
-pub fn serve(_config: ServerConfig) -> io::Result<()> {
-    todo!()
+/// Returns an error when the listener cannot bind, the handshake token cannot
+/// be prepared or the server fails while running.
+pub fn serve(config: ServerConfig) -> io::Result<()> {
+    server::serve(&config)
 }

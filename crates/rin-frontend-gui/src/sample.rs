@@ -141,7 +141,7 @@ pub fn collapsed_folders() -> BTreeSet<usize> {
 }
 
 /// Model shown in the settings sheet.
-pub const MODEL: &str = "claude-sonnet-4-5";
+pub const MODEL: &str = "deepseek-flash";
 /// Shell shown in the settings sheet.
 pub const SHELL: &str = "pwsh";
 /// Image encoding shown in the settings sheet.

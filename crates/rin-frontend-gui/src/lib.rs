@@ -6,6 +6,7 @@
 #![deny(clippy::nursery)]
 
 mod app;
+mod client;
 mod content;
 mod icons;
 mod sample;
@@ -20,8 +21,8 @@ use gpui::{
 use gpui_component::Root;
 
 /// Opens the GUI window against the backend at `host:port` and runs until it closes.
-pub fn run(_host: IpAddr, _port: u16) {
-    gpui_platform::application().run(|cx: &mut App| {
+pub fn run(host: IpAddr, port: u16) {
+    gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         theme::apply(cx);
         let bounds = Bounds::centered(None, size(px(400.), px(400.)), cx);
@@ -35,8 +36,8 @@ pub fn run(_host: IpAddr, _port: u16) {
                 window_min_size: Some(size(px(360.), px(320.))),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| app::RinView::new(window, cx));
+            move |window, cx| {
+                let view = cx.new(|cx| app::RinView::new(window, host, port, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

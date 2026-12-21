@@ -20,6 +20,8 @@ rin-frontend-gui = { path = "crates/rin-frontend-gui" }
 rin-frontend-tui = { path = "crates/rin-frontend-tui" }
 
 arg-picker = "0.4"
+async-channel = "2"
+getrandom = "0.4"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 gpui-component = "1.1.0"

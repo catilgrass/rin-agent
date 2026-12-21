@@ -57,6 +57,7 @@ icon_set!("regular";
     terminal_window => "terminal-window",
     tree_structure => "tree-structure",
     user => "user",
+    warning => "warning",
     wrench => "wrench",
     x => "x",
 );

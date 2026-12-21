@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -93,12 +93,24 @@ pub struct Stop {
     pub stream_id: u32,
 }
 
+/// Which part of the reply a [`Delta`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    /// Visible answer text.
+    Text,
+    /// Model reasoning shown in thinking elements.
+    Thinking,
+}
+
 /// Incremental text from the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delta {
     /// Stream identifier.
     pub stream_id: u32,
-    /// New text appended to the reply.
+    /// Which part of the reply the text belongs to.
+    pub kind: DeltaKind,
+    /// New text appended to the element body.
     pub text: String,
 }
 
@@ -339,8 +351,8 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatRequest, Delta, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message,
-        Opcode, ServerError, Stop, Welcome, read_message, write_message,
+        ChatRequest, Delta, DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES,
+        Message, Opcode, PROTOCOL_VERSION, ServerError, Stop, Welcome, read_message, write_message,
     };
     use crate::request::{ChatMessage, ChatRole};
     use std::io::Cursor;
@@ -359,7 +371,7 @@ mod tests {
     #[test]
     fn round_trips_every_message() {
         round_trip(&Message::Hello(Hello {
-            version: 1,
+            version: PROTOCOL_VERSION,
             token: Some("secret".to_string()),
         }));
         round_trip(&Message::Welcome(Welcome { version: 1 }));
@@ -374,7 +386,13 @@ mod tests {
         round_trip(&Message::Stop(Stop { stream_id: 7 }));
         round_trip(&Message::Delta(Delta {
             stream_id: 7,
+            kind: DeltaKind::Text,
             text: "Hi".to_string(),
+        }));
+        round_trip(&Message::Delta(Delta {
+            stream_id: 7,
+            kind: DeltaKind::Thinking,
+            text: "Thinking".to_string(),
         }));
         round_trip(&Message::Done(Done {
             stream_id: 7,
