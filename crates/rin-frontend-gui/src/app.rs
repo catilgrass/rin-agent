@@ -2711,6 +2711,7 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.toggle_overlay(Overlay::Usage, window, cx);
         }));
+        let reindex = Self::reindex_button(s, cx);
         div()
             .flex()
             .flex_row()
@@ -2749,6 +2750,7 @@ impl RinView {
                     .gap(s.px(1.))
                     .flex_none()
                     .child(perm)
+                    .child(reindex)
                     .child(usage),
             )
             .into_any_element()
@@ -2756,6 +2758,9 @@ impl RinView {
 
     fn render_meta(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
+        if self.session.front.projects.is_empty() {
+            return div().into_any_element();
+        }
         let chips = self
             .session
             .front
@@ -2830,7 +2835,6 @@ impl RinView {
                     .flex_wrap()
                     .children(chips),
             )
-            .child(Self::reindex_button(s, cx))
             .into_any_element()
     }
 
