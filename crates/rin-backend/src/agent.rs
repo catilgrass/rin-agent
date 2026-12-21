@@ -14,8 +14,8 @@ use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
 const MAX_STREAM_ROUNDS: usize = 64;
-/// Longest combined tool output kept in one turn's provider history.
-const TURN_TOOL_OUTPUT_BUDGET: usize = 32 * 1024;
+/// Longest combined tool output kept in provider message history.
+const TOOL_HISTORY_OUTPUT_BUDGET: usize = 32 * 1024;
 /// Marker replacing tool output elided from older rounds.
 const ELIDED_TOOL_OUTPUT: &str = "[tool output omitted]";
 /// User message sent when the provider stops at its length limit.
@@ -260,23 +260,47 @@ pub fn run(
                 return Ok(RunOutcome::Stopped);
             }
         }
-        trim_tool_outputs(&mut messages, TURN_TOOL_OUTPUT_BUDGET);
+        trim_tool_outputs(&mut messages, TOOL_HISTORY_OUTPUT_BUDGET);
     }
     Err(format!("stream exceeded {MAX_STREAM_ROUNDS} rounds"))
 }
 
 fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
-    messages
+    let mut provider = messages
         .iter()
         .map(|message| match message.role {
             ChatRole::System => ProviderMessage::system(&message.text),
             ChatRole::User => ProviderMessage::user(&message.text),
-            ChatRole::Assistant => ProviderMessage::assistant_with_reasoning(
+            ChatRole::Assistant => {
+                if message.tool_calls.is_empty() {
+                    ProviderMessage::assistant_with_reasoning(
+                        &message.text,
+                        message.reasoning_content.as_deref(),
+                    )
+                } else {
+                    ProviderMessage::assistant_tool_calls(
+                        &message.text,
+                        message.reasoning_content.as_deref(),
+                        message
+                            .tool_calls
+                            .iter()
+                            .map(|call| ProviderToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            ChatRole::Tool => ProviderMessage::tool(
+                message.tool_call_id.as_deref().unwrap_or_default(),
                 &message.text,
-                message.reasoning_content.as_deref(),
             ),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    trim_tool_outputs(&mut provider, TOOL_HISTORY_OUTPUT_BUDGET);
+    provider
 }
 
 struct RoundResult {
@@ -417,10 +441,10 @@ fn execute_call(
 #[cfg(test)]
 mod tests {
     use super::{
-        ELIDED_TOOL_OUTPUT, TURN_TOOL_OUTPUT_BUDGET, provider_messages, trim_tool_outputs,
+        ELIDED_TOOL_OUTPUT, TOOL_HISTORY_OUTPUT_BUDGET, provider_messages, trim_tool_outputs,
     };
     use crate::provider::ProviderMessage;
-    use rin_core::{ChatMessage, ChatRole};
+    use rin_core::{ChatMessage, ChatRole, ChatToolCall};
 
     #[test]
     fn keeps_recent_tool_outputs_and_elides_older_ones() {
@@ -447,9 +471,71 @@ mod tests {
             role: ChatRole::Assistant,
             text: "answer".to_string(),
             reasoning_content: Some("plan".to_string()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }]);
         assert_eq!(messages[0].content.as_deref(), Some("answer"));
         assert_eq!(messages[0].reasoning_content.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn forwards_tool_calls_and_results_from_chat_messages() {
+        let messages = provider_messages(&[
+            ChatMessage {
+                role: ChatRole::Assistant,
+                text: "Checking".to_string(),
+                reasoning_content: Some("plan".to_string()),
+                tool_calls: vec![ChatToolCall {
+                    id: "call_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                text: "file body".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_string()),
+            },
+        ]);
+        assert_eq!(messages[0].role, "assistant");
+        assert_eq!(messages[0].tool_calls.len(), 1);
+        assert_eq!(messages[0].tool_calls[0].id, "call_1");
+        assert_eq!(messages[0].reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(messages[1].role, "tool");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(messages[1].content.as_deref(), Some("file body"));
+    }
+
+    #[test]
+    fn trims_tool_outputs_when_converting_chat_messages() {
+        let long = format!(
+            "read a, 1 line\n{}",
+            "a".repeat(TOOL_HISTORY_OUTPUT_BUDGET * 2)
+        );
+        let messages = provider_messages(&[
+            ChatMessage {
+                role: ChatRole::Tool,
+                text: long,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_string()),
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                text: "newest".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_2".to_string()),
+            },
+        ]);
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some(format!("read a, 1 line\n{ELIDED_TOOL_OUTPUT}").as_str())
+        );
+        assert_eq!(messages[1].content.as_deref(), Some("newest"));
     }
 
     #[test]
@@ -458,7 +544,7 @@ mod tests {
             "call_1",
             "read a, 1 line\nfirst output",
         )];
-        trim_tool_outputs(&mut messages, TURN_TOOL_OUTPUT_BUDGET);
+        trim_tool_outputs(&mut messages, TOOL_HISTORY_OUTPUT_BUDGET);
         assert_eq!(
             messages[0].content.as_deref(),
             Some("read a, 1 line\nfirst output")

@@ -33,7 +33,8 @@ use rin_core::{
     ZOOM_MAX, ZOOM_MIN, add_pinned_directory, build_chat_messages, build_opening,
     build_project_opening, delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
-    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, write_message,
+    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead,
+    truncate_tool_result, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -1841,6 +1842,8 @@ impl RinView {
                 role: ChatRole::User,
                 text: answer.clone(),
                 reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             });
             let queue = self.input.read(cx).value().to_string();
             if self.send_chat(messages, round, queue, window, cx) {
@@ -1881,6 +1884,8 @@ impl RinView {
             role: ChatRole::User,
             text: segment.text.clone(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         });
         if self.send_chat(messages, round, rest.clone(), window, cx) {
             self.append_context_element(ElementKind::User, Some(round), segment.text);
@@ -1958,11 +1963,15 @@ impl RinView {
             role: ChatRole::System,
             text: body.clone(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         });
         messages.push(ChatMessage {
             role: ChatRole::User,
             text: message.to_string(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         });
         if self.send_chat(messages, round, rest.to_string(), window, cx) {
             self.append_context_element(ElementKind::Skills, Some(round), body);
@@ -2121,7 +2130,6 @@ impl RinView {
         if let Err(error) = write_message(&mut stream, &stop) {
             eprintln!("rin: cannot send stop: {error}");
         }
-        self.discard_tool_traces();
         self.save_current_session(cx);
         if self.stick {
             self.context_list.scroll_to_end();
@@ -2332,6 +2340,7 @@ impl RinView {
         } else {
             format!("{summary}\n{}", output.trim_end())
         };
+        let body = truncate_tool_result(&body);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
             live.assistant_index = None;
@@ -2453,7 +2462,6 @@ impl RinView {
         self.live = None;
         self.clear_pending_confirm();
         self.resume = false;
-        self.discard_tool_traces();
         self.save_current_session(cx);
         if self.stick {
             self.context_list.scroll_to_end();
@@ -2523,7 +2531,6 @@ impl RinView {
             self.live = None;
             self.clear_pending_confirm();
             self.resume = false;
-            self.discard_tool_traces();
             self.save_current_session(cx);
             self.show_error(message, cx);
         }
@@ -2569,11 +2576,15 @@ impl RinView {
                     role: ChatRole::System,
                     text: TITLE_SYSTEM_PROMPT.to_string(),
                     reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: ChatRole::User,
                     text: format!("Name this conversation:\n\n{excerpt}"),
                     reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
             ],
             model: None,
@@ -2716,11 +2727,15 @@ impl RinView {
                     role: ChatRole::System,
                     text: COMPACT_SYSTEM_PROMPT.to_string(),
                     reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: ChatRole::User,
                     text: format!("Summarize this conversation so far:\n\n{transcript}"),
                     reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
             ],
             model: None,
@@ -2995,10 +3010,7 @@ impl RinView {
         }
     }
 
-    fn set_session(&mut self, mut session: Session) {
-        session
-            .elements
-            .retain(|element| !element.kind.is_tool_trace());
+    fn set_session(&mut self, session: Session) {
         self.session = session;
         self.refresh_skills();
         self.slash.dismissed = false;
@@ -3046,59 +3058,6 @@ impl RinView {
         let removed = self.session.elements.remove(index);
         self.usage.borrow_mut().remove(index);
         Some(removed)
-    }
-
-    fn discard_tool_traces(&mut self) {
-        if !self
-            .session
-            .elements
-            .iter()
-            .any(|element| element.kind.is_tool_trace())
-        {
-            return;
-        }
-        let mut mapping = Vec::with_capacity(self.session.elements.len());
-        let mut kept = 0_usize;
-        for element in &self.session.elements {
-            if element.kind.is_tool_trace() {
-                mapping.push(None);
-            } else {
-                mapping.push(Some(kept));
-                kept += 1;
-            }
-        }
-        if let Some(pending) = self.pending_question.as_mut()
-            && let Some(Some(index)) = mapping.get(pending.element)
-        {
-            pending.element = *index;
-        }
-        let folds = std::mem::take(&mut self.folds);
-        self.folds = folds
-            .into_iter()
-            .filter_map(|(index, state)| {
-                mapping
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .map(|new_index| (new_index, state))
-            })
-            .collect();
-        let selected = std::mem::take(&mut self.selected_options);
-        self.selected_options = selected
-            .into_iter()
-            .filter_map(|(element, question, option)| {
-                mapping
-                    .get(element)
-                    .copied()
-                    .flatten()
-                    .map(|new_element| (new_element, question, option))
-            })
-            .collect();
-        for index in (0..self.session.elements.len()).rev() {
-            if self.session.elements[index].kind.is_tool_trace() {
-                let _removed = self.remove_context_element(index);
-            }
-        }
     }
 
     fn replace_context_body(&mut self, index: usize, body: String) {
@@ -6748,7 +6707,7 @@ fn streamed_result_body(summary: &str, output: &str) -> String {
         body.push('\n');
         body.push_str(output);
     }
-    body
+    truncate_tool_result(&body)
 }
 
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {

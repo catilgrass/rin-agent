@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -539,7 +539,7 @@ mod tests {
         ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::document::{InputLock, Permission};
-    use crate::request::{ChatMessage, ChatRole};
+    use crate::request::{ChatMessage, ChatRole, ChatToolCall};
     use std::io::Cursor;
 
     fn round_trip(message: &Message) {
@@ -566,6 +566,8 @@ mod tests {
                 role: ChatRole::Assistant,
                 text: "Hello".to_string(),
                 reasoning_content: Some("Plan".to_string()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             model: Some("model".to_string()),
             permission: Permission::AskTerminal,
@@ -637,8 +639,42 @@ mod tests {
                 role: ChatRole::User,
                 text: "Summarize".to_string(),
                 reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             model: None,
+        }));
+    }
+
+    #[test]
+    fn round_trips_tool_messages() {
+        round_trip(&Message::Chat(ChatRequest {
+            stream_id: 8,
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "Checking".to_string(),
+                    reasoning_content: Some("Plan".to_string()),
+                    tool_calls: vec![ChatToolCall {
+                        id: "call_1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    }],
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    text: "body".to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".to_string()),
+                },
+            ],
+            model: None,
+            permission: Permission::AskTerminal,
+            input_lock: InputLock::HalfOpen,
+            projects: Vec::new(),
+            queue: String::new(),
         }));
     }
 

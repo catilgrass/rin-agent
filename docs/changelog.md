@@ -23,5 +23,6 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Strip leaked DSML tool markup from replies and compaction
-- Keep tool calls and results out of saved context
+- Keep tool calls and results in context with long outputs truncated
 - Pass reasoning_content back to thinking-mode providers
+- Estimate context usage against a one million token window

@@ -80,6 +80,28 @@ pub struct FrontMatter {
     pub extra: BTreeMap<String, serde_yaml::Value>,
 }
 
+/// Longest tool result body kept in context, in characters.
+pub const TOOL_RESULT_MAX_CHARS: usize = 4_000;
+/// Marker appended when a tool result body is cut at the context limit.
+pub const TOOL_RESULT_TRUNCATED: &str = "[tool output truncated]";
+
+/// Truncates a tool result body to the context limit.
+///
+/// The marker is appended on its own line and counts toward the limit, so the
+/// returned string never exceeds [`TOOL_RESULT_MAX_CHARS`] characters.
+#[must_use]
+pub fn truncate_tool_result(body: &str) -> String {
+    if body.chars().count() <= TOOL_RESULT_MAX_CHARS {
+        return body.to_string();
+    }
+    let marker_chars = TOOL_RESULT_TRUNCATED.chars().count() + 1;
+    let keep = TOOL_RESULT_MAX_CHARS.saturating_sub(marker_chars);
+    let mut out: String = body.chars().take(keep).collect();
+    out.push('\n');
+    out.push_str(TOOL_RESULT_TRUNCATED);
+    out
+}
+
 /// Kind of context element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,9 +118,9 @@ pub enum ElementKind {
     Assistant,
     /// Assistant reasoning kept in context.
     Thinking,
-    /// Model tool call, kept only while its turn is live.
+    /// Model tool call recorded in context.
     ToolCall,
-    /// Tool output, kept only while its turn is live.
+    /// Tool output recorded in context.
     ToolResult,
     /// Blocking question from the agent.
     Question,
@@ -124,7 +146,7 @@ impl ElementKind {
         }
     }
 
-    /// Whether this kind is a live tool trace that never enters saved context.
+    /// Whether this kind is a tool call or tool result.
     #[must_use]
     pub const fn is_tool_trace(self) -> bool {
         matches!(self, Self::ToolCall | Self::ToolResult)
@@ -379,7 +401,7 @@ impl Session {
         })
     }
 
-    /// Renders the document in its Markdown form, omitting live tool traces.
+    /// Renders the document in its Markdown form.
     ///
     /// # Panics
     ///
@@ -408,9 +430,6 @@ impl Session {
         out.push_str(CODE_FENCE);
         out.push('\n');
         for element in &self.elements {
-            if element.kind.is_tool_trace() {
-                continue;
-            }
             out.push('\n');
             out.push_str(MARKER_PREFIX);
             out.push_str(element.kind.as_str());
@@ -592,7 +611,7 @@ First one.
     }
 
     #[test]
-    fn omits_tool_traces_from_rendered_documents() {
+    fn keeps_tool_traces_in_rendered_documents() {
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "Hi");
         session.push(ElementKind::ToolCall, Some(1), "read_file\n{}");
@@ -600,13 +619,26 @@ First one.
         session.push(ElementKind::Assistant, Some(1), "Done");
 
         let rendered = session.render();
-        assert!(!rendered.contains("tool_call"));
-        assert!(!rendered.contains("tool_result"));
-        assert!(!rendered.contains("body"));
+        assert!(rendered.contains("<!-- rin:tool_call 1 -->"));
+        assert!(rendered.contains("<!-- rin:tool_result 1 -->"));
+        assert!(rendered.contains("read, 1 line\nbody"));
 
         let parsed = Session::parse(&rendered).expect("round trips");
-        assert_eq!(parsed.elements.len(), 2);
-        assert_eq!(parsed.elements[1].kind, ElementKind::Assistant);
+        assert_eq!(parsed, session);
+    }
+
+    #[test]
+    fn truncates_long_tool_results_to_the_limit() {
+        let long = format!(
+            "read, 100 lines\n{}",
+            "a".repeat(super::TOOL_RESULT_MAX_CHARS)
+        );
+        let truncated = super::truncate_tool_result(&long);
+        assert!(truncated.ends_with(super::TOOL_RESULT_TRUNCATED));
+        assert_eq!(truncated.chars().count(), super::TOOL_RESULT_MAX_CHARS);
+
+        let short = "read, 1 line\nbody";
+        assert_eq!(super::truncate_tool_result(short), short);
     }
 
     #[test]

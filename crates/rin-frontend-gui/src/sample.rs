@@ -3,7 +3,9 @@
 use rin_core::{Element, ElementKind, Session};
 
 /// Token budget assumed for one context window.
-pub const CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+///
+/// `DeepSeek` models accept one million tokens of context.
+pub const CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
 
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,14 +140,10 @@ impl UsageCache {
         }
         UsageKind::ALL.map(|kind| {
             let count = tokens[usage_index(kind)];
-            let percent = count
-                .saturating_mul(100)
-                .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
-                / CONTEXT_WINDOW_TOKENS;
             UsageSlice {
                 kind,
                 tokens: count,
-                percent: u8::try_from(percent.min(100)).unwrap_or(100),
+                percent: window_percent(count),
             }
         })
     }
@@ -195,8 +193,19 @@ const fn tokens_from_counts(ascii: u64, other: u64) -> u64 {
 /// Total estimated context usage in percent, capped at 100.
 #[must_use]
 pub fn usage_percent(slices: &[UsageSlice]) -> u8 {
-    let total: u32 = slices.iter().map(|slice| u32::from(slice.percent)).sum();
-    u8::try_from(total.min(100)).unwrap_or(100)
+    let total = slices
+        .iter()
+        .map(|slice| slice.tokens)
+        .fold(0_u64, u64::saturating_add);
+    window_percent(total)
+}
+
+fn window_percent(tokens: u64) -> u8 {
+    let percent = tokens
+        .saturating_mul(100)
+        .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
+        / CONTEXT_WINDOW_TOKENS;
+    u8::try_from(percent.min(100)).unwrap_or(100)
 }
 
 /// Explanation of the request-only additions shown after the context stream.
@@ -218,8 +227,32 @@ pub const IMAGE: ImageNote = ImageNote {
 
 #[cfg(test)]
 mod tests {
-    use super::UsageCache;
+    use super::{CONTEXT_WINDOW_TOKENS, UsageCache, UsageKind, UsageSlice, usage_percent};
     use rin_core::{Element, ElementKind, Session};
+
+    #[test]
+    fn computes_usage_percent_from_total_tokens() {
+        assert_eq!(CONTEXT_WINDOW_TOKENS, 1_000_000);
+        let slices = [
+            UsageSlice {
+                kind: UsageKind::System,
+                tokens: 300_000,
+                percent: 30,
+            },
+            UsageSlice {
+                kind: UsageKind::Tools,
+                tokens: 320_000,
+                percent: 32,
+            },
+        ];
+        assert_eq!(usage_percent(&slices), 62);
+        let tiny = [UsageSlice {
+            kind: UsageKind::User,
+            tokens: 5_000,
+            percent: 1,
+        }];
+        assert_eq!(usage_percent(&tiny), 1);
+    }
 
     #[test]
     fn cache_tracks_structural_and_body_changes() {
