@@ -36,7 +36,6 @@ icon_set!("regular";
     desktop => "desktop",
     dots_six_vertical => "dots-six-vertical",
     eye => "eye",
-    eye_slash => "eye-slash",
     file_text => "file-text",
     folder_open => "folder-open",
     folder_simple => "folder-simple",

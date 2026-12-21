@@ -90,6 +90,48 @@ fn parse_option(line: &str) -> Option<QuestionOption> {
     })
 }
 
+/// Which end of an element body a folded preview shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewEnd {
+    /// First lines of the body.
+    Head,
+    /// Last lines of the body.
+    Tail,
+}
+
+/// Builds a plain-text preview from one end of a body.
+///
+/// Empty lines are skipped so a preview never starts or ends with a blank line.
+pub fn preview(body: &str, end: PreviewEnd, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let selected: Vec<&str> = match end {
+        PreviewEnd::Head => lines.into_iter().take(max_lines).collect(),
+        PreviewEnd::Tail => {
+            let skip = lines.len().saturating_sub(max_lines);
+            lines.into_iter().skip(skip).collect()
+        }
+    };
+    let joined = selected.join("\n");
+    let count = joined.chars().count();
+    if count <= max_chars {
+        return joined;
+    }
+    match end {
+        PreviewEnd::Head => {
+            let head: String = joined.chars().take(max_chars).collect();
+            format!("{head}...")
+        }
+        PreviewEnd::Tail => {
+            let tail: String = joined.chars().skip(count - max_chars).collect();
+            format!("...{tail}")
+        }
+    }
+}
+
 /// Splits a tool body into its summary line and the foldable output below it.
 pub fn split_tool_body(body: &str) -> (&str, &str) {
     body.split_once('\n').map_or_else(
@@ -184,9 +226,26 @@ fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Question, QuestionOption, QueueToken, QueueTokenKind, answer_lines, parse_questions,
-        queue_tokens, split_tool_body, split_tool_call, split_tool_result,
+        PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind, answer_lines,
+        parse_questions, preview, queue_tokens, split_tool_body, split_tool_call,
+        split_tool_result,
     };
+
+    #[test]
+    fn previews_from_the_requested_end_and_limits() {
+        let body = "\n# Title\n\nfirst line\nsecond line\nthird line\nfourth line\n";
+        assert_eq!(
+            preview(body, PreviewEnd::Head, 2, 200),
+            "# Title\nfirst line"
+        );
+        assert_eq!(
+            preview(body, PreviewEnd::Tail, 2, 200),
+            "third line\nfourth line"
+        );
+        assert_eq!(preview("abcdef", PreviewEnd::Head, 2, 4), "abcd...");
+        assert_eq!(preview("abcdef", PreviewEnd::Tail, 2, 4), "...cdef");
+        assert_eq!(preview("   \n\n", PreviewEnd::Head, 3, 10), "");
+    }
 
     #[test]
     fn parses_questions_options_and_other() {

@@ -122,11 +122,8 @@ pub fn usage_percent(slices: &[UsageSlice]) -> u8 {
     u8::try_from(total.min(100)).unwrap_or(100)
 }
 
-/// Request-only memory note shown after the context stream.
-pub const MEMORY: &str = "Related memory: `span_end` failures usually come from CRLF line endings that are not counted in the length.";
-
 /// Explanation of the request-only additions shown after the context stream.
-pub const TAIL_NOTE: &str = "Tail additions: tool definitions (read, edit, search, terminal, question); reply format rules; 1 related memory.";
+pub const TAIL_NOTE: &str = "Tail additions: tool definitions (read, edit, search, terminal, question); reply format rules.";
 
 /// A demo image attachment pinned after one element body.
 pub struct ImageNote {

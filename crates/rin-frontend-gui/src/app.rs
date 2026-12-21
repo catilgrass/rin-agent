@@ -1,6 +1,6 @@
 //! The main window view: top bar, context document and the input queue.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -55,6 +55,10 @@ const TITLE_EXCERPT_CHARS: usize = 4000;
 const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words.";
 /// Longest transcript sent with one compaction request.
 const COMPACT_MAX_CHARS: usize = 160_000;
+/// Lines shown by a half-folded element preview.
+const PREVIEW_LINES: usize = 3;
+/// Longest character count of a half-folded element preview.
+const PREVIEW_CHARS: usize = 200;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -68,11 +72,36 @@ enum Overlay {
     Sessions,
 }
 
+/// How much of an element body is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldState {
+    Collapsed,
+    Half,
+    Expanded,
+}
+
+impl FoldState {
+    const fn next(self) -> Self {
+        match self {
+            Self::Half => Self::Collapsed,
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Half,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Collapsed => "collapsed",
+            Self::Half => "half",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
 /// What the inline editor is changing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Element(usize),
-    Memory,
 }
 
 /// Live inline editor for one context element.
@@ -86,7 +115,6 @@ struct ElementEditor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeleteTarget {
     Element(usize),
-    Memory,
 }
 
 /// Which inline sessions-sheet form is open.
@@ -373,7 +401,6 @@ pub struct RinView {
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
     editing: Option<ElementEditor>,
-    memory: String,
     scroll: ScrollHandle,
     stick: bool,
     live: Option<LiveStream>,
@@ -392,7 +419,7 @@ pub struct RinView {
     threshold: Entity<SliderState>,
     threshold_percent: f32,
     collapsed_folders: BTreeSet<PathBuf>,
-    expanded: BTreeSet<usize>,
+    folds: HashMap<usize, FoldState>,
     selected_options: BTreeSet<OptionKey>,
     focus: FocusHandle,
     markdown: gpui_component::text::TextViewStyle,
@@ -459,7 +486,6 @@ impl RinView {
             checked_sessions: BTreeSet::new(),
             input,
             editing: None,
-            memory: sample::MEMORY.to_string(),
             scroll,
             stick: true,
             live: None,
@@ -478,7 +504,7 @@ impl RinView {
             threshold,
             threshold_percent: 80.,
             collapsed_folders: BTreeSet::new(),
-            expanded: BTreeSet::new(),
+            folds: HashMap::new(),
             selected_options: BTreeSet::new(),
             focus,
             markdown: theme::markdown_style(1.),
@@ -608,7 +634,7 @@ impl RinView {
             DeleteTarget::Element(index) => {
                 if index < self.session.elements.len() {
                     self.session.elements.remove(index);
-                    self.expanded.clear();
+                    self.folds.clear();
                     if self
                         .pending_question
                         .as_ref()
@@ -620,7 +646,6 @@ impl RinView {
                     self.save_current_session(cx);
                 }
             }
-            DeleteTarget::Memory => self.memory.clear(),
         }
         self.editing = None;
         self.input.update(cx, |state, cx| state.focus(window, cx));
@@ -807,7 +832,7 @@ impl RinView {
         self.session = session;
         self.current_session = Some(path);
         self.editing = None;
-        self.expanded.clear();
+        self.folds.clear();
         self.selected_options.clear();
         self.pending_question = None;
         self.pending_confirm = None;
@@ -897,7 +922,7 @@ impl RinView {
                 _ => {}
             }
         }
-        self.expanded.clear();
+        self.folds.clear();
         self.selected_options.clear();
     }
 
@@ -923,7 +948,7 @@ impl RinView {
                 }
             }
         }
-        self.expanded.clear();
+        self.folds.clear();
         self.selected_options.clear();
         self.save_current_session(cx);
         self.request_reindex();
@@ -1062,7 +1087,7 @@ impl RinView {
         self.session = session;
         self.current_session = Some(path);
         self.editing = None;
-        self.expanded.clear();
+        self.folds.clear();
         self.selected_options.clear();
         self.pending_question = None;
         self.pending_confirm = None;
@@ -1268,7 +1293,7 @@ impl RinView {
             self.current_session = None;
             self.session = Session::default();
             self.editing = None;
-            self.expanded.clear();
+            self.folds.clear();
             self.selected_options.clear();
             self.pending_question = None;
             self.pending_confirm = None;
@@ -1344,7 +1369,6 @@ impl RinView {
                 };
                 element.body.clone()
             }
-            EditTarget::Memory => self.memory.clone(),
         };
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1393,7 +1417,6 @@ impl RinView {
                 }
                 self.save_current_session(cx);
             }
-            EditTarget::Memory => self.memory = text,
         }
         if self.stick {
             self.scroll.scroll_to_bottom();
@@ -1772,7 +1795,7 @@ impl RinView {
             .elements
             .push(Element::new(ElementKind::ToolCall, round, body));
         if name == "terminal" {
-            self.expanded.insert(index);
+            self.folds.insert(index, FoldState::Expanded);
         }
         if let Some(live) = self.live.as_mut() {
             live.thinking_index = None;
@@ -1804,7 +1827,7 @@ impl RinView {
             .elements
             .push(Element::new(ElementKind::ToolResult, round, body));
         if name == "terminal" || !ok {
-            self.expanded.insert(index);
+            self.folds.insert(index, FoldState::Expanded);
         }
         if let Some(live) = self.live.as_mut() {
             live.thinking_index = None;
@@ -1850,6 +1873,7 @@ impl RinView {
         }
         let index = self.session.elements.len();
         self.session.push(ElementKind::Question, round, body);
+        self.folds.insert(index, FoldState::Expanded);
         self.pending_question = Some(PendingQuestion {
             element: index,
             others,
@@ -1953,6 +1977,7 @@ impl RinView {
         self.session
             .elements
             .push(Element::new(element_kind, Some(round), String::new()));
+        self.folds.insert(index, FoldState::Expanded);
         if let Some(live) = self.live.as_mut() {
             match kind {
                 DeltaKind::Thinking => live.thinking_index = Some(index),
@@ -2413,10 +2438,19 @@ impl RinView {
         }
     }
 
-    fn toggle_fold(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if !self.expanded.remove(&index) {
-            self.expanded.insert(index);
-        }
+    fn fold_state(&self, index: usize, element: &Element) -> FoldState {
+        self.folds
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| default_fold(element))
+    }
+
+    fn cycle_fold(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(element) = self.session.elements.get(index) else {
+            return;
+        };
+        let next = self.fold_state(index, element).next();
+        self.folds.insert(index, next);
         if self.stick {
             self.scroll.scroll_to_bottom();
         }
@@ -2683,7 +2717,7 @@ impl RinView {
         for (index, element) in self.session.elements.iter().enumerate() {
             content.push(self.render_element(&mono, index, element, cx));
         }
-        content.push(self.render_memory(cx));
+        content.push(Self::request_tail(Scale(self.zoom)));
         if self.error.is_some() {
             content.push(self.render_error(cx));
         }
@@ -2744,22 +2778,28 @@ impl RinView {
             .editing
             .as_ref()
             .is_some_and(|editor| editor.target == EditTarget::Element(index));
-        let (icon, label, body) = self.element_heading(s, mono, index, element, cx);
+        let icon = Self::element_icon(element.kind);
+        let label = Self::element_label(element.kind);
+        let fold = self.fold_state(index, element);
+        let is_tool = matches!(
+            element.kind,
+            ElementKind::ToolCall | ElementKind::ToolResult
+        );
         let body = if editing {
-            self.render_editor(
-                s,
-                matches!(
-                    element.kind,
-                    ElementKind::ToolCall | ElementKind::ToolResult
-                ),
-                cx,
-            )
+            self.render_editor(s, is_tool, cx)
+        } else if is_tool {
+            self.element_body(mono, index, element, fold, cx)
         } else {
-            body
+            self.folded_body(mono, index, element, label, fold, cx)
         };
         let target = DeleteTarget::Element(index);
+        let tip = SharedString::from(format!("{label}: {}. Click to fold.", fold.name()));
         let gutter = vec![
-            Self::gutter_icon(s, ("gutter", index), icon, label),
+            Self::gutter_icon(s, ("gutter", index), icon, tip)
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.cycle_fold(index, cx);
+                }))
+                .into_any_element(),
             Self::edit_gutter_button(
                 s,
                 view_id("edit", index, 0),
@@ -2783,30 +2823,23 @@ impl RinView {
         Self::element_row(s, row_id, gutter, body, None, popup)
     }
 
-    fn element_heading(
+    fn element_body(
         &self,
-        s: Scale,
         mono: &SharedString,
         index: usize,
         element: &Element,
+        fold: FoldState,
         cx: &Context<'_, Self>,
-    ) -> (Svg, &'static str, AnyElement) {
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
         let (thinking_fade, assistant_fade) = self.live_fades(index);
         let md = |slot: usize, text: &str, fade: bool| {
             self.markdown(view_id("md", index, slot), text, fade)
         };
         match element.kind {
-            ElementKind::System => (
-                icons::gear_six(),
-                "System prompt",
-                md(0, &element.body, false),
-            ),
-            ElementKind::Skills => (icons::books(), "Skill index", md(0, &element.body, false)),
-            ElementKind::Mcp => (
-                icons::plugs_connected(),
-                "MCP tools",
-                md(0, &element.body, false),
-            ),
+            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
+                md(0, &element.body, false)
+            }
             ElementKind::User => {
                 let mut body = vec![md(0, &element.body, false)];
                 if index == sample::IMAGE.element {
@@ -2818,121 +2851,132 @@ impl RinView {
                         sample::IMAGE.dims,
                     ));
                 }
-                (
-                    icons::user(),
-                    "User",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .children(body)
-                        .into_any_element(),
-                )
-            }
-            ElementKind::Thinking => (
-                icons::brain(),
-                "Thinking",
                 div()
-                    .opacity(0.78)
-                    .italic()
-                    .child(md(0, &element.body, thinking_fade))
-                    .into_any_element(),
-            ),
-            ElementKind::Assistant => (
-                icons::sparkle(),
-                "Assistant",
-                self.assistant_body(mono, index, &element.body, assistant_fade),
-            ),
-            ElementKind::ToolCall => (
-                icons::wrench(),
-                "Tool call",
-                self.tool_body(mono, index, &element.body, true, cx),
-            ),
-            ElementKind::ToolResult => (
-                icons::file_text(),
-                "Tool result",
-                self.tool_body(mono, index, &element.body, false, cx),
-            ),
-            ElementKind::Question => (
-                icons::question(),
-                "Question",
-                self.question_body(index, &element.body, cx),
-            ),
-            ElementKind::Answer => (
-                icons::check_square(),
-                "Answer",
-                Self::answer_body(s, &element.body),
-            ),
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .children(body)
+                    .into_any_element()
+            }
+            ElementKind::Thinking => div()
+                .opacity(0.78)
+                .italic()
+                .child(md(0, &element.body, thinking_fade))
+                .into_any_element(),
+            ElementKind::Assistant => {
+                self.assistant_body(mono, index, &element.body, assistant_fade)
+            }
+            ElementKind::ToolCall => self.tool_body(mono, index, &element.body, true, fold, cx),
+            ElementKind::ToolResult => self.tool_body(mono, index, &element.body, false, fold, cx),
+            ElementKind::Question => self.question_body(index, &element.body, cx),
+            ElementKind::Answer => Self::answer_body(s, &element.body),
         }
     }
 
-    fn render_memory(&self, cx: &Context<'_, Self>) -> AnyElement {
+    fn folded_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        label: &'static str,
+        fold: FoldState,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
         let s = Scale(self.zoom);
-        if self.memory.trim().is_empty() {
-            return div().into_any_element();
+        let title = Self::fold_title(s, index, label, fold, cx);
+        let mut container = div().flex().flex_col().w_full().child(title);
+        match fold {
+            FoldState::Collapsed => {}
+            FoldState::Half => {
+                let text = content::preview(
+                    &element.body,
+                    preview_edge(element.kind),
+                    PREVIEW_LINES,
+                    PREVIEW_CHARS,
+                );
+                if !text.is_empty() {
+                    container = container.child(
+                        div()
+                            .mt(s.px(4.))
+                            .w_full()
+                            .overflow_hidden()
+                            .line_clamp(PREVIEW_LINES)
+                            .text_ellipsis()
+                            .text_size(s.px(12.5))
+                            .text_color(tone(theme::FG, 0.58))
+                            .child(text),
+                    );
+                }
+            }
+            FoldState::Expanded => {
+                container = container.child(self.element_body(mono, index, element, fold, cx));
+            }
         }
-        let row_id = SharedString::from("el-memory");
-        let editing = self
-            .editing
-            .as_ref()
-            .is_some_and(|editor| editor.target == EditTarget::Memory);
-        let body = if editing {
-            self.render_editor(s, false, cx)
+        container.into_any_element()
+    }
+
+    fn fold_title(
+        s: Scale,
+        index: usize,
+        label: &'static str,
+        fold: FoldState,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let caret = if fold == FoldState::Collapsed {
+            icons::caret_right()
         } else {
-            self.markdown(view_id("mem", 0, 0), &self.memory, false)
+            icons::caret_down()
         };
-        let gutter = vec![
-            with_tooltip(
-                div()
-                    .id("gutter-memory")
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(s.px(3.))
-                    .child(
-                        icons::database()
-                            .size(s.px(14.))
-                            .text_color(tone(theme::FG, 0.55)),
-                    )
-                    .child(
-                        icons::eye_slash()
-                            .size(s.px(10.))
-                            .text_color(tone(theme::FG, 0.35)),
-                    ),
-                "Related memory: request only, not stored in the session",
-            )
-            .into_any_element(),
-            Self::edit_gutter_button(
-                s,
-                SharedString::from("edit-memory"),
-                row_id.clone(),
-                EditTarget::Memory,
-                editing,
-                self.live.is_none(),
-                cx,
-            ),
-            Self::delete_gutter_button(
-                s,
-                SharedString::from("delete-memory"),
-                row_id.clone(),
-                DeleteTarget::Memory,
-                self.delete_confirm == Some(DeleteTarget::Memory),
-                self.live.is_none(),
-                cx,
-            ),
-        ];
-        let opacity = if editing { None } else { Some(0.62) };
-        let popup =
-            (self.delete_confirm == Some(DeleteTarget::Memory)).then(|| Self::delete_popup(s, cx));
-        let memory = Self::element_row(s, row_id, gutter, body, opacity, popup);
         div()
+            .id(("fold-head", index))
             .flex()
-            .flex_col()
-            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
             .w_full()
-            .child(memory)
-            .child(Self::request_tail(s))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.cycle_fold(index, cx);
+            }))
+            .child(caret.size(s.px(9.)).text_color(tone(theme::FG, 0.45)))
+            .child(
+                div()
+                    .text_size(s.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tone(theme::FG, 0.6))
+                    .child(label),
+            )
             .into_any_element()
+    }
+
+    fn element_icon(kind: ElementKind) -> Svg {
+        match kind {
+            ElementKind::System => icons::gear_six(),
+            ElementKind::Skills => icons::books(),
+            ElementKind::Mcp => icons::plugs_connected(),
+            ElementKind::User => icons::user(),
+            ElementKind::Assistant => icons::sparkle(),
+            ElementKind::Thinking => icons::brain(),
+            ElementKind::ToolCall => icons::wrench(),
+            ElementKind::ToolResult => icons::file_text(),
+            ElementKind::Question => icons::question(),
+            ElementKind::Answer => icons::check_square(),
+        }
+    }
+
+    const fn element_label(kind: ElementKind) -> &'static str {
+        match kind {
+            ElementKind::System => "System prompt",
+            ElementKind::Skills => "Skill index",
+            ElementKind::Mcp => "MCP tools",
+            ElementKind::User => "User",
+            ElementKind::Assistant => "Assistant",
+            ElementKind::Thinking => "Thinking",
+            ElementKind::ToolCall => "Tool call",
+            ElementKind::ToolResult => "Tool result",
+            ElementKind::Question => "Question",
+            ElementKind::Answer => "Answer",
+        }
     }
 
     fn request_tail(s: Scale) -> AnyElement {
@@ -3174,11 +3218,7 @@ impl RinView {
         } else {
             tone(theme::FG, 0.55)
         };
-        let tip = if target == EditTarget::Memory {
-            "Edit related memory"
-        } else {
-            "Edit element"
-        };
+        let tip = "Edit element";
         let button = div()
             .id(id)
             .flex()
@@ -3569,20 +3609,20 @@ impl RinView {
         index: usize,
         body: &str,
         is_call: bool,
+        fold: FoldState,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
         let (summary, rest) = content::split_tool_body(body);
-        let open = self.expanded.contains(&index);
         let (primary, detail) = if is_call {
             content::split_tool_call(summary)
         } else {
             content::split_tool_result(summary)
         };
-        let caret = if open {
-            icons::caret_down()
-        } else {
+        let caret = if fold == FoldState::Collapsed {
             icons::caret_right()
+        } else {
+            icons::caret_down()
         };
         let row = div()
             .id(("fold", index))
@@ -3593,7 +3633,7 @@ impl RinView {
             .min_w_0()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                this.toggle_fold(index, cx);
+                this.cycle_fold(index, cx);
             }))
             .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
             .child(
@@ -3620,8 +3660,38 @@ impl RinView {
                         .child(detail.to_owned()),
                 )
             });
-        let fold = div()
+        let content = match fold {
+            FoldState::Collapsed => None,
+            FoldState::Half => {
+                let preview = content::preview(
+                    rest,
+                    content::PreviewEnd::Tail,
+                    PREVIEW_LINES,
+                    PREVIEW_CHARS,
+                );
+                (!preview.is_empty()).then(|| {
+                    div()
+                        .w_full()
+                        .opacity(0.72)
+                        .child(Self::tool_fold(s, mono, &preview))
+                        .into_any_element()
+                })
+            }
+            FoldState::Expanded => (!rest.is_empty()).then(|| Self::tool_fold(s, mono, rest)),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(row)
+            .when_some(content, gpui::ParentElement::child)
+            .into_any_element()
+    }
+
+    fn tool_fold(s: Scale, mono: &SharedString, text: &str) -> AnyElement {
+        div()
             .mt(s.px(6.))
+            .w_full()
             .flex()
             .flex_col()
             .bg(rgb(theme::CODE_BLOCK_BG))
@@ -3633,21 +3703,15 @@ impl RinView {
             .font_family(mono.clone())
             .text_size(s.px(11.5))
             .text_color(rgb(theme::CODE_BLOCK_FG))
-            .children(rest.lines().map(|line| {
+            .children(text.lines().map(|line| {
                 let color = if line.contains("FAILED") {
                     theme::RED
                 } else {
                     theme::CODE_BLOCK_FG
                 };
-                let text = if line.is_empty() { " " } else { line };
-                div().text_color(rgb(color)).child(text.to_owned())
-            }));
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(row)
-            .when(open && !rest.is_empty(), |this| this.child(fold))
+                let line = if line.is_empty() { " " } else { line };
+                div().text_color(rgb(color)).child(line.to_owned())
+            }))
             .into_any_element()
     }
 
@@ -3973,15 +4037,17 @@ impl RinView {
         s: Scale,
         id: impl Into<ElementId>,
         icon: Svg,
-        label: &'static str,
-    ) -> AnyElement {
+        tip: SharedString,
+    ) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
             .flex_none()
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
             .child(icon.size(s.px(14.)).text_color(tone(theme::FG, 0.55)))
-            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-            .into_any_element()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
     }
 
     fn icon_button(s: Scale, id: &'static str, icon: Svg, color: Hsla) -> Stateful<Div> {
@@ -5229,6 +5295,32 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
     chip.into_any_element()
 }
 
+fn default_fold(element: &Element) -> FoldState {
+    match element.kind {
+        ElementKind::ToolCall | ElementKind::ToolResult => {
+            let (summary, _) = content::split_tool_body(&element.body);
+            let name = summary.split_whitespace().next().unwrap_or_default();
+            let expanded = name == "terminal"
+                || summary.contains("FAILED")
+                || summary.contains("cancelled")
+                || summary.contains("denied");
+            if expanded {
+                FoldState::Expanded
+            } else {
+                FoldState::Half
+            }
+        }
+        _ => FoldState::Half,
+    }
+}
+
+const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
+    match kind {
+        ElementKind::Thinking => content::PreviewEnd::Tail,
+        _ => content::PreviewEnd::Head,
+    }
+}
+
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
 }
@@ -5461,8 +5553,45 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, near_bottom, zoom_after};
+    use super::{
+        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold, near_bottom,
+        zoom_after,
+    };
     use gpui::px;
+    use rin_core::{Element, ElementKind};
+
+    #[test]
+    fn cycles_fold_states_in_order() {
+        assert_eq!(FoldState::Half.next(), FoldState::Collapsed);
+        assert_eq!(FoldState::Collapsed.next(), FoldState::Expanded);
+        assert_eq!(FoldState::Expanded.next(), FoldState::Half);
+    }
+
+    #[test]
+    fn defaults_keep_regular_elements_half_folded() {
+        assert_eq!(
+            default_fold(&Element::new(ElementKind::User, None, "hi")),
+            FoldState::Half
+        );
+        assert_eq!(
+            default_fold(&Element::new(ElementKind::Thinking, None, "logic")),
+            FoldState::Half
+        );
+        let read = Element::new(
+            ElementKind::ToolResult,
+            None,
+            "read src/main.rs, 10 lines\nbody",
+        );
+        assert_eq!(default_fold(&read), FoldState::Half);
+        let terminal = Element::new(ElementKind::ToolCall, None, "terminal cargo test\n{}");
+        assert_eq!(default_fold(&terminal), FoldState::Expanded);
+        let failed = Element::new(
+            ElementKind::ToolResult,
+            None,
+            "read src/main.rs, FAILED\nerror",
+        );
+        assert_eq!(default_fold(&failed), FoldState::Expanded);
+    }
 
     #[test]
     fn detects_the_bottom_and_stays_clear_of_the_top() {
