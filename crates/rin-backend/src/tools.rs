@@ -5,6 +5,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::OnceLock;
@@ -151,6 +152,7 @@ pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> 
         specs.push(queue_write_spec());
         if !matches!(permission, Permission::ReadOnly) {
             specs.push(write_spec());
+            specs.push(edit_spec());
             specs.push(terminal_spec());
         }
     }
@@ -185,7 +187,7 @@ pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> 
 fn read_spec() -> ToolSpec {
     ToolSpec {
         name: "read_file".to_string(),
-        description: "Read a UTF-8 text file inside an associated project or the global skill directories. Returns numbered lines. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
+        description: "Read a UTF-8 text file inside an associated project or the global skill directories. Returns numbered lines; strip the `N: ` prefix when copying text into edit_file. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -201,7 +203,7 @@ fn read_spec() -> ToolSpec {
 fn write_spec() -> ToolSpec {
     ToolSpec {
         name: "write_file".to_string(),
-        description: "Create or overwrite a UTF-8 text file inside an associated project."
+        description: "Create or overwrite a UTF-8 text file inside an associated project. Use edit_file for partial changes to an existing file."
             .to_string(),
         parameters: json!({
             "type": "object",
@@ -210,6 +212,34 @@ fn write_spec() -> ToolSpec {
                 "content": {"type": "string", "description": "Full file content."}
             },
             "required": ["path", "content"]
+        }),
+    }
+}
+
+fn edit_spec() -> ToolSpec {
+    ToolSpec {
+        name: "edit_file".to_string(),
+        description: "Edit an existing UTF-8 text file inside an associated project by replacing text fragments. Read the file first. Each edit finds old_text and replaces it with new_text; edits apply sequentially and the file is written only when every edit succeeds. Prefer minimal old_text that matches exactly once; include more context when it is not unique. When no exact match exists, a whitespace-tolerant line match is tried."
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path or path relative to the first associated project."},
+                "edits": {
+                    "type": "array",
+                    "description": "List of edit operations to apply sequentially.",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string", "description": "Text to find in the file. Include enough surrounding context to match exactly once."},
+                            "new_text": {"type": "string", "description": "Replacement text."}
+                        },
+                        "required": ["old_text", "new_text"]
+                    }
+                }
+            },
+            "required": ["path", "edits"]
         }),
     }
 }
@@ -381,7 +411,7 @@ pub fn format_question(arguments: &str) -> Result<String, String> {
 #[must_use]
 pub fn call_summary(name: &str, args: &Value) -> String {
     match name {
-        "read_file" | "write_file" => string_arg(args, "path").unwrap_or_default(),
+        "read_file" | "write_file" | "edit_file" => string_arg(args, "path").unwrap_or_default(),
         "search" => string_arg(args, "query").unwrap_or_default(),
         "terminal" => string_arg(args, "command").unwrap_or_default(),
         "queue_write" => "queue".to_string(),
@@ -402,7 +432,7 @@ fn allowed(permission: Permission, name: &str, mcp: &[McpBinding]) -> bool {
         "read_file" | "search" | "queue_read" | "queue_write" => {
             !matches!(permission, Permission::Chat)
         }
-        "write_file" | "terminal" => matches!(
+        "write_file" | "edit_file" | "terminal" => matches!(
             permission,
             Permission::AskAll | Permission::AskTerminal | Permission::Allow
         ),
@@ -514,6 +544,7 @@ pub fn execute(
     match name {
         "read_file" => Ok(read_file(args, ctx)),
         "write_file" => Ok(write_file(args, ctx)),
+        "edit_file" => Ok(edit_file(args, ctx)),
         "search" => Ok(search(args, ctx)),
         "terminal" => {
             let dirs = selected_dirs.as_deref().unwrap_or(&[]);
@@ -644,6 +675,302 @@ fn write_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         },
         Err(error) => failure("write", &raw, format!("cannot write `{raw}`: {error}")),
     }
+}
+
+fn edit_list(args: &Value) -> Option<Vec<Value>> {
+    match args.get("edits")? {
+        Value::Array(items) => Some(items.clone()),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => Some(items),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn edit_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+    let Some(raw) = string_arg(args, "path") else {
+        return failure("edit", "", "edit_file requires `path`.".to_string());
+    };
+    let Some(edits) = edit_list(args) else {
+        return failure(
+            "edit",
+            &raw,
+            "edit_file requires an `edits` array.".to_string(),
+        );
+    };
+    if edits.is_empty() {
+        return failure(
+            "edit",
+            &raw,
+            "edit_file requires at least one edit.".to_string(),
+        );
+    }
+    let path = match resolve_path(ctx.projects, &raw) {
+        Ok(path) => path,
+        Err(error) => return failure("edit", &raw, error),
+    };
+    let original = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => return failure("edit", &raw, format!("cannot read `{raw}`: {error}")),
+    };
+    let crlf = uses_crlf(&original);
+    let mut text = original.clone();
+    for (index, edit) in edits.iter().enumerate() {
+        let Some(old_text) = edit.get("old_text").and_then(Value::as_str) else {
+            return failure("edit", &raw, format!("Edit {index} is missing `old_text`."));
+        };
+        let Some(new_text) = edit.get("new_text").and_then(Value::as_str) else {
+            return failure("edit", &raw, format!("Edit {index} is missing `new_text`."));
+        };
+        if let Err(message) = apply_edit(&mut text, old_text, new_text, index, crlf) {
+            return failure("edit", &raw, message);
+        }
+    }
+    let count = edits.len();
+    if text == original {
+        return ToolOutcome {
+            ok: true,
+            summary: format!("edit {raw}, 0 changes"),
+            output: format!("No changes were made to {raw}."),
+        };
+    }
+    match fs::write(&path, text.as_bytes()) {
+        Ok(()) => ToolOutcome {
+            ok: true,
+            summary: format!("edit {raw}, {count} edits"),
+            output: format!("Edited {raw} with {count} replacement(s)."),
+        },
+        Err(error) => failure("edit", &raw, format!("cannot write `{raw}`: {error}")),
+    }
+}
+
+#[derive(Clone)]
+struct EditMatch {
+    range: Range<usize>,
+    line: usize,
+}
+
+fn apply_edit(
+    text: &mut String,
+    old_text: &str,
+    new_text: &str,
+    index: usize,
+    crlf: bool,
+) -> Result<(), String> {
+    if old_text.is_empty() {
+        return Err(format!("Edit {index} has an empty `old_text`."));
+    }
+    let exact = find_all(text, old_text);
+    let found = match exact.as_slice() {
+        [start] => EditMatch {
+            range: *start..*start + old_text.len(),
+            line: line_number(text, *start),
+        },
+        [] => {
+            let fuzzy = fuzzy_matches(text, old_text);
+            match fuzzy.as_slice() {
+                [found] => found.clone(),
+                [] => {
+                    return Err(format!(
+                        "Could not find matching text for edit at index {index}. The old_text did not match any content in the file. Read the file again to get the current content."
+                    ));
+                }
+                _ => return Err(multiple_matches_error(index, &fuzzy)),
+            }
+        }
+        _ => {
+            let matches: Vec<EditMatch> = exact
+                .iter()
+                .map(|start| EditMatch {
+                    range: *start..*start + old_text.len(),
+                    line: line_number(text, *start),
+                })
+                .collect();
+            return Err(multiple_matches_error(index, &matches));
+        }
+    };
+    let replacement = normalize_replacement(new_text, crlf);
+    text.replace_range(found.range, &replacement);
+    Ok(())
+}
+
+fn multiple_matches_error(index: usize, matches: &[EditMatch]) -> String {
+    let lines = matches
+        .iter()
+        .map(|found| found.line.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Edit {index} matched multiple locations in the file at lines: {lines}. Please provide more context in old_text to uniquely identify the location."
+    )
+}
+
+fn find_all(text: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let Some(rel) = text[offset..].find(needle) else {
+            break;
+        };
+        let start = offset + rel;
+        hits.push(start);
+        let step = needle.chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    hits
+}
+
+fn line_number(text: &str, offset: usize) -> usize {
+    text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+fn normalize_replacement(text: &str, crlf: bool) -> String {
+    let unified = text.replace("\r\n", "\n");
+    if crlf {
+        unified.replace('\n', "\r\n")
+    } else {
+        unified
+    }
+}
+
+fn uses_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count().saturating_sub(crlf);
+    crlf > lf
+}
+
+const FUZZY_REPLACE_COST: u32 = 1;
+const FUZZY_INSERT_COST: u32 = 3;
+const FUZZY_DELETE_COST: u32 = 10;
+const DIR_DIAGONAL: u8 = 0;
+const DIR_UP: u8 = 1;
+const DIR_LEFT: u8 = 2;
+
+struct LineText<'a> {
+    start: usize,
+    end: usize,
+    trimmed: &'a str,
+    normalized: String,
+}
+
+fn normalize_whitespace(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_lines(text: &str) -> Vec<LineText<'_>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for piece in text.split_inclusive('\n') {
+        let content = piece.strip_suffix('\n').unwrap_or(piece);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        lines.push(LineText {
+            start,
+            end: start + content.len(),
+            trimmed: content.trim(),
+            normalized: normalize_whitespace(content),
+        });
+        start += piece.len();
+    }
+    lines
+}
+
+fn fuzzy_matches(text: &str, old_text: &str) -> Vec<EditMatch> {
+    let lines = split_lines(text);
+    let query: Vec<(String, String)> = old_text
+        .lines()
+        .map(|line| (line.trim().to_string(), normalize_whitespace(line)))
+        .collect();
+    if lines.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    let cols = lines.len() + 1;
+    let rows = query.len() + 1;
+    let mut costs = vec![0_u32; rows * cols];
+    let mut directions = vec![DIR_DIAGONAL; rows * cols];
+    for row in 1..rows {
+        let cost = u32::try_from(row)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(FUZZY_DELETE_COST);
+        costs[row * cols] = cost;
+        directions[row * cols] = DIR_UP;
+    }
+    for row in 1..rows {
+        let (query_trimmed, query_normalized) = &query[row - 1];
+        for col in 1..cols {
+            let line = &lines[col - 1];
+            let line_cost = if line.trimmed == query_trimmed {
+                0
+            } else if line.normalized.as_str() == query_normalized.as_str() {
+                FUZZY_REPLACE_COST
+            } else {
+                FUZZY_DELETE_COST + FUZZY_INSERT_COST
+            };
+            let diagonal = costs[(row - 1) * cols + (col - 1)].saturating_add(line_cost);
+            let up = costs[(row - 1) * cols + col].saturating_add(FUZZY_DELETE_COST);
+            let left = costs[row * cols + (col - 1)].saturating_add(FUZZY_INSERT_COST);
+            let (cost, direction) = if diagonal <= up && diagonal <= left {
+                (diagonal, DIR_DIAGONAL)
+            } else if up <= left {
+                (up, DIR_UP)
+            } else {
+                (left, DIR_LEFT)
+            };
+            costs[row * cols + col] = cost;
+            directions[row * cols + col] = direction;
+        }
+    }
+    let mut best_cost = u32::MAX;
+    let mut end_cols = Vec::new();
+    for col in 1..cols {
+        let cost = costs[(rows - 1) * cols + col];
+        if cost < best_cost {
+            best_cost = cost;
+            end_cols.clear();
+            end_cols.push(col);
+        } else if cost == best_cost {
+            end_cols.push(col);
+        }
+    }
+    let mut matches: Vec<EditMatch> = Vec::new();
+    for end_col in end_cols {
+        let mut pairs = Vec::new();
+        let mut row = rows - 1;
+        let mut col = end_col;
+        while row > 0 && col > 0 {
+            match directions[row * cols + col] {
+                DIR_DIAGONAL => {
+                    row -= 1;
+                    col -= 1;
+                    pairs.push((row, col));
+                }
+                DIR_UP => row -= 1,
+                _ => col -= 1,
+            }
+        }
+        pairs.reverse();
+        let (Some(first), Some(last)) = (pairs.first(), pairs.last()) else {
+            continue;
+        };
+        let first_buffer = first.1;
+        let last_buffer = last.1;
+        let buffer_count = last_buffer - first_buffer + 1;
+        let needed = query.len().max(buffer_count);
+        if pairs.len() * 5 < needed * 4 {
+            continue;
+        }
+        let range = lines[first_buffer].start..lines[last_buffer].end;
+        if !matches.iter().any(|existing| existing.range == range) {
+            matches.push(EditMatch {
+                range,
+                line: first_buffer + 1,
+            });
+        }
+    }
+    matches
 }
 
 fn search(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
@@ -1452,17 +1779,19 @@ fn truncate_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, call_summary,
-        format_question, only_keep_changed, resolve_read_path_with, screen_text, shell_description,
-        terminal, terminal_config, terminal_dirs, workspace_note, workspace_note_for,
+        Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, ToolContext,
+        ToolOutcome, call_summary, edit_file, format_question, only_keep_changed,
+        resolve_read_path_with, screen_text, shell_description, terminal, terminal_config,
+        terminal_dirs, workspace_note, workspace_note_for,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Term;
     use alacritty_terminal::vte::ansi::Processor;
-    use rin_core::DeltaKind;
-    use serde_json::json;
+    use rin_core::{DeltaKind, InputLock, Permission};
+    use serde_json::{Value, json};
     use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::tempdir;
@@ -1771,5 +2100,125 @@ mod tests {
             "src/main.rs"
         );
         assert_eq!(call_summary("terminal", &json!({"command": "ls"})), "ls");
+        assert_eq!(
+            call_summary("edit_file", &json!({"path": "src/main.rs", "edits": []})),
+            "src/main.rs"
+        );
+    }
+
+    fn edit_in(dir: &Path, args: &Value) -> ToolOutcome {
+        let projects = vec![dir.display().to_string()];
+        let mut queue = String::new();
+        let ctx = ToolContext {
+            projects: &projects,
+            permission: Permission::Allow,
+            input_lock: InputLock::Open,
+            mcp: &[],
+            queue: &mut queue,
+        };
+        edit_file(args, &ctx)
+    }
+
+    #[test]
+    fn applies_exact_edits_sequentially() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("main.rs");
+        fs::write(&file, "one\ntwo\nthree\n").expect("writes");
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "main.rs",
+                "edits": [
+                    {"old_text": "one", "new_text": "ONE"},
+                    {"old_text": "three", "new_text": "THREE"}
+                ]
+            }),
+        );
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert_eq!(
+            fs::read_to_string(&file).expect("reads"),
+            "ONE\ntwo\nTHREE\n"
+        );
+        assert_eq!(outcome.summary, "edit main.rs, 2 edits");
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_missing_text_without_writing() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("dup.txt");
+        fs::write(&file, "same\nsame\n").expect("writes");
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "dup.txt",
+                "edits": [{"old_text": "same", "new_text": "new"}]
+            }),
+        );
+        assert!(!outcome.ok);
+        assert!(
+            outcome.output.contains("matched multiple locations"),
+            "{}",
+            outcome.output
+        );
+        assert!(outcome.output.contains("1, 2"), "{}", outcome.output);
+        assert_eq!(fs::read_to_string(&file).expect("reads"), "same\nsame\n");
+
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "dup.txt",
+                "edits": [{"old_text": "missing", "new_text": "new"}]
+            }),
+        );
+        assert!(!outcome.ok);
+        assert!(
+            outcome.output.contains("Could not find matching text"),
+            "{}",
+            outcome.output
+        );
+
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "dup.txt",
+                "edits": [
+                    {"old_text": "same\nsame", "new_text": "changed"},
+                    {"old_text": "missing", "new_text": "new"}
+                ]
+            }),
+        );
+        assert!(!outcome.ok);
+        assert_eq!(fs::read_to_string(&file).expect("reads"), "same\nsame\n");
+    }
+
+    #[test]
+    fn fuzzy_matches_trimmed_lines_and_preserves_crlf() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("crlf.txt");
+        fs::write(&file, "fn a() {\r\n    let x = 1;\r\n}\r\n").expect("writes");
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "crlf.txt",
+                "edits": [{
+                    "old_text": "fn a() {\nlet x = 1;\n}",
+                    "new_text": "fn a() {\n    let x = 2;\n}"
+                }]
+            }),
+        );
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert_eq!(
+            fs::read_to_string(&file).expect("reads"),
+            "fn a() {\r\n    let x = 2;\r\n}\r\n"
+        );
+        let outcome = edit_in(
+            dir.path(),
+            &json!({
+                "path": "../outside.txt",
+                "edits": [{"old_text": "a", "new_text": "b"}]
+            }),
+        );
+        assert!(!outcome.ok);
+        assert!(outcome.output.contains("outside"), "{}", outcome.output);
     }
 }
