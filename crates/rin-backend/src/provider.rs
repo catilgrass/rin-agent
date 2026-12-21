@@ -11,6 +11,9 @@ use serde_json::Value;
 use crate::config::{self, ProviderConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest silence tolerated while waiting for response headers or the next stream chunk.
+/// The `reqwest` default of 30 seconds cuts off reasoning models that pause before output.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
 const ERROR_SNIPPET_CHARS: usize = 300;
 
 /// One assistant tool call in provider history.
@@ -161,6 +164,7 @@ fn stream_completion_with_config(
     let body = build_body(messages, tools, model, config);
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(STREAM_TIMEOUT)
         .user_agent(concat!("rin/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("cannot create HTTP client: {error}"))?;
