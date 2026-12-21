@@ -3848,6 +3848,9 @@ impl RinView {
             .text_size(s.px(11.5))
             .text_color(rgb(theme::CODE_BLOCK_FG))
             .children(text.lines().map(move |line| {
+                if line.starts_with("[cwd]") {
+                    stderr = false;
+                }
                 if line.trim() == "[stderr]" {
                     stderr = true;
                 }

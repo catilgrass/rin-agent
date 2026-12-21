@@ -84,6 +84,33 @@ pub struct ToolContext<'a> {
     pub queue: &'a mut String,
 }
 
+/// Builds the request-only workspace context appended to chat requests.
+///
+/// The note tells the model which project directories and shell a session uses
+/// without writing anything into the session document.
+#[must_use]
+pub fn workspace_note(projects: &[String]) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+    let shell = match shell() {
+        Shell::PowerShell(path) => format!("PowerShell ({path})"),
+        Shell::Posix(path) => format!("POSIX shell ({path})"),
+    };
+    let mut note = format!(
+        "Workspace context:\nOS: {}\nShell: {shell}\nAssociated project directories:\n",
+        env::consts::OS
+    );
+    for project in projects {
+        writeln!(note, "- {project}").unwrap_or(());
+    }
+    note.push_str(
+        "Relative file paths resolve against the first project directory.\n\
+         Terminal working directory: `cwd` accepts one directory path or an array of paths to run the command once in each. With one project, `cwd` may be omitted and the command runs in that directory. With several projects, `cwd` is required and must be inside an associated project directory.",
+    );
+    Some(note)
+}
+
 /// Returns the tool definitions exposed under a permission level.
 #[must_use]
 pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> {
@@ -176,11 +203,18 @@ fn search_spec() -> ToolSpec {
 fn terminal_spec() -> ToolSpec {
     ToolSpec {
         name: "terminal".to_string(),
-        description: "Run one blocking shell command with the detected shell. No background tasks. Returns exit code and combined output.".to_string(),
+        description: "Run one blocking shell command with the detected shell. No background tasks. Returns exit code and combined output. With one associated project, the command runs in that project directory. With several projects, `cwd` is required and accepts one directory path or an array of paths to run the command once in each directory.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Command line to run."}
+                "command": {"type": "string", "description": "Command line to run."},
+                "cwd": {
+                    "description": "Working directory path inside an associated project. A single string or an array of strings; an array runs the command once in each directory in order. Required when several projects are associated.",
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}, "minItems": 1}
+                    ]
+                }
             },
             "required": ["command"]
         }),
@@ -382,6 +416,14 @@ pub fn execute(
             "This tool is disabled by the current permission level.".to_string(),
         ));
     }
+    let selected_dirs = if name == "terminal" {
+        match terminal_dirs(ctx.projects, args) {
+            Ok(dirs) => Some(dirs),
+            Err(error) => return Ok(failure("terminal", &display, error)),
+        }
+    } else {
+        None
+    };
     let detail = if name == "terminal" {
         string_arg(args, "command").unwrap_or_default()
     } else {
@@ -444,7 +486,10 @@ pub fn execute(
         "read_file" => Ok(read_file(args, ctx)),
         "write_file" => Ok(write_file(args, ctx)),
         "search" => Ok(search(args, ctx)),
-        "terminal" => terminal(args, control, emitter),
+        "terminal" => {
+            let dirs = selected_dirs.as_deref().unwrap_or(&[]);
+            terminal(args, dirs, control, emitter)
+        }
         "queue_read" => Ok(read_queue(ctx)),
         "queue_write" => queue_write(args, ctx, emitter),
         _ => Ok(failure(name, &display, format!("Unknown tool `{name}`."))),
@@ -672,7 +717,7 @@ fn is_keep_segment(segment: &str) -> bool {
     rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
 }
 
-fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
+fn project_roots(projects: &[String]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for project in projects {
         if is_ssh_directory(project) {
@@ -684,6 +729,89 @@ fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
             roots.push(root);
         }
     }
+    roots
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+fn terminal_dirs(projects: &[String], args: &Value) -> Result<Vec<PathBuf>, String> {
+    let roots = project_roots(projects);
+    if roots.is_empty() {
+        return Err("No associated project directories.".to_string());
+    }
+    let requested = match args.get("cwd") {
+        None | Some(Value::Null) => {
+            if roots.len() == 1 {
+                return Ok(roots);
+            }
+            let choices: Vec<String> = roots.iter().map(|root| display_path(root)).collect();
+            return Err(format!(
+                "Several projects are associated; pass `cwd` as one directory or an array of directories. Choose from: {}",
+                choices.join(", ")
+            ));
+        }
+        Some(Value::String(value)) => vec![value.clone()],
+        Some(Value::Array(items)) => {
+            let mut values = Vec::new();
+            for item in items {
+                let Some(value) = item.as_str() else {
+                    return Err("`cwd` entries must be strings.".to_string());
+                };
+                values.push(value.to_string());
+            }
+            if values.is_empty() {
+                return Err("`cwd` must name at least one directory.".to_string());
+            }
+            values
+        }
+        Some(_) => return Err("`cwd` must be a string or an array of strings.".to_string()),
+    };
+    let mut dirs = Vec::new();
+    for raw in requested {
+        let dir = resolve_cwd(&roots, &raw)?;
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    Ok(dirs)
+}
+
+fn resolve_cwd(roots: &[PathBuf], raw: &str) -> Result<PathBuf, String> {
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        let found = roots
+            .iter()
+            .map(|root| root.join(raw_path))
+            .find(|candidate| candidate.is_dir());
+        if let Some(candidate) = found {
+            candidate
+        } else {
+            let Some(first) = roots.first() else {
+                return Err("No associated project directories.".to_string());
+            };
+            first.join(raw_path)
+        }
+    };
+    let canonical = fs::canonicalize(&joined)
+        .map_err(|error| format!("Working directory `{raw}` is not available: {error}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("Working directory `{raw}` is not a directory."));
+    }
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(format!(
+            "Working directory `{raw}` is outside the associated project directories."
+        ));
+    }
+    Ok(canonical)
+}
+
+fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
+    let roots = project_roots(projects);
     let Some(first_root) = roots.first() else {
         return Err("No associated project directories.".to_string());
     };
@@ -832,6 +960,7 @@ impl Utf8Decoder {
 
 fn terminal(
     args: &Value,
+    dirs: &[PathBuf],
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<ToolOutcome, String> {
@@ -843,28 +972,50 @@ fn terminal(
         ));
     };
     let display: String = command.chars().take(80).collect();
-    let mut process = shell_command(&command);
-    process
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return Ok(failure(
-                "terminal",
-                &display,
-                format!("cannot start shell: {error}"),
-            ));
+    if dirs.is_empty() {
+        return Ok(failure(
+            "terminal",
+            &display,
+            "No working directories selected.".to_string(),
+        ));
+    }
+    let multiple = dirs.len() > 1;
+    let mut runs: Vec<(PathBuf, TerminalRun)> = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if multiple {
+            let header = format!("[cwd] {}\n", display_path(dir));
+            emitter.tool_output(OutputStream::Stdout, &header)?;
         }
+        let mut process = shell_command(&command, dir);
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match process.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return Ok(failure(
+                    "terminal",
+                    &display,
+                    format!("cannot start shell in `{}`: {error}", display_path(dir)),
+                ));
+            }
+        };
+        let run = run_terminal(&mut child, control, emitter)?;
+        let cancelled = run.cancelled;
+        runs.push((dir.clone(), run));
+        if cancelled {
+            break;
+        }
+    }
+    let outcome = match runs.first() {
+        Some((_, run)) if !multiple => single_outcome(&display, run),
+        _ => multiple_outcome(&display, &runs, dirs.len()),
     };
-    let run = run_terminal(&mut child, control, emitter)?;
-    let output = truncate_output(&format_terminal_output(
-        &run.stdout,
-        &run.stderr,
-        run.cancelled,
-        run.timed_out,
-    ));
+    Ok(outcome)
+}
+
+fn single_outcome(display: &str, run: &TerminalRun) -> ToolOutcome {
     let code = run.status.and_then(|status| status.code()).unwrap_or(-1);
     let ok = run.status.is_some_and(|status| status.success()) && !run.cancelled && !run.timed_out;
     let summary = if run.cancelled {
@@ -874,15 +1025,52 @@ fn terminal(
     } else {
         format!("terminal {display}, exit {code}")
     };
-    Ok(ToolOutcome {
+    let output = format_terminal_output(&run.stdout, &run.stderr, run.cancelled, run.timed_out);
+    ToolOutcome {
         ok,
         summary,
-        output,
-    })
+        output: truncate_output(&output),
+    }
 }
 
-fn shell_command(command: &str) -> Command {
-    match shell() {
+fn multiple_outcome(display: &str, runs: &[(PathBuf, TerminalRun)], total: usize) -> ToolOutcome {
+    let mut output = String::new();
+    let mut all_ok = !runs.is_empty();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    for (index, (dir, run)) in runs.iter().enumerate() {
+        if index > 0 {
+            output.push_str("\n\n");
+        }
+        writeln!(output, "[cwd] {}", display_path(dir)).unwrap_or(());
+        output.push_str(&format_terminal_output(
+            &run.stdout,
+            &run.stderr,
+            run.cancelled,
+            run.timed_out,
+        ));
+        all_ok &=
+            run.status.is_some_and(|status| status.success()) && !run.cancelled && !run.timed_out;
+        cancelled |= run.cancelled;
+        timed_out |= run.timed_out;
+    }
+    let ok = all_ok && !cancelled && !timed_out && runs.len() == total;
+    let summary = if cancelled {
+        format!("terminal {display}, cancelled")
+    } else if timed_out || !ok {
+        format!("terminal {display} in {total} directories, FAILED")
+    } else {
+        format!("terminal {display} in {total} directories, ok")
+    };
+    ToolOutcome {
+        ok,
+        summary,
+        output: truncate_output(&output),
+    }
+}
+
+fn shell_command(command: &str, cwd: &Path) -> Command {
+    let mut process = match shell() {
         Shell::PowerShell(shell) => {
             let mut process = Command::new(shell);
             process.args(["-NoLogo", "-NoProfile", "-Command", command]);
@@ -893,7 +1081,9 @@ fn shell_command(command: &str) -> Command {
             process.args(["-c", command]);
             process
         }
-    }
+    };
+    process.current_dir(cwd);
+    process
 }
 
 struct TerminalRun {
@@ -1079,10 +1269,13 @@ fn truncate_output(output: &str) -> String {
 mod tests {
     use super::{
         Decision, Emitter, Utf8Decoder, call_summary, format_question, only_keep_changed, terminal,
+        terminal_dirs, workspace_note,
     };
     use crate::agent::StreamControl;
     use rin_core::{DeltaKind, OutputStream};
     use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
 
     #[derive(Default)]
     struct RecordingEmitter {
@@ -1145,10 +1338,17 @@ mod tests {
         let command = "Write-Output out; [Console]::Error.WriteLine('err')";
         #[cfg(not(windows))]
         let command = "printf out; printf err >&2";
+        let dir = tempdir().expect("temp dir");
+        let dirs = vec![dir.path().to_path_buf()];
         let mut emitter = RecordingEmitter::default();
         let control = StreamControl::new();
-        let outcome = terminal(&json!({ "command": command }), &control, &mut emitter)
-            .expect("runs the terminal");
+        let outcome = terminal(
+            &json!({ "command": command }),
+            &dirs,
+            &control,
+            &mut emitter,
+        )
+        .expect("runs the terminal");
         assert!(outcome.ok);
         assert!(outcome.summary.contains("exit 0"));
         let stdout: String = emitter
@@ -1168,6 +1368,55 @@ mod tests {
         assert!(outcome.output.contains("out"));
         assert!(outcome.output.contains("[stderr]"));
         assert!(outcome.output.contains("err"));
+    }
+
+    #[test]
+    fn selects_terminal_working_directories() {
+        let first = tempdir().expect("temp dir");
+        let second = tempdir().expect("temp dir");
+        let one = vec![first.path().display().to_string()];
+        let dirs = terminal_dirs(&one, &json!({ "command": "ls" })).expect("defaults");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0], fs::canonicalize(first.path()).expect("canonical"));
+
+        let two = vec![
+            first.path().display().to_string(),
+            second.path().display().to_string(),
+        ];
+        let error =
+            terminal_dirs(&two, &json!({ "command": "ls" })).expect_err("requires an explicit cwd");
+        assert!(error.contains("cwd"));
+        let chosen = json!({
+            "command": "ls",
+            "cwd": [
+                first.path().display().to_string(),
+                second.path().display().to_string()
+            ]
+        });
+        let dirs = terminal_dirs(&two, &chosen).expect("selects both directories");
+        assert_eq!(dirs.len(), 2);
+
+        let outside = tempdir().expect("outside dir");
+        let error = terminal_dirs(
+            &one,
+            &json!({ "command": "ls", "cwd": outside.path().display().to_string() }),
+        )
+        .expect_err("rejects outside directories");
+        assert!(error.contains("outside"));
+
+        let sub = first.path().join("sub");
+        fs::create_dir_all(&sub).expect("sub dir");
+        let dirs = terminal_dirs(&one, &json!({ "command": "ls", "cwd": "sub" }))
+            .expect("relative subdirectory");
+        assert_eq!(dirs[0], fs::canonicalize(&sub).expect("canonical subdir"));
+    }
+
+    #[test]
+    fn describes_workspace_context() {
+        let note = workspace_note(&["D:\\rin".to_string()]).expect("note");
+        assert!(note.contains("D:\\rin"));
+        assert!(note.contains("`cwd`"));
+        assert_eq!(workspace_note(&[]), None);
     }
 
     #[test]

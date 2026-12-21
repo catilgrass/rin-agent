@@ -184,6 +184,9 @@ pub fn run(
 ) -> Result<RunOutcome, String> {
     index::ensure_started(&request.projects);
     let mut messages = provider_messages(&request.messages);
+    if let Some(note) = tools::workspace_note(&request.projects) {
+        messages.push(ProviderMessage::system(&note));
+    }
     let bindings = mcp::bindings(&request.projects, home_dir().as_deref());
     let specs = tools::definitions(request.permission, &bindings);
     let mut queue = request.queue.clone();
