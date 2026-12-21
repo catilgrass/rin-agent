@@ -1,7 +1,9 @@
 //! The main window view: top bar, context document and the input queue.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::net::{IpAddr, TcpStream};
+use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
@@ -18,8 +20,11 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use rin_core::{
-    ChatMessage, ChatRequest, ChatRole, DeltaKind, Element, ElementKind, InputLock, Message,
-    Permission, Session, Stop, build_chat_messages, has_segment, take_lead, write_message,
+    ChatMessage, ChatRequest, ChatRole, DeltaKind, Element, ElementKind, FrontMatter, InputLock,
+    Message, Permission, Session, SessionFile, SessionNode, Stop, add_pinned_directory,
+    build_chat_messages, build_opening, has_segment, home_dir, is_ssh_directory, list_sessions,
+    load_pinned_directories, new_session_path, save_pinned_directories, sessions_dir, take_lead,
+    write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -74,6 +79,38 @@ struct ElementEditor {
     _subscription: Subscription,
 }
 
+/// Which inline sessions-sheet form is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetFormKind {
+    NewSession,
+    NewDirectory,
+}
+
+/// Inline form in the sessions sheet for a session name or directory path.
+struct SheetForm {
+    kind: SheetFormKind,
+    input: Entity<TextareaState>,
+    error: Option<String>,
+    _subscription: Subscription,
+}
+
+/// Header text and action for one sessions-sheet section.
+struct SheetSection {
+    icon: Svg,
+    name: &'static str,
+    hint: Option<&'static str>,
+    new_tip: &'static str,
+    kind: SheetFormKind,
+}
+
+/// Session state loaded when the view starts.
+struct StartupSession {
+    session: Session,
+    path: Option<PathBuf>,
+    tree: Vec<SessionNode>,
+    error: Option<String>,
+}
+
 /// Active backend stream bound to one context round.
 struct LiveStream {
     id: u32,
@@ -109,8 +146,132 @@ impl Scale {
     }
 }
 
+fn startup_session() -> StartupSession {
+    let root = sessions_dir();
+    let mut error = None;
+    let mut tree = Vec::new();
+    if let Some(root) = &root {
+        if let Err(io_error) = fs::create_dir_all(root) {
+            error = Some(format!(
+                "Cannot create sessions directory `{}`: {io_error}",
+                root.display()
+            ));
+        }
+        match list_sessions(root) {
+            Ok(nodes) => tree = nodes,
+            Err(io_error) => {
+                error = Some(format!(
+                    "Cannot read sessions directory `{}`: {io_error}",
+                    root.display()
+                ));
+            }
+        }
+    } else {
+        error = Some("Cannot determine the sessions directory".to_string());
+    }
+    if let Some(path) = first_session_path(&tree) {
+        return match Session::load(&path) {
+            Ok(session) => StartupSession {
+                session,
+                path: Some(path),
+                tree,
+                error,
+            },
+            Err(load_error) => StartupSession {
+                session: Session::default(),
+                path: None,
+                tree,
+                error: Some(format!(
+                    "Cannot load session `{}`: {load_error}",
+                    path.display()
+                )),
+            },
+        };
+    }
+    let session = match new_session_document("untitled") {
+        Ok(session) => session,
+        Err(message) => {
+            error.get_or_insert(message);
+            Session::default()
+        }
+    };
+    let Some(root) = root.as_deref() else {
+        return StartupSession {
+            session,
+            path: None,
+            tree,
+            error,
+        };
+    };
+    let path = match new_session_path(root, "untitled") {
+        Ok(path) => path,
+        Err(message) => {
+            error.get_or_insert_with(|| format!("Cannot name the new session: {message}"));
+            return StartupSession {
+                session,
+                path: None,
+                tree,
+                error,
+            };
+        }
+    };
+    if let Err(save_error) = session.save(&path) {
+        error.get_or_insert_with(|| {
+            format!("Cannot save session `{}`: {save_error}", path.display())
+        });
+        return StartupSession {
+            session,
+            path: None,
+            tree,
+            error,
+        };
+    }
+    match list_sessions(root) {
+        Ok(nodes) => tree = nodes,
+        Err(io_error) => {
+            error.get_or_insert_with(|| {
+                format!(
+                    "Cannot read sessions directory `{}`: {io_error}",
+                    root.display()
+                )
+            });
+        }
+    }
+    StartupSession {
+        session,
+        path: Some(path),
+        tree,
+        error,
+    }
+}
+
+fn first_session_path(nodes: &[SessionNode]) -> Option<PathBuf> {
+    nodes.iter().find_map(|node| match node {
+        SessionNode::Session(file) => Some(file.path.clone()),
+        SessionNode::Folder(folder) => first_session_path(&folder.children),
+    })
+}
+
+fn new_session_document(name: &str) -> Result<Session, String> {
+    let home = home_dir();
+    let elements = build_opening(None, home.as_deref())
+        .map_err(|error| format!("Cannot load opening context: {error}"))?;
+    let mut session = Session::new(FrontMatter {
+        desc: Some(name.to_string()),
+        permission: Permission::AskTerminal,
+        input_lock: InputLock::HalfOpen,
+        ..FrontMatter::default()
+    });
+    session.elements = elements;
+    Ok(session)
+}
+
 pub struct RinView {
     session: Session,
+    current_session: Option<PathBuf>,
+    session_tree: Vec<SessionNode>,
+    pinned_dirs: Vec<String>,
+    sheet_form: Option<SheetForm>,
     input: Entity<TextareaState>,
     editing: Option<ElementEditor>,
     memory: String,
@@ -126,7 +287,7 @@ pub struct RinView {
     settings: Settings,
     threshold: Entity<SliderState>,
     threshold_percent: f32,
-    collapsed_folders: BTreeSet<usize>,
+    collapsed_folders: BTreeSet<PathBuf>,
     expanded: BTreeSet<usize>,
     selected_options: BTreeSet<OptionKey>,
     markdown: gpui_component::text::TextViewStyle,
@@ -135,15 +296,11 @@ pub struct RinView {
 
 impl RinView {
     pub fn new(window: &mut Window, host: IpAddr, port: u16, cx: &mut Context<'_, Self>) -> Self {
-        let session = sample::build();
-        let input = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .placeholder("Queue")
-                .default_value(sample::QUEUE);
-            if let Err(error) = state.set_tokens(queue_content(sample::QUEUE), cx) {
-                eprintln!("rin: initial queue tokens rejected: {error}");
-            }
-            state
+        let startup = startup_session();
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Queue"));
+        let initial_queue = startup.session.input.clone();
+        input.update(cx, |state, cx| {
+            state.set_value(queue_content(&initial_queue), window, cx);
         });
         let subscription = cx.subscribe_in(
             &input,
@@ -163,6 +320,17 @@ impl RinView {
             cx.subscribe(&threshold, |this, _state, event: &SliderEvent, cx| {
                 this.on_threshold_event(event, cx);
             });
+        let quit_subscription = cx.on_app_quit(|this, cx| {
+            this.persist_session(cx, false);
+            async {}
+        });
+        let (pinned_dirs, pinned_error) = match load_pinned_directories() {
+            Ok(entries) => (entries, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Cannot load pinned directories: {error}")),
+            ),
+        };
         input.update(cx, |state, cx| state.focus(window, cx));
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
@@ -175,7 +343,11 @@ impl RinView {
             }
         });
         Self {
-            session,
+            session: startup.session,
+            current_session: startup.path,
+            session_tree: startup.tree,
+            pinned_dirs,
+            sheet_form: None,
             input,
             editing: None,
             memory: sample::MEMORY.to_string(),
@@ -183,7 +355,7 @@ impl RinView {
             stick: true,
             live: None,
             next_stream_id: 1,
-            error: None,
+            error: startup.error.or(pinned_error),
             host,
             port,
             zoom: 1.,
@@ -194,11 +366,11 @@ impl RinView {
             },
             threshold,
             threshold_percent: 80.,
-            collapsed_folders: sample::collapsed_folders(),
-            expanded: sample::expanded(),
-            selected_options: sample::selected_options(),
+            collapsed_folders: BTreeSet::new(),
+            expanded: BTreeSet::new(),
+            selected_options: BTreeSet::new(),
             markdown: theme::markdown_style(1.),
-            _subscriptions: vec![subscription, threshold_subscription],
+            _subscriptions: vec![subscription, threshold_subscription, quit_subscription],
         }
     }
 
@@ -225,7 +397,11 @@ impl RinView {
             InputEvent::PressEnter {
                 secondary: true, ..
             } => self.toggle_play(window, cx),
-            InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            InputEvent::Blur => {
+                self.save_current_session(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Focus => cx.notify(),
         }
     }
 
@@ -267,6 +443,7 @@ impl RinView {
             InputLock::HalfOpen => InputLock::Closed,
             InputLock::Closed => InputLock::Open,
         };
+        self.save_current_session(cx);
         cx.notify();
     }
 
@@ -300,36 +477,122 @@ impl RinView {
         } else {
             overlay
         };
+        if self.overlay != Overlay::Sessions {
+            self.sheet_form = None;
+        }
+        if self.overlay == Overlay::Sessions {
+            self.refresh_sessions(cx);
+        }
         cx.notify();
     }
 
     fn close_overlay(&mut self, cx: &mut Context<'_, Self>) {
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
+            self.sheet_form = None;
             cx.notify();
         }
     }
 
     fn on_select_permission(&mut self, permission: Permission, cx: &mut Context<'_, Self>) {
         self.session.front.permission = permission;
+        self.save_current_session(cx);
         self.overlay = Overlay::None;
         cx.notify();
     }
 
-    fn on_select_session(&mut self, name: &'static str, cx: &mut Context<'_, Self>) {
-        self.session.front.desc = Some(name.to_string());
+    fn persist_session(&mut self, cx: &mut Context<'_, Self>, report: bool) {
+        let Some(path) = self.current_session.clone() else {
+            return;
+        };
+        let queue = self.input.read(cx).value();
+        self.session.input = queue.to_string();
+        if let Err(error) = self.session.save(&path) {
+            if report {
+                self.show_error(
+                    format!("Cannot save session `{}`: {error}", path.display()),
+                    cx,
+                );
+            } else {
+                eprintln!("rin: cannot save session `{}`: {error}", path.display());
+            }
+        }
+    }
+
+    fn save_current_session(&mut self, cx: &mut Context<'_, Self>) {
+        self.persist_session(cx, true);
+    }
+
+    fn refresh_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(root) = sessions_dir() else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        match list_sessions(&root) {
+            Ok(nodes) => self.session_tree = nodes,
+            Err(error) => self.show_error(
+                format!(
+                    "Cannot read sessions directory `{}`: {error}",
+                    root.display()
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn open_session(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.current_session.as_deref() == Some(path.as_path()) {
+            self.overlay = Overlay::None;
+            self.sheet_form = None;
+            cx.notify();
+            return;
+        }
+        self.commit_edit(cx);
+        if self.live.is_some() {
+            self.stop_stream(cx);
+        }
+        self.persist_session(cx, true);
+        let session = match Session::load(&path) {
+            Ok(session) => session,
+            Err(error) => {
+                self.show_error(
+                    format!("Cannot load session `{}`: {error}", path.display()),
+                    cx,
+                );
+                return;
+            }
+        };
+        let queue = session.input.clone();
+        self.input.update(cx, |state, cx| {
+            state.set_value(queue_content(&queue), window, cx);
+            state.focus(window, cx);
+        });
+        self.session = session;
+        self.current_session = Some(path);
+        self.editing = None;
+        self.expanded.clear();
+        self.selected_options.clear();
+        self.sheet_form = None;
         self.overlay = Overlay::None;
+        self.stick = true;
+        self.scroll.scroll_to_bottom();
+        cx.on_next_frame(window, |this, _window, cx| {
+            if this.stick {
+                this.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        });
         cx.notify();
     }
 
-    fn on_toggle_folder(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if !self.collapsed_folders.remove(&index) {
-            self.collapsed_folders.insert(index);
+    fn on_toggle_folder(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        if !self.collapsed_folders.remove(&path) {
+            self.collapsed_folders.insert(path);
         }
         cx.notify();
     }
 
-    fn on_add_project(&mut self, path: &'static str, cx: &mut Context<'_, Self>) {
+    fn on_add_project(&mut self, path: &str, cx: &mut Context<'_, Self>) {
         if !self
             .session
             .front
@@ -338,8 +601,189 @@ impl RinView {
             .any(|project| project == path)
         {
             self.session.front.projects.push(path.to_string());
+            self.save_current_session(cx);
         }
         self.overlay = Overlay::None;
+        self.sheet_form = None;
+        cx.notify();
+    }
+
+    fn on_remove_project(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if index < self.session.front.projects.len() {
+            self.session.front.projects.remove(index);
+            self.save_current_session(cx);
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_sheet_form(
+        &mut self,
+        kind: SheetFormKind,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .sheet_form
+            .as_ref()
+            .is_some_and(|form| form.kind == kind)
+        {
+            self.sheet_form = None;
+            cx.notify();
+            return;
+        }
+        let placeholder = match kind {
+            SheetFormKind::NewSession => "Session name",
+            SheetFormKind::NewDirectory => "Absolute path or ssh:// address",
+        };
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 2)
+                .placeholder(placeholder)
+        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                this.on_sheet_form_event(event, window, cx);
+            },
+        );
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.sheet_form = Some(SheetForm {
+            kind,
+            input,
+            error: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn on_sheet_form_event(
+        &mut self,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => self.submit_sheet_form(window, cx),
+            InputEvent::Change => {
+                if let Some(form) = self.sheet_form.as_mut() {
+                    form.error = None;
+                }
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    fn submit_sheet_form(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(form) = self.sheet_form.as_ref() else {
+            return;
+        };
+        let kind = form.kind;
+        let text = form.input.read(cx).value().trim().to_string();
+        match kind {
+            SheetFormKind::NewSession => self.create_named_session(&text, window, cx),
+            SheetFormKind::NewDirectory => self.create_pinned_directory(&text, cx),
+        }
+    }
+
+    fn create_named_session(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(root) = sessions_dir() else {
+            self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        if let Err(error) = fs::create_dir_all(&root) {
+            self.set_form_error(
+                format!(
+                    "Cannot create sessions directory `{}`: {error}",
+                    root.display()
+                ),
+                cx,
+            );
+            return;
+        }
+        let path = match new_session_path(&root, name) {
+            Ok(path) => path,
+            Err(message) => {
+                self.set_form_error(message, cx);
+                return;
+            }
+        };
+        let session = match new_session_document(name) {
+            Ok(session) => session,
+            Err(message) => {
+                self.set_form_error(message, cx);
+                return;
+            }
+        };
+        if let Err(error) = session.save(&path) {
+            self.set_form_error(
+                format!("Cannot save session `{}`: {error}", path.display()),
+                cx,
+            );
+            return;
+        }
+        self.commit_edit(cx);
+        if self.live.is_some() {
+            self.stop_stream(cx);
+        }
+        self.persist_session(cx, true);
+        let queue = session.input.clone();
+        self.input.update(cx, |state, cx| {
+            state.set_value(queue_content(&queue), window, cx);
+            state.focus(window, cx);
+        });
+        self.session = session;
+        self.current_session = Some(path);
+        self.editing = None;
+        self.expanded.clear();
+        self.selected_options.clear();
+        self.sheet_form = None;
+        self.overlay = Overlay::None;
+        self.refresh_sessions(cx);
+        self.stick = true;
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn create_pinned_directory(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
+        let mut entries = self.pinned_dirs.clone();
+        if let Err(message) = add_pinned_directory(&mut entries, raw) {
+            self.set_form_error(message, cx);
+            return;
+        }
+        if let Err(error) = save_pinned_directories(&entries) {
+            self.set_form_error(format!("Cannot save pinned directories: {error}"), cx);
+            return;
+        }
+        self.pinned_dirs = entries;
+        self.sheet_form = None;
+        cx.notify();
+    }
+
+    fn on_remove_pinned(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if index >= self.pinned_dirs.len() {
+            return;
+        }
+        let mut entries = self.pinned_dirs.clone();
+        entries.remove(index);
+        if let Err(error) = save_pinned_directories(&entries) {
+            self.show_error(format!("Cannot save pinned directories: {error}"), cx);
+            return;
+        }
+        self.pinned_dirs = entries;
+        cx.notify();
+    }
+
+    fn set_form_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        if let Some(form) = self.sheet_form.as_mut() {
+            form.error = Some(message);
+        }
         cx.notify();
     }
 
@@ -412,6 +856,7 @@ impl RinView {
                 if let Some(element) = self.session.elements.get_mut(index) {
                     element.body = text;
                 }
+                self.save_current_session(cx);
             }
             EditTarget::Memory => self.memory = text,
         }
@@ -478,6 +923,7 @@ impl RinView {
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&rest), window, cx);
         });
+        self.save_current_session(cx);
         let (sender, receiver) = async_channel::unbounded();
         client::spawn_reader(read_stream, stream_id, sender);
         cx.spawn_in(window, async move |this, cx| {
@@ -519,6 +965,7 @@ impl RinView {
         if let Err(error) = write_message(&mut stream, &stop) {
             eprintln!("rin: cannot send stop: {error}");
         }
+        self.save_current_session(cx);
         if self.stick {
             self.scroll.scroll_to_bottom();
         }
@@ -555,6 +1002,7 @@ impl RinView {
             BackendEvent::Done { stream_id } => {
                 if self.live.as_ref().is_some_and(|live| live.id == stream_id) {
                     self.live = None;
+                    self.save_current_session(cx);
                     if self.stick {
                         self.scroll.scroll_to_bottom();
                     }
@@ -612,6 +1060,7 @@ impl RinView {
         };
         if active {
             self.live = None;
+            self.save_current_session(cx);
             self.show_error(message, cx);
         }
     }
@@ -674,14 +1123,23 @@ impl RinView {
         .into_any_element()
     }
 
-    fn render_top_bar(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let s = Scale(self.zoom);
-        let title = self
-            .session
+    fn session_title(&self) -> String {
+        self.session
             .front
             .desc
             .clone()
-            .unwrap_or_else(|| "rin".to_string());
+            .or_else(|| {
+                self.current_session
+                    .as_ref()
+                    .and_then(|path| path.file_stem())
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "rin".to_string())
+    }
+
+    fn render_top_bar(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let title = self.session_title();
         let (perm_icon, perm_color) = permission_icon(self.session.front.permission);
         let tree = with_tooltip(
             Self::icon_button(s, "top-tree", icons::tree_structure(), tone(theme::FG, 0.6))
@@ -767,7 +1225,7 @@ impl RinView {
             .into_any_element()
     }
 
-    fn render_meta(&self, mono: &SharedString) -> AnyElement {
+    fn render_meta(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let chips = self
             .session
@@ -776,19 +1234,37 @@ impl RinView {
             .iter()
             .enumerate()
             .map(|(index, project)| {
-                let icon = if project.starts_with("ssh://") {
+                let icon = if is_ssh_directory(project) {
                     icons::globe()
                 } else {
                     icons::folder_simple()
                 };
+                let group = SharedString::from(format!("project-chip-{index}"));
+                let remove = div()
+                    .id(view_id("project-remove", index, 0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(s.px(12.))
+                    .rounded(s.px(2.))
+                    .cursor_pointer()
+                    .opacity(0.)
+                    .group_hover(group.clone(), |style| style.opacity(1.))
+                    .hover(|style| style.bg(rgb(theme::BG_ACTIVE)))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.on_remove_project(index, cx);
+                    }))
+                    .child(icons::x().size(s.px(9.)).text_color(tone(theme::FG, 0.55)));
                 div()
                     .id(("project", index))
+                    .group(group)
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(s.px(5.))
                     .pl(s.px(5.))
-                    .pr(s.px(7.))
+                    .pr(s.px(5.))
                     .py(s.px(2.))
                     .border_1()
                     .border_color(rgb(theme::LINE))
@@ -803,6 +1279,7 @@ impl RinView {
                     })
                     .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
                     .child(div().min_w_0().truncate().child(project.clone()))
+                    .child(remove)
             });
         div()
             .flex()
@@ -2296,24 +2773,45 @@ impl RinView {
 
     fn render_sessions_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let body = div()
-            .flex()
-            .flex_col()
-            .child(Self::section_head(
+        let directory_form = self
+            .sheet_form
+            .as_ref()
+            .is_some_and(|form| form.kind == SheetFormKind::NewDirectory);
+        let session_form = self
+            .sheet_form
+            .as_ref()
+            .is_some_and(|form| form.kind == SheetFormKind::NewSession);
+        let mut body = div().flex().flex_col().child(self.section_head(
+            s,
+            SheetSection {
+                icon: icons::star(),
+                name: "Pinned directories",
+                hint: Some("Click a row to associate a directory as a project"),
+                new_tip: "New directory",
+                kind: SheetFormKind::NewDirectory,
+            },
+            cx,
+        ));
+        if directory_form {
+            body = body.child(self.render_sheet_form(s, cx));
+        }
+        body = body
+            .child(self.render_pinned_dirs(s, cx))
+            .child(self.section_head(
                 s,
-                icons::star(),
-                "Pinned directories",
-                Some("Click a row to associate a directory as a project"),
-                "New directory",
-            ))
-            .child(Self::pinned_dirs(s, cx))
-            .child(Self::section_head(
-                s,
-                icons::chat_dots(),
-                "Sessions",
-                None,
-                "New session",
-            ))
+                SheetSection {
+                    icon: icons::chat_dots(),
+                    name: "Sessions",
+                    hint: None,
+                    new_tip: "New session",
+                    kind: SheetFormKind::NewSession,
+                },
+                cx,
+            ));
+        if session_form {
+            body = body.child(self.render_sheet_form(s, cx));
+        }
+        let body = body
             .child(self.render_session_tree(s, cx))
             .into_any_element();
         Self::sheet_frame(
@@ -2326,16 +2824,15 @@ impl RinView {
         )
     }
 
-    fn section_head(
-        s: Scale,
-        icon: Svg,
-        name: &'static str,
-        hint: Option<&'static str>,
-        new_tip: &'static str,
-    ) -> AnyElement {
+    fn section_head(&self, s: Scale, section: SheetSection, cx: &Context<'_, Self>) -> AnyElement {
+        let active = self
+            .sheet_form
+            .as_ref()
+            .is_some_and(|form| form.kind == section.kind);
+        let kind = section.kind;
         let new_button = with_tooltip(
             div()
-                .id(SharedString::from(format!("sec-new-{name}")))
+                .id(SharedString::from(format!("sec-new-{}", section.name)))
                 .size(s.px(20.))
                 .flex()
                 .items_center()
@@ -2343,13 +2840,17 @@ impl RinView {
                 .flex_none()
                 .rounded(s.px(4.))
                 .cursor_pointer()
+                .when(active, |button| button.bg(rgb(theme::BG_HOVER)))
                 .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    this.on_toggle_sheet_form(kind, window, cx);
+                }))
                 .child(
                     icons::plus()
                         .size(s.px(11.))
                         .text_color(tone(theme::FG, 0.55)),
                 ),
-            new_tip,
+            section.new_tip,
         );
         let mut row = div()
             .flex()
@@ -2361,12 +2862,17 @@ impl RinView {
             .pl(s.px(8.))
             .pr(s.px(6.))
             .text_color(rgb(theme::FG_DIM))
-            .child(icon.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
-            .child(div().flex_1().text_size(s.px(10.5)).child(name));
-        if let Some(hint) = hint {
+            .child(
+                section
+                    .icon
+                    .size(s.px(10.))
+                    .text_color(tone(theme::FG, 0.55)),
+            )
+            .child(div().flex_1().text_size(s.px(10.5)).child(section.name));
+        if let Some(hint) = section.hint {
             row = row.child(with_tooltip(
                 div()
-                    .id(SharedString::from(format!("sec-hint-{name}")))
+                    .id(SharedString::from(format!("sec-hint-{}", section.name)))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -2382,29 +2888,101 @@ impl RinView {
         row.child(new_button).into_any_element()
     }
 
-    fn pinned_dirs(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_sheet_form(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let Some(form) = self.sheet_form.as_ref() else {
+            return div().into_any_element();
+        };
         let mono = theme::mono(cx);
-        let rows = sample::PINNED_DIRS.iter().enumerate().map(|(index, dir)| {
-            let path = dir.path;
-            let icon = if dir.ssh {
+        let field = Textarea::new(&form.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .font_family(mono)
+            .text_size(s.px(11.))
+            .text_color(rgb(theme::FG_STRONG));
+        let confirm = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sheet-form-save",
+                icons::check(),
+                rgb(theme::ACCENT).into(),
+            ),
+            "Create",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.submit_sheet_form(window, cx);
+        }));
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "sheet-form-cancel", icons::x(), tone(theme::FG, 0.6)),
+            "Cancel",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.sheet_form = None;
+            cx.notify();
+        }));
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(s.px(2.))
+            .mx(s.px(4.))
+            .mb(s.px(4.))
+            .p(s.px(6.))
+            .rounded(s.px(4.))
+            .bg(rgb(theme::BG_EDITOR))
+            .border_1()
+            .border_color(rgb(theme::LINE_FOCUS))
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(s.px(2.))
+                    .child(cancel)
+                    .child(confirm),
+            );
+        if let Some(error) = form.error.as_deref() {
+            column = column.child(
+                div()
+                    .text_size(s.px(10.5))
+                    .text_color(tone(theme::RED, 0.95))
+                    .child(error.to_string()),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn render_pinned_dirs(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        if self.pinned_dirs.is_empty() {
+            return div()
+                .px(s.px(14.))
+                .py(s.px(6.))
+                .text_size(s.px(10.5))
+                .text_color(rgb(theme::FG_FAINT))
+                .child("No pinned directories")
+                .into_any_element();
+        }
+        let mono = theme::mono(cx);
+        let rows = self.pinned_dirs.iter().enumerate().map(|(index, path)| {
+            let icon = if is_ssh_directory(path) {
                 icons::globe()
             } else {
                 icons::desktop()
             };
-            let row = div()
-                .id(("pinned-dir", index))
+            let associate_path = path.clone();
+            let row_group = SharedString::from(format!("pinned-dir-{index}"));
+            let click_area = div()
+                .id(("pinned-associate", index))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(s.px(6.))
-                .pl(s.px(4.))
-                .pr(s.px(6.))
-                .py(s.px(4.))
-                .rounded(s.px(4.))
+                .flex_1()
+                .min_w_0()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
                 .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.on_add_project(path, cx);
+                    this.on_add_project(&associate_path, cx);
                 }))
                 .child(
                     icons::dots_six_vertical()
@@ -2420,79 +2998,120 @@ impl RinView {
                         .font_family(mono.clone())
                         .text_size(s.px(10.5))
                         .text_color(rgb(theme::FG_DIM))
-                        .child(path),
+                        .child(path.clone()),
                 );
+            let remove = Self::small_icon_button(
+                s,
+                view_id("pinned-remove", index, 0),
+                icons::x(),
+                tone(theme::FG, 0.4),
+            )
+            .opacity(0.)
+            .group_hover(row_group.clone(), |style| style.opacity(1.))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.on_remove_pinned(index, cx);
+            }));
+            let row = div()
+                .id(("pinned-dir", index))
+                .group(row_group)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(2.))
+                .pl(s.px(4.))
+                .pr(s.px(2.))
+                .py(s.px(4.))
+                .rounded(s.px(4.))
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .child(click_area)
+                .child(remove);
             with_tooltip(row, "Click to associate this directory as a project").into_any_element()
         });
         div().flex().flex_col().children(rows).into_any_element()
     }
 
     fn render_session_tree(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        let folders = sample::SESSIONS.iter().enumerate().map(|(index, folder)| {
-            let collapsed = self.collapsed_folders.contains(&index);
-            let caret = if collapsed {
-                icons::caret_right()
-            } else {
-                icons::caret_down()
-            };
-            let folder_row = div()
-                .id(("tree-folder", index))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(s.px(6.))
-                .h(s.px(26.))
-                .px(s.px(6.))
-                .rounded(s.px(4.))
-                .cursor_pointer()
-                .text_size(s.px(12.))
-                .text_color(rgb(theme::FG))
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.on_toggle_folder(index, cx);
-                }))
-                .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
-                .child(
-                    icons::folder_simple()
-                        .size(s.px(12.))
-                        .text_color(tone(theme::FG, 0.55)),
-                )
-                .child(div().min_w_0().truncate().child(folder.name));
-            let children = div().flex().flex_col().pl(s.px(14.)).children(
-                folder
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .map(|(session_index, name)| {
-                        self.session_row(s, index, session_index, name, cx)
-                    }),
-            );
-            div()
-                .flex()
-                .flex_col()
-                .child(folder_row)
-                .when(!collapsed, |node| node.child(children))
-        });
-        div().flex().flex_col().children(folders).into_any_element()
+        if self.session_tree.is_empty() {
+            return div()
+                .px(s.px(14.))
+                .py(s.px(6.))
+                .text_size(s.px(10.5))
+                .text_color(rgb(theme::FG_FAINT))
+                .child("No sessions")
+                .into_any_element();
+        }
+        self.render_session_nodes(s, &self.session_tree, cx)
     }
 
-    fn session_row(
+    fn render_session_nodes(
         &self,
         s: Scale,
-        folder_index: usize,
-        session_index: usize,
-        name: &&'static str,
+        nodes: &[SessionNode],
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        let name = *name;
-        let active = self.session.front.desc.as_deref() == Some(name);
+        let items = nodes.iter().map(|node| match node {
+            SessionNode::Session(file) => self.session_row(s, file, cx),
+            SessionNode::Folder(folder) => {
+                let collapsed = self.collapsed_folders.contains(&folder.path);
+                let caret = if collapsed {
+                    icons::caret_right()
+                } else {
+                    icons::caret_down()
+                };
+                let path = folder.path.clone();
+                let folder_row = div()
+                    .id(SharedString::from(format!(
+                        "tree-folder-{}",
+                        folder.path.display()
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(6.))
+                    .h(s.px(26.))
+                    .px(s.px(6.))
+                    .rounded(s.px(4.))
+                    .cursor_pointer()
+                    .text_size(s.px(12.))
+                    .text_color(rgb(theme::FG))
+                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.on_toggle_folder(path.clone(), cx);
+                    }))
+                    .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+                    .child(
+                        icons::folder_simple()
+                            .size(s.px(12.))
+                            .text_color(tone(theme::FG, 0.55)),
+                    )
+                    .child(div().min_w_0().truncate().child(folder.name.clone()));
+                let mut branch = div().flex().flex_col().child(folder_row);
+                if !collapsed {
+                    branch = branch.child(div().pl(s.px(14.)).child(self.render_session_nodes(
+                        s,
+                        &folder.children,
+                        cx,
+                    )));
+                }
+                branch.into_any_element()
+            }
+        });
+        div().flex().flex_col().children(items).into_any_element()
+    }
+
+    fn session_row(&self, s: Scale, file: &SessionFile, cx: &Context<'_, Self>) -> AnyElement {
+        let active = self.current_session.as_deref() == Some(file.path.as_path());
         let icon_color: Hsla = if active {
             rgb(theme::ACCENT).into()
         } else {
             tone(theme::FG, 0.55)
         };
+        let path = file.path.clone();
         div()
-            .id(view_id("session", folder_index, session_index))
+            .id(SharedString::from(format!(
+                "session-{}",
+                file.path.display()
+            )))
             .flex()
             .flex_row()
             .items_center()
@@ -2507,11 +3126,11 @@ impl RinView {
             .when(!active, |row| {
                 row.hover(|style| style.bg(rgb(theme::BG_HOVER)))
             })
-            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                this.on_select_session(name, cx);
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.open_session(path.clone(), window, cx);
             }))
             .child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
-            .child(div().min_w_0().truncate().child(name))
+            .child(div().min_w_0().truncate().child(file.name.clone()))
             .into_any_element()
     }
 
@@ -2691,7 +3310,12 @@ impl RinView {
             .into_any_element()
     }
 
-    fn small_icon_button(s: Scale, id: &'static str, icon: Svg, color: Hsla) -> Stateful<Div> {
+    fn small_icon_button(
+        s: Scale,
+        id: impl Into<ElementId>,
+        icon: Svg,
+        color: Hsla,
+    ) -> Stateful<Div> {
         div()
             .id(id)
             .size(s.px(22.))
@@ -2722,7 +3346,7 @@ impl Render for RinView {
             .font_family("Noto Sans")
             .text_size(s.px(13.))
             .child(self.render_top_bar(cx))
-            .child(self.render_meta(&mono))
+            .child(self.render_meta(&mono, cx))
             .child(self.render_context(window, cx))
             .when(!self.stick, |this| {
                 this.child(Self::render_jump_button(s, cx))

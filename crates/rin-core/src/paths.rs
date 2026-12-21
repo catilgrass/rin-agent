@@ -18,6 +18,15 @@ pub fn config_dir() -> Option<PathBuf> {
     home_dir().as_deref().map(config_root)
 }
 
+/// Returns the directory holding session folders and Markdown session files.
+///
+/// Uses `<home>/.rin/sessions` on Windows and
+/// `<home>/.local/share/rin/sessions` elsewhere.
+#[must_use]
+pub fn sessions_dir() -> Option<PathBuf> {
+    home_dir().as_deref().map(sessions_root)
+}
+
 #[cfg(windows)]
 fn config_root(home: &Path) -> PathBuf {
     home.join(".rin")
@@ -28,9 +37,22 @@ fn config_root(home: &Path) -> PathBuf {
     home.join(".config").join("rin")
 }
 
+#[cfg(windows)]
+fn sessions_root(home: &Path) -> PathBuf {
+    config_root(home).join("sessions")
+}
+
+#[cfg(not(windows))]
+fn sessions_root(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("share")
+        .join("rin")
+        .join("sessions")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::config_root;
+    use super::{config_root, sessions_root};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -42,6 +64,25 @@ mod tests {
         assert_eq!(
             config_root(home),
             PathBuf::from("home").join(".config").join("rin")
+        );
+    }
+
+    #[test]
+    fn uses_the_platform_sessions_root() {
+        let home = Path::new("home");
+        #[cfg(windows)]
+        assert_eq!(
+            sessions_root(home),
+            PathBuf::from("home").join(".rin").join("sessions")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            sessions_root(home),
+            PathBuf::from("home")
+                .join(".local")
+                .join("share")
+                .join("rin")
+                .join("sessions")
         );
     }
 }

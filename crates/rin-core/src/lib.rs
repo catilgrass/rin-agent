@@ -6,19 +6,25 @@
 #![deny(clippy::nursery)]
 
 pub mod auth;
+pub mod directories;
 pub mod document;
 pub mod opening;
 pub mod paths;
 pub mod protocol;
 pub mod queue;
 pub mod request;
+pub mod sessions;
 
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
+pub use directories::{
+    DIRECTORIES_FILE, add_pinned_directory, directories_path, is_ssh_directory,
+    load_pinned_directories, save_pinned_directories,
+};
 pub use document::{
     DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
 };
 pub use opening::build_opening;
-pub use paths::{config_dir, home_dir};
+pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, DEFAULT_HOST, DEFAULT_PORT, Delta, DeltaKind, Done, FinishReason, FrameError,
     Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION, ServerError, Stop, Welcome,
@@ -26,3 +32,6 @@ pub use protocol::{
 };
 pub use queue::{LeadSegment, has_segment, take_lead};
 pub use request::{ChatMessage, ChatRole, build_chat_messages};
+pub use sessions::{
+    SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, list_sessions, new_session_path,
+};
