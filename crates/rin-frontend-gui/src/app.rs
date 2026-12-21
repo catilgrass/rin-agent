@@ -8,10 +8,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Decorations, DispatchPhase, Div,
-    ElementId, Entity, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase,
+    Div, ElementId, Entity, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
     WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
@@ -29,9 +29,9 @@ use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Skill, Stop, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
-    add_pinned_directory, build_chat_messages, build_opening, build_project_opening,
-    delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
+    SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle,
+    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, build_chat_messages, build_opening,
+    build_project_opening, delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
     save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, write_message,
 };
@@ -70,9 +70,26 @@ const CONTEXT_CONFIRM_ITEM: usize = 2;
 const CONTEXT_INPUT_ITEM: usize = 3;
 /// Extra pixels rendered around the viewport by the context list.
 const CONTEXT_OVERDRAW: f32 = 600.;
+/// Width of a text column resize handle in logical pixels.
+const RESIZE_HANDLE_WIDTH: f32 = 4.;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
+
+/// Which side of the text column is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeSide {
+    Left,
+    Right,
+}
+
+/// Active text column resize drag.
+#[derive(Clone, Copy, Debug)]
+struct ResizeDrag {
+    side: ResizeSide,
+    start_x: f32,
+    start_percent: f32,
+}
 
 /// Which popover or drawer is open, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,6 +521,8 @@ pub struct RinView {
     port: u16,
     window_style: WindowStyle,
     zoom: f32,
+    text_width_percent: f32,
+    resize_drag: Option<ResizeDrag>,
     window_width: f32,
     window_height: f32,
     window_drag: WindowDrag,
@@ -558,6 +577,7 @@ impl RinView {
         let startup = startup_session(ui_state.last_session.as_deref());
         let skills = load_skills(&startup.session.front.projects);
         let zoom = normalized_zoom(ui_state.zoom);
+        let text_width_percent = ui_state.text_width_percent;
         let (window_width, window_height) = window_size(window);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -631,6 +651,8 @@ impl RinView {
             port,
             window_style,
             zoom,
+            text_width_percent,
+            resize_drag: None,
             window_width,
             window_height,
             window_drag: WindowDrag::default(),
@@ -673,6 +695,7 @@ impl RinView {
             width: self.window_width,
             height: self.window_height,
             zoom: self.zoom,
+            text_width_percent: self.text_width_percent,
             last_session: self.current_session.clone(),
         };
         if let Err(error) = save_ui_state(&state) {
@@ -3141,6 +3164,117 @@ impl RinView {
         cx.notify();
     }
 
+    fn begin_resize_drag(&mut self, side: ResizeSide, pointer_x: f32, cx: &mut Context<'_, Self>) {
+        self.resize_drag = Some(ResizeDrag {
+            side,
+            start_x: pointer_x,
+            start_percent: self.text_width_percent,
+        });
+        cx.notify();
+    }
+
+    fn on_resize_drag_move(&mut self, pointer_x: f32, width: f32, cx: &mut Context<'_, Self>) {
+        let Some(drag) = self.resize_drag else {
+            return;
+        };
+        if width <= 0. {
+            return;
+        }
+        let percent = drag_text_width(drag, pointer_x, width);
+        if (percent - self.text_width_percent).abs() > f32::EPSILON {
+            self.text_width_percent = percent;
+            if self.stick {
+                self.context_list.scroll_to_end();
+            }
+            cx.notify();
+        }
+    }
+
+    fn end_resize_drag(&mut self, cx: &mut Context<'_, Self>) {
+        if self.resize_drag.take().is_some() {
+            self.persist_ui_state();
+            cx.notify();
+        }
+    }
+
+    fn resize_drag_canvas(cx: &Context<'_, Self>) -> AnyElement {
+        let view = cx.entity();
+        let moves = view.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || moves.read(cx).resize_drag.is_none() {
+                        return;
+                    }
+                    let pointer_x = event.position.x.as_f32();
+                    let width = window.viewport_size().width.as_f32();
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        moves.update(cx, |this, cx| {
+                            this.on_resize_drag_move(pointer_x, width, cx);
+                        });
+                    } else {
+                        moves.update(cx, Self::end_resize_drag);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || event.button != MouseButton::Left
+                        || view.read(cx).resize_drag.is_none()
+                    {
+                        return;
+                    }
+                    view.update(cx, Self::end_resize_drag);
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_resize_handle(
+        &self,
+        id: &'static str,
+        side: ResizeSide,
+        inset: Pixels,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let half = s.px(RESIZE_HANDLE_WIDTH / 2.);
+        let offset = (inset - half).max(px(0.));
+        let active = self.resize_drag.is_some_and(|drag| drag.side == side);
+        let line_color = if active {
+            tone(theme::ACCENT, 0.9)
+        } else {
+            tone(theme::FG, 0.2)
+        };
+        let handle = div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(s.px(RESIZE_HANDLE_WIDTH))
+            .when(side == ResizeSide::Left, |this| this.left(offset))
+            .when(side == ResizeSide::Right, |this| this.right(offset))
+            .flex()
+            .items_center()
+            .justify_center()
+            .block_mouse_except_scroll()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(tone(theme::ACCENT, 0.07)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.begin_resize_drag(side, event.position.x.as_f32(), cx);
+                }),
+            )
+            .child(div().w(s.px(2.)).h_full().rounded(s.px(1.)).bg(line_color));
+        with_tooltip(handle, "Drag to resize the text column").into_any_element()
+    }
+
     fn zoom_canvas(cx: &Context<'_, Self>) -> AnyElement {
         let view = cx.entity();
         canvas(
@@ -3659,9 +3793,17 @@ impl RinView {
         .into_any_element()
     }
 
-    fn render_context(&self, _window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let mono = theme::mono(cx);
-        let pinned = self.render_pinned_header(&mono, cx);
+        let inset = text_column_inset(
+            window.viewport_size().width.as_f32(),
+            self.text_width_percent,
+        );
+        let pinned = self.render_pinned_header(&mono, inset, cx);
+        let left_handle =
+            self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
+        let right_handle =
+            self.render_resize_handle("width-handle-right", ResizeSide::Right, inset, cx);
         div()
             .relative()
             .flex()
@@ -3676,6 +3818,8 @@ impl RinView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .pl(inset)
+                    .pr(inset)
                     .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
                         this.on_add_project(&drag.path, cx);
                     }))
@@ -3694,6 +3838,9 @@ impl RinView {
                     .vertical_scrollbar(&self.context_list),
             )
             .when_some(pinned, gpui::ParentElement::child)
+            .child(left_handle)
+            .child(right_handle)
+            .child(Self::resize_drag_canvas(cx))
             .into_any_element()
     }
 
@@ -3753,8 +3900,9 @@ impl RinView {
                 .occlude()
                 .absolute()
                 .left(s.px(38.))
+                .right(s.px(16.))
                 .bottom_full()
-                .w(s.px(360.))
+                .max_w(s.px(360.))
                 .flex()
                 .flex_col()
                 .gap(s.px(1.))
@@ -3792,6 +3940,7 @@ impl RinView {
     fn render_pinned_header(
         &self,
         mono: &SharedString,
+        inset: Pixels,
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
         let s = Scale(self.zoom);
@@ -3832,8 +3981,8 @@ impl RinView {
                 .id("pinned-header")
                 .absolute()
                 .top_0()
-                .left_0()
-                .right_0()
+                .left(inset)
+                .right(inset)
                 .flex()
                 .flex_col()
                 .py(s.px(6.))
@@ -6544,6 +6693,7 @@ fn context_list_for(session: &Session) -> ListState {
 fn default_fold(element: &Element) -> FoldState {
     match element.kind {
         ElementKind::User | ElementKind::Assistant => FoldState::Expanded,
+        ElementKind::Thinking => FoldState::Half,
         ElementKind::ToolCall | ElementKind::ToolResult => {
             let (summary, _) = content::split_tool_body(&element.body);
             let name = summary.split_whitespace().next().unwrap_or_default();
@@ -6554,11 +6704,27 @@ fn default_fold(element: &Element) -> FoldState {
             if expanded {
                 FoldState::Expanded
             } else {
-                FoldState::Half
+                FoldState::Collapsed
             }
         }
-        _ => FoldState::Half,
+        _ => FoldState::Collapsed,
     }
+}
+
+fn text_column_inset(width: f32, percent: f32) -> Pixels {
+    let percent = percent.clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX);
+    px((width * (1. - percent / 100.) / 2.).max(0.))
+}
+
+fn drag_text_width(drag: ResizeDrag, pointer_x: f32, width: f32) -> f32 {
+    let delta = pointer_x - drag.start_x;
+    let change = match drag.side {
+        ResizeSide::Left => -delta,
+        ResizeSide::Right => delta,
+    };
+    (change * 2. / width)
+        .mul_add(100., drag.start_percent)
+        .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX)
 }
 
 const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
@@ -6837,9 +7003,9 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, compact_transcript,
-        default_fold, pinned_title_index, slash_candidates, startup_session_path,
-        streamed_result_body, zoom_after,
+        FoldState, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title,
+        compact_transcript, default_fold, drag_text_width, pinned_title_index, slash_candidates,
+        startup_session_path, streamed_result_body, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions};
@@ -6956,14 +7122,14 @@ mod tests {
         );
         assert_eq!(
             default_fold(&Element::new(ElementKind::System, None, "rules")),
-            FoldState::Half
+            FoldState::Collapsed
         );
         let read = Element::new(
             ElementKind::ToolResult,
             None,
             "read src/main.rs, 10 lines\nbody",
         );
-        assert_eq!(default_fold(&read), FoldState::Half);
+        assert_eq!(default_fold(&read), FoldState::Collapsed);
         let terminal = Element::new(ElementKind::ToolCall, None, "terminal cargo test\n{}");
         assert_eq!(default_fold(&terminal), FoldState::Expanded);
         let failed = Element::new(
@@ -6972,6 +7138,24 @@ mod tests {
             "read src/main.rs, FAILED\nerror",
         );
         assert_eq!(default_fold(&failed), FoldState::Expanded);
+    }
+
+    #[test]
+    fn resizes_the_text_column_symmetrically_and_clamps() {
+        let left = ResizeDrag {
+            side: ResizeSide::Left,
+            start_x: 100.,
+            start_percent: 100.,
+        };
+        assert!((drag_text_width(left, 150., 1000.) - 90.).abs() < 1e-3);
+        assert!((drag_text_width(left, 0., 1000.) - 100.).abs() < 1e-3);
+        let right = ResizeDrag {
+            side: ResizeSide::Right,
+            start_x: 900.,
+            start_percent: 80.,
+        };
+        assert!((drag_text_width(right, 850., 1000.) - 70.).abs() < 1e-3);
+        assert!((drag_text_width(right, 0., 1000.) - 30.).abs() < 1e-3);
     }
 
     #[test]

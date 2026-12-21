@@ -1,4 +1,4 @@
-//! Window size, interface scale and the last opened session stored in the config directory.
+//! Window size, interface scale, text column width and the last opened session stored in the config directory.
 
 use std::fs;
 use std::io;
@@ -24,8 +24,14 @@ pub const ZOOM_DEFAULT: f32 = 1.;
 pub const ZOOM_MIN: f32 = 0.5;
 /// Largest accepted interface scale.
 pub const ZOOM_MAX: f32 = 3.;
+/// Default text column width as a percentage of the window width.
+pub const TEXT_WIDTH_DEFAULT: f32 = 100.;
+/// Smallest accepted text column width percentage.
+pub const TEXT_WIDTH_MIN: f32 = 30.;
+/// Largest accepted text column width percentage.
+pub const TEXT_WIDTH_MAX: f32 = 100.;
 
-/// Last window size, interface scale and opened session persisted across restarts.
+/// Last window size, interface scale, text column width and opened session persisted across restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -35,6 +41,8 @@ pub struct UiState {
     pub height: f32,
     /// Interface scale factor.
     pub zoom: f32,
+    /// Text column width as a percentage of the window width.
+    pub text_width_percent: f32,
     /// Session file the window showed last.
     pub last_session: Option<PathBuf>,
 }
@@ -45,6 +53,7 @@ impl Default for UiState {
             width: WINDOW_DEFAULT_WIDTH,
             height: WINDOW_DEFAULT_HEIGHT,
             zoom: ZOOM_DEFAULT,
+            text_width_percent: TEXT_WIDTH_DEFAULT,
             last_session: None,
         }
     }
@@ -58,6 +67,8 @@ impl UiState {
             width: finite_positive(self.width, WINDOW_DEFAULT_WIDTH).max(WINDOW_MIN_WIDTH),
             height: finite_positive(self.height, WINDOW_DEFAULT_HEIGHT).max(WINDOW_MIN_HEIGHT),
             zoom: finite_positive(self.zoom, ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
+            text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
+                .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
             // An empty path carries no session, and keeping it would make the file
             // round-trip to a value the frontend has to filter again.
             last_session: self
@@ -74,7 +85,7 @@ pub fn ui_state_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(UI_STATE_FILE))
 }
 
-/// Loads the persisted window size, zoom and last opened session.
+/// Loads the persisted window size, zoom, text column width and last opened session.
 ///
 /// A missing config directory or file yields the default state.
 ///
@@ -89,7 +100,7 @@ pub fn load_ui_state() -> Result<UiState, String> {
     load_ui_state_at(&path)
 }
 
-/// Saves the window size, zoom and last opened session.
+/// Saves the window size, zoom, text column width and last opened session.
 ///
 /// # Errors
 ///
@@ -155,6 +166,7 @@ mod tests {
             width: 1280.,
             height: 720.,
             zoom: 1.25,
+            text_width_percent: 72.,
             last_session: Some(PathBuf::from("sessions").join("sample.md")),
         };
         save_ui_state_at(&path, &state).expect("saves state");
@@ -182,6 +194,7 @@ mod tests {
                 width: 900.,
                 height: 600.,
                 zoom: 1.,
+                text_width_percent: 100.,
                 last_session: None,
             }
         );
@@ -193,6 +206,7 @@ mod tests {
             width: f32::NAN,
             height: 0.,
             zoom: 99.,
+            text_width_percent: 200.,
             last_session: Some(PathBuf::new()),
         }
         .normalized();
@@ -202,6 +216,7 @@ mod tests {
                 width: 400.,
                 height: 400.,
                 zoom: 3.,
+                text_width_percent: 100.,
                 last_session: None,
             }
         );
@@ -209,6 +224,7 @@ mod tests {
             width: 100.,
             height: 100.,
             zoom: -1.,
+            text_width_percent: 10.,
             last_session: None,
         }
         .normalized();
@@ -218,6 +234,7 @@ mod tests {
                 width: 360.,
                 height: 320.,
                 zoom: 1.,
+                text_width_percent: 30.,
                 last_session: None,
             }
         );
