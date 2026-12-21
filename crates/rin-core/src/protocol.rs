@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -51,7 +51,7 @@ pub enum Opcode {
     Reindex = 13,
     /// Client plain completion request without tools.
     Complete = 14,
-    /// Server incremental tool output.
+    /// Server rendered tool output snapshot.
     ToolOutput = 15,
 }
 
@@ -212,24 +212,12 @@ pub struct ToolResultEvent {
     pub output: String,
 }
 
-/// Which output stream a running tool chunk came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputStream {
-    /// Standard output.
-    Stdout,
-    /// Standard error.
-    Stderr,
-}
-
-/// Incremental output from a running tool.
+/// Rendered output snapshot from a running tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutputEvent {
     /// Stream identifier.
     pub stream_id: u32,
-    /// Which output stream produced the chunk.
-    pub stream: OutputStream,
-    /// Text chunk.
+    /// Rendered screen text replacing any previous snapshot.
     pub text: String,
 }
 
@@ -314,7 +302,7 @@ pub enum Message {
     ToolCall(ToolCallEvent),
     /// Server tool result element.
     ToolResult(ToolResultEvent),
-    /// Server incremental tool output.
+    /// Server rendered tool output snapshot.
     ToolOutput(ToolOutputEvent),
     /// Server blocking question element.
     Question(QuestionEvent),
@@ -546,9 +534,9 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
-        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, OutputStream,
-        PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop,
-        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
+        QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
+        ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::document::{InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole};
@@ -618,7 +606,6 @@ mod tests {
         }));
         round_trip(&Message::ToolOutput(ToolOutputEvent {
             stream_id: 7,
-            stream: OutputStream::Stderr,
             text: "warning".to_string(),
         }));
         round_trip(&Message::Question(QuestionEvent {

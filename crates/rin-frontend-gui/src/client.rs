@@ -4,9 +4,7 @@ use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rin_core::{
-    DeltaKind, Hello, Message, OutputStream, PROTOCOL_VERSION, read_message, write_message,
-};
+use rin_core::{DeltaKind, Hello, Message, PROTOCOL_VERSION, read_message, write_message};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,12 +32,8 @@ pub enum BackendEvent {
         summary: String,
         output: String,
     },
-    /// Incremental output from a running tool.
-    ToolOutput {
-        stream_id: u32,
-        stream: OutputStream,
-        text: String,
-    },
+    /// Rendered output snapshot from a running tool.
+    ToolOutput { stream_id: u32, text: String },
     /// Blocking question element.
     Question { stream_id: u32, body: String },
     /// Input queue replacement.
@@ -172,7 +166,6 @@ pub fn spawn_reader(
                 Ok(Some(Message::ToolOutput(output))) if output.stream_id == stream_id => (
                     BackendEvent::ToolOutput {
                         stream_id,
-                        stream: output.stream,
                         text: output.text,
                     },
                     false,
