@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - Reopen the last opened session on startup
 - Add edit_file for partial file edits
+- Add a scrollbar to the context timeline
 
 ### Fixed
 
