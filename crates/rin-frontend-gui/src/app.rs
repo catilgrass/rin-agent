@@ -35,8 +35,8 @@ use rin_core::{
     ZOOM_MAX, ZOOM_MIN, add_pinned_directory, build_chat_messages, build_opening,
     build_project_opening, delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
-    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead,
-    truncate_tool_result, write_message,
+    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, tool_result_body,
+    write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -2371,7 +2371,7 @@ impl RinView {
             };
             result.output.clear();
             result.output.push_str(text);
-            streamed_result_body(&result.summary, &result.output)
+            tool_result_body(&result.summary, &result.output)
         };
         self.replace_context_body(index, body);
         self.finish_live_update(cx);
@@ -2390,12 +2390,7 @@ impl RinView {
             return;
         }
         let round = self.live.as_ref().map(|live| live.round);
-        let body = if output.trim().is_empty() {
-            summary.to_string()
-        } else {
-            format!("{summary}\n{}", output.trim_end())
-        };
-        let body = truncate_tool_result(&body);
+        let body = tool_result_body(summary, output);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
             live.assistant_index = None;
@@ -2580,7 +2575,7 @@ impl RinView {
                 .and_then(|live| live.streamed_result.take());
             if let Some(result) = streamed {
                 let summary = result.summary.replacen(", running", ", interrupted", 1);
-                let body = streamed_result_body(&summary, &result.output);
+                let body = tool_result_body(&summary, &result.output);
                 self.replace_context_body(result.index, body);
             }
             self.live = None;
@@ -6731,6 +6726,8 @@ fn skill_context_body(skill: &Skill, content: &str) -> String {
         skill.path.display(),
         content.trim()
     )
+    .trim()
+    .to_string()
 }
 
 fn queue_content(text: &str) -> InputContent {
@@ -6859,15 +6856,6 @@ const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
         ElementKind::Thinking => content::PreviewEnd::Tail,
         _ => content::PreviewEnd::Head,
     }
-}
-
-fn streamed_result_body(summary: &str, output: &str) -> String {
-    let mut body = String::from(summary);
-    if !output.is_empty() {
-        body.push('\n');
-        body.push_str(output);
-    }
-    truncate_tool_result(&body)
 }
 
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
@@ -7160,10 +7148,10 @@ mod tests {
     use super::{
         FoldState, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title,
         compact_transcript, default_fold, drag_text_width, near_handle, pinned_title_index,
-        slash_candidates, startup_session_path, streamed_result_body, zoom_after,
+        slash_candidates, startup_session_path, zoom_after,
     };
     use gpui::px;
-    use rin_core::{Element, ElementKind, Session, Skill, list_sessions};
+    use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
     use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -7342,15 +7330,15 @@ mod tests {
     #[test]
     fn builds_streamed_terminal_bodies_like_final_output() {
         assert_eq!(
-            streamed_result_body("terminal ls, running", "out\nwarn\n"),
-            "terminal ls, running\nout\nwarn\n"
+            tool_result_body("terminal ls, running", "out\nwarn\n"),
+            "terminal ls, running\nout\nwarn"
         );
         assert_eq!(
-            streamed_result_body("terminal ls, running", ""),
+            tool_result_body("terminal ls, running", ""),
             "terminal ls, running"
         );
         assert_eq!(
-            streamed_result_body("terminal ls, running", "out"),
+            tool_result_body("terminal ls, running", "out"),
             "terminal ls, running\nout"
         );
     }

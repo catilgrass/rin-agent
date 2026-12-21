@@ -85,6 +85,24 @@ pub const TOOL_RESULT_MAX_CHARS: usize = 4_000;
 /// Marker appended when a tool result body is cut at the context limit.
 pub const TOOL_RESULT_TRUNCATED: &str = "[tool output truncated]";
 
+/// Builds the canonical tool result body used by stored elements and live messages.
+///
+/// The summary stays on the first line, trailing output whitespace is dropped,
+/// and the result is truncated to the context limit. Live requests and history
+/// rebuilt from session elements therefore share identical bytes, which keeps
+/// provider prefix caches reusable.
+#[must_use]
+pub fn tool_result_body(summary: &str, output: &str) -> String {
+    let summary = summary.trim();
+    let output = output.trim_end();
+    let mut body = String::from(summary);
+    if !output.is_empty() {
+        body.push('\n');
+        body.push_str(output);
+    }
+    truncate_tool_result(&body)
+}
+
 /// Truncates a tool result body to the context limit.
 ///
 /// The marker is appended on its own line and counts toward the limit, so the
@@ -639,6 +657,18 @@ First one.
 
         let short = "read, 1 line\nbody";
         assert_eq!(super::truncate_tool_result(short), short);
+    }
+
+    #[test]
+    fn builds_canonical_tool_result_bodies() {
+        assert_eq!(
+            super::tool_result_body("read a.rs, 1 line", "body\n"),
+            "read a.rs, 1 line\nbody"
+        );
+        assert_eq!(
+            super::tool_result_body(" read a.rs, 0 lines ", "  \n"),
+            "read a.rs, 0 lines"
+        );
     }
 
     #[test]

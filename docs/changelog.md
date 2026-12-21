@@ -27,3 +27,4 @@ All notable changes to this project will be documented in this file.
 - Keep tool calls and results in context with long outputs truncated
 - Pass reasoning_content back to thinking-mode providers
 - Estimate context usage against a one million token window
+- Preserve request prefixes so provider context caching can hit

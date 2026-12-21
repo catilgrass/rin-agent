@@ -50,6 +50,55 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
 }
 
+/// Formats tool call arguments exactly as stored and replayed.
+///
+/// Valid JSON is pretty-printed with sorted object keys; invalid JSON keeps
+/// its trimmed text. Live streamed calls and history rebuilt from session
+/// elements pass through this function, so their bytes stay identical across
+/// requests.
+#[must_use]
+pub fn canonical_tool_arguments(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw).map_or_else(
+        |_| raw.trim().to_string(),
+        |value| {
+            let value = sort_json_keys(value);
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| raw.trim().to_string())
+        },
+    )
+}
+
+fn sort_json_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map
+                .into_iter()
+                .map(|(key, value)| (key, sort_json_keys(value)))
+                .collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut sorted = serde_json::Map::new();
+            for (key, value) in entries {
+                sorted.insert(key, value);
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(array) => {
+            serde_json::Value::Array(array.into_iter().map(sort_json_keys).collect())
+        }
+        other => other,
+    }
+}
+
+/// Returns assistant text as sent to the model.
+///
+/// The hidden tail after the first `;;` reply breakpoint is cut and the result
+/// is trimmed. Live streamed rounds and history rebuilt from session elements
+/// use this function so prefix bytes stay identical.
+#[must_use]
+pub fn visible_assistant_text(text: &str) -> &str {
+    let text = text.split_once(";;").map_or(text, |(before, _)| before);
+    text.trim()
+}
+
 /// Converts context elements to chat messages for the model.
 ///
 /// Empty bodies are skipped. Element order is preserved. Thinking elements
@@ -59,12 +108,14 @@ pub struct ChatMessage {
 /// tail stays out of the next request. Consecutive tool calls and results
 /// become one assistant `tool_calls` message followed by tool result
 /// messages; missing results are filled with an interruption marker and long
-/// results are truncated to the context limit.
+/// results are truncated to the context limit. Tool calls receive sequential
+/// identifiers in history order.
 #[must_use]
 pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     let mut reasoning = String::new();
     let mut open_assistant = None;
+    let mut next_call_id = 0_usize;
     let mut index = 0_usize;
     while index < session.elements.len() {
         let element = &session.elements[index];
@@ -79,15 +130,11 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                 }
             }
             ElementKind::Assistant | ElementKind::Question => {
-                let body = if element.kind == ElementKind::Assistant {
-                    element
-                        .body
-                        .split_once(";;")
-                        .map_or(element.body.as_str(), |(before, _)| before)
+                let text = if element.kind == ElementKind::Assistant {
+                    visible_assistant_text(&element.body)
                 } else {
-                    element.body.as_str()
+                    element.body.trim()
                 };
-                let text = body.trim();
                 let reasoning_content = take_reasoning(&mut reasoning);
                 if !text.is_empty() || reasoning_content.is_some() {
                     messages.push(ChatMessage {
@@ -98,6 +145,8 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                         tool_call_id: None,
                     });
                     open_assistant = Some(messages.len() - 1);
+                } else {
+                    open_assistant = None;
                 }
             }
             ElementKind::User | ElementKind::Answer => {
@@ -136,10 +185,10 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                         .count();
                 emit_tool_group(
                     &session.elements[index..end],
-                    index,
                     &mut messages,
                     &mut reasoning,
                     &mut open_assistant,
+                    &mut next_call_id,
                 );
                 index = end;
                 continue;
@@ -153,14 +202,14 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
 
 fn emit_tool_group(
     elements: &[Element],
-    start: usize,
     messages: &mut Vec<ChatMessage>,
     reasoning: &mut String,
     open_assistant: &mut Option<usize>,
+    next_call_id: &mut usize,
 ) {
     let mut calls: Vec<ChatToolCall> = Vec::new();
     let mut results: Vec<Option<String>> = Vec::new();
-    for (offset, element) in elements.iter().enumerate() {
+    for element in elements {
         match element.kind {
             ElementKind::ToolCall => {
                 let (summary, arguments) = split_tool_body(&element.body);
@@ -168,16 +217,12 @@ fn emit_tool_group(
                 if name.is_empty() {
                     continue;
                 }
-                let arguments = arguments.trim();
                 calls.push(ChatToolCall {
-                    id: format!("call_{}", start + offset),
+                    id: format!("call_{}", *next_call_id),
                     name: name.to_string(),
-                    arguments: if arguments.is_empty() {
-                        "{}".to_string()
-                    } else {
-                        arguments.to_string()
-                    },
+                    arguments: canonical_tool_arguments(arguments),
                 });
+                *next_call_id += 1;
                 results.push(None);
             }
             ElementKind::ToolResult => {
@@ -272,7 +317,10 @@ fn flush_reasoning(messages: &mut Vec<ChatMessage>, reasoning: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatMessage, ChatRole, ChatToolCall, build_chat_messages};
+    use super::{
+        ChatMessage, ChatRole, ChatToolCall, build_chat_messages, canonical_tool_arguments,
+        visible_assistant_text,
+    };
     use crate::document::{ElementKind, Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED};
 
     fn plain(role: ChatRole, text: &str, reasoning: Option<&str>) -> ChatMessage {
@@ -326,14 +374,14 @@ mod tests {
         assert_eq!(
             messages[1].tool_calls,
             vec![ChatToolCall {
-                id: "call_3".to_string(),
+                id: "call_0".to_string(),
                 name: "read_file".to_string(),
                 arguments: "{\n  \"path\": \"src/main.rs\"\n}".to_string(),
             }]
         );
         assert_eq!(messages[2].role, ChatRole::Tool);
         assert_eq!(messages[2].text, "read src/main.rs, 1 line\nbody");
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_3"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_0"));
         assert_eq!(messages[3], plain(ChatRole::Assistant, "Done", None));
     }
 
@@ -356,13 +404,13 @@ mod tests {
                 .iter()
                 .map(|call| call.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["call_2", "call_4"]
+            vec!["call_0", "call_1"]
         );
         assert_eq!(messages[2].role, ChatRole::Tool);
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_0"));
         assert_eq!(messages[2].text, "read a.rs, 1 line\nA");
         assert_eq!(messages[3].role, ChatRole::Tool);
-        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_4"));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
         assert!(messages[3].text.contains("[tool result missing]"));
         assert_eq!(messages[4], plain(ChatRole::User, "Next", None));
     }
@@ -381,6 +429,44 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(messages[1].text.ends_with(TOOL_RESULT_TRUNCATED));
         assert_eq!(messages[1].text.chars().count(), TOOL_RESULT_MAX_CHARS);
+    }
+
+    #[test]
+    fn canonicalizes_tool_arguments_and_visible_assistant_text() {
+        let pretty = "{\n  \"a\": 2,\n  \"b\": 1\n}";
+        assert_eq!(canonical_tool_arguments(" {\"b\":1,\"a\":2} "), pretty);
+        assert_eq!(canonical_tool_arguments(pretty), pretty);
+        assert_eq!(canonical_tool_arguments(" not json "), "not json");
+        assert_eq!(
+            visible_assistant_text("  visible section  ;;hidden"),
+            "visible section"
+        );
+        assert_eq!(visible_assistant_text("  plain "), "plain");
+    }
+
+    #[test]
+    fn requests_append_extend_across_tool_turns() {
+        let mut session = Session::default();
+        session.push(ElementKind::System, None, "Rules");
+        session.push(ElementKind::User, Some(1), "Hi");
+        let first = build_chat_messages(&session);
+
+        session.push(ElementKind::Thinking, Some(1), "Plan");
+        session.push(ElementKind::Assistant, Some(1), "Checking");
+        session.push(ElementKind::ToolCall, Some(1), "read_file src/main.rs\n{}");
+        session.push(
+            ElementKind::ToolResult,
+            Some(1),
+            "read src/main.rs, 1 line\nbody",
+        );
+        session.push(ElementKind::Assistant, Some(1), "Done");
+        let second = build_chat_messages(&session);
+        assert_eq!(&second[..first.len()], first.as_slice());
+
+        session.push(ElementKind::User, Some(2), "Next");
+        let third = build_chat_messages(&session);
+        assert_eq!(&third[..second.len()], second.as_slice());
+        assert_eq!(build_chat_messages(&session), third);
     }
 
     #[test]

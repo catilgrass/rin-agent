@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rin_core::{ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, home_dir, mcp};
+use rin_core::{
+    ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, canonical_tool_arguments,
+    home_dir, mcp, tool_result_body, visible_assistant_text,
+};
 use serde_json::Value;
 
 use crate::index;
@@ -14,10 +17,6 @@ use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
 const MAX_STREAM_ROUNDS: usize = 64;
-/// Longest combined tool output kept in provider message history.
-const TOOL_HISTORY_OUTPUT_BUDGET: usize = 32 * 1024;
-/// Marker replacing tool output elided from older rounds.
-const ELIDED_TOOL_OUTPUT: &str = "[tool output omitted]";
 /// User message sent when the provider stops at its length limit.
 const CONTINUE_PROMPT: &str = "Continue exactly where you stopped. Do not repeat earlier content.";
 
@@ -189,10 +188,11 @@ pub fn run(
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
     index::ensure_started(&request.projects);
-    let mut messages = provider_messages(&request.messages);
-    if let Some(note) = tools::workspace_note(&request.projects) {
-        messages.push(ProviderMessage::system(&note));
-    }
+    let mut messages = with_workspace_note(provider_messages(&request.messages), &request.projects);
+    let mut next_call_id = messages
+        .iter()
+        .map(|message| message.tool_calls.len())
+        .sum::<usize>();
     let bindings = mcp::bindings(&request.projects, home_dir().as_deref());
     let specs = tools::definitions(request.permission, &bindings);
     let mut queue = request.queue.clone();
@@ -203,7 +203,7 @@ pub fn run(
         mcp: &bindings,
         queue: &mut queue,
     };
-    for round in 0..MAX_STREAM_ROUNDS {
+    for _ in 0..MAX_STREAM_ROUNDS {
         if control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
@@ -222,7 +222,9 @@ pub fn run(
         if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
-        let reasoning = (!reasoning_content.is_empty()).then_some(reasoning_content.as_str());
+        let assistant_text = visible_assistant_text(&assistant_text).to_string();
+        let reasoning_text = reasoning_content.trim();
+        let reasoning = (!reasoning_text.is_empty()).then_some(reasoning_text);
         if matches!(outcome, Outcome::Length) {
             if !assistant_text.is_empty() || reasoning.is_some() {
                 messages.push(ProviderMessage::assistant_with_reasoning(
@@ -233,7 +235,10 @@ pub fn run(
             messages.push(ProviderMessage::user(CONTINUE_PROMPT));
             continue;
         }
-        let ordered = collect_calls(calls, round);
+        let mut ordered = collect_calls(calls, &mut next_call_id);
+        for call in &mut ordered {
+            call.arguments = canonical_tool_arguments(&call.arguments);
+        }
         if ordered.is_empty() {
             return Ok(RunOutcome::Done);
         }
@@ -254,19 +259,18 @@ pub fn run(
             let outcome = execute_call(call, &mut ctx, emitter, control)?;
             messages.push(ProviderMessage::tool(
                 &call.id,
-                &format!("{}\n{}", outcome.summary, outcome.output),
+                &tool_result_body(&outcome.summary, &outcome.output),
             ));
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);
             }
         }
-        trim_tool_outputs(&mut messages, TOOL_HISTORY_OUTPUT_BUDGET);
     }
     Err(format!("stream exceeded {MAX_STREAM_ROUNDS} rounds"))
 }
 
 fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
-    let mut provider = messages
+    messages
         .iter()
         .map(|message| match message.role {
             ChatRole::System => ProviderMessage::system(&message.text),
@@ -287,7 +291,7 @@ fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
                             .map(|call| ProviderToolCall {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
-                                arguments: call.arguments.clone(),
+                                arguments: canonical_tool_arguments(&call.arguments),
                             })
                             .collect(),
                     )
@@ -298,9 +302,20 @@ fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
                 &message.text,
             ),
         })
-        .collect::<Vec<_>>();
-    trim_tool_outputs(&mut provider, TOOL_HISTORY_OUTPUT_BUDGET);
-    provider
+        .collect()
+}
+
+fn with_workspace_note(
+    mut messages: Vec<ProviderMessage>,
+    projects: &[String],
+) -> Vec<ProviderMessage> {
+    if let Some(note) = tools::workspace_note(projects) {
+        // Request-time context belongs at the start so every turn shares the
+        // same prefix; appending it after history moves it each turn and
+        // breaks provider prefix caching.
+        messages.insert(0, ProviderMessage::system(&note));
+    }
+    messages
 }
 
 struct RoundResult {
@@ -371,40 +386,18 @@ fn stream_round(
     })
 }
 
-fn trim_tool_outputs(messages: &mut [ProviderMessage], budget: usize) {
-    let mut remaining = budget;
-    for message in messages.iter_mut().rev() {
-        if message.tool_call_id.is_none() {
-            continue;
-        }
-        let Some(content) = message.content.as_mut() else {
-            continue;
-        };
-        if content.ends_with(ELIDED_TOOL_OUTPUT) {
-            remaining = remaining.saturating_sub(content.len());
-            continue;
-        }
-        if content.len() <= remaining {
-            remaining -= content.len();
-            continue;
-        }
-        let summary = content.lines().next().unwrap_or_default().trim();
-        *content = format!("{summary}\n{ELIDED_TOOL_OUTPUT}");
-        remaining = remaining.saturating_sub(content.len());
-    }
-}
-
-fn collect_calls(calls: BTreeMap<usize, ProviderToolCall>, round: usize) -> Vec<ProviderToolCall> {
+fn collect_calls(
+    calls: BTreeMap<usize, ProviderToolCall>,
+    next_id: &mut usize,
+) -> Vec<ProviderToolCall> {
     calls
         .into_values()
-        .enumerate()
-        .map(|(offset, mut call)| {
-            if call.id.is_empty() {
-                call.id = format!("call_{round}_{offset}");
-            }
+        .filter(|call| !call.name.is_empty())
+        .map(|mut call| {
+            call.id = format!("call_{}", *next_id);
+            *next_id += 1;
             call
         })
-        .filter(|call| !call.name.is_empty())
         .collect()
 }
 
@@ -419,9 +412,7 @@ fn execute_call(
     match parsed {
         Ok(args) => {
             let summary = tools::call_summary(&call.name, &args);
-            let pretty =
-                serde_json::to_string_pretty(&args).unwrap_or_else(|_| call.arguments.clone());
-            emitter.tool_call(&call.name, &summary, &pretty)?;
+            emitter.tool_call(&call.name, &summary, &call.arguments)?;
             let outcome = tools::execute(&call.name, &args, ctx, emitter, control)?;
             emitter.tool_result(&call.name, outcome.ok, &outcome.summary, &outcome.output)?;
             Ok(outcome)
@@ -440,29 +431,57 @@ fn execute_call(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ELIDED_TOOL_OUTPUT, TOOL_HISTORY_OUTPUT_BUDGET, provider_messages, trim_tool_outputs,
-    };
-    use crate::provider::ProviderMessage;
+    use super::{collect_calls, provider_messages, with_workspace_note};
+    use crate::provider::{ProviderMessage, ProviderToolCall};
     use rin_core::{ChatMessage, ChatRole, ChatToolCall};
+    use std::collections::BTreeMap;
 
     #[test]
-    fn keeps_recent_tool_outputs_and_elides_older_ones() {
-        let mut messages = vec![
-            ProviderMessage::user("question"),
-            ProviderMessage::tool("call_1", "read a, 1 line\nfirst output"),
-            ProviderMessage::tool("call_2", "read b, 1 line\nsecond output"),
-            ProviderMessage::assistant("answer"),
-        ];
-        let budget = 32;
-        trim_tool_outputs(&mut messages, budget);
+    fn assigns_sequential_tool_call_ids() {
+        let mut calls = BTreeMap::new();
+        calls.insert(
+            0,
+            ProviderToolCall {
+                id: "provider_0".to_string(),
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        );
+        calls.insert(
+            1,
+            ProviderToolCall {
+                id: "provider_1".to_string(),
+                name: "terminal".to_string(),
+                arguments: "{}".to_string(),
+            },
+        );
+        let mut next_id = 3;
+        let ordered = collect_calls(calls, &mut next_id);
+        assert_eq!(ordered[0].id, "call_3");
+        assert_eq!(ordered[1].id, "call_4");
+        assert_eq!(next_id, 5);
+    }
 
-        let first = messages[1].content.as_deref().unwrap_or_default();
-        let second = messages[2].content.as_deref().unwrap_or_default();
-        assert_eq!(second, "read b, 1 line\nsecond output");
-        assert_eq!(first, format!("read a, 1 line\n{ELIDED_TOOL_OUTPUT}"));
-        assert_eq!(messages[0].content.as_deref(), Some("question"));
-        assert_eq!(messages[3].content.as_deref(), Some("answer"));
+    #[test]
+    fn places_workspace_note_before_existing_messages() {
+        let messages = with_workspace_note(
+            vec![
+                ProviderMessage::system("rules"),
+                ProviderMessage::user("hello"),
+            ],
+            &["D:\\rin".to_string()],
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "system");
+        assert!(
+            messages[0]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Workspace context")
+        );
+        assert_eq!(messages[1].content.as_deref(), Some("rules"));
+        assert_eq!(messages[2].content.as_deref(), Some("hello"));
     }
 
     #[test]
@@ -488,7 +507,7 @@ mod tests {
                 tool_calls: vec![ChatToolCall {
                     id: "call_1".to_string(),
                     name: "read_file".to_string(),
-                    arguments: "{}".to_string(),
+                    arguments: "{\"b\":1,\"a\":2}".to_string(),
                 }],
                 tool_call_id: None,
             },
@@ -503,51 +522,13 @@ mod tests {
         assert_eq!(messages[0].role, "assistant");
         assert_eq!(messages[0].tool_calls.len(), 1);
         assert_eq!(messages[0].tool_calls[0].id, "call_1");
+        assert_eq!(
+            messages[0].tool_calls[0].arguments,
+            "{\n  \"a\": 2,\n  \"b\": 1\n}"
+        );
         assert_eq!(messages[0].reasoning_content.as_deref(), Some("plan"));
         assert_eq!(messages[1].role, "tool");
         assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_1"));
         assert_eq!(messages[1].content.as_deref(), Some("file body"));
-    }
-
-    #[test]
-    fn trims_tool_outputs_when_converting_chat_messages() {
-        let long = format!(
-            "read a, 1 line\n{}",
-            "a".repeat(TOOL_HISTORY_OUTPUT_BUDGET * 2)
-        );
-        let messages = provider_messages(&[
-            ChatMessage {
-                role: ChatRole::Tool,
-                text: long,
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: Some("call_1".to_string()),
-            },
-            ChatMessage {
-                role: ChatRole::Tool,
-                text: "newest".to_string(),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: Some("call_2".to_string()),
-            },
-        ]);
-        assert_eq!(
-            messages[0].content.as_deref(),
-            Some(format!("read a, 1 line\n{ELIDED_TOOL_OUTPUT}").as_str())
-        );
-        assert_eq!(messages[1].content.as_deref(), Some("newest"));
-    }
-
-    #[test]
-    fn keeps_tool_outputs_that_fit_the_budget() {
-        let mut messages = vec![ProviderMessage::tool(
-            "call_1",
-            "read a, 1 line\nfirst output",
-        )];
-        trim_tool_outputs(&mut messages, TOOL_HISTORY_OUTPUT_BUDGET);
-        assert_eq!(
-            messages[0].content.as_deref(),
-            Some("read a, 1 line\nfirst output")
-        );
     }
 }

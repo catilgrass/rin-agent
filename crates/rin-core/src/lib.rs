@@ -26,7 +26,7 @@ pub use directories::{
 };
 pub use document::{
     DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
-    TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, truncate_tool_result,
+    TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{McpBinding, McpServer, McpTool};
@@ -39,7 +39,10 @@ pub use protocol::{
     ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
-pub use request::{ChatMessage, ChatRole, ChatToolCall, build_chat_messages};
+pub use request::{
+    ChatMessage, ChatRole, ChatToolCall, build_chat_messages, canonical_tool_arguments,
+    visible_assistant_text,
+};
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,
     new_session_path, rename_session,
