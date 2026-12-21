@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use rin_core::{DsmlEvent, DsmlFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,6 +15,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest silence tolerated while waiting for response headers or the next stream chunk.
 /// The `reqwest` default of 30 seconds cuts off reasoning models that pause before output.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+/// Base index for DSML recovered calls so they never merge with native tool call deltas.
+const DSML_TOOL_INDEX_BASE: usize = 1_000_000;
 const ERROR_SNIPPET_CHARS: usize = 300;
 
 /// One assistant tool call in provider history.
@@ -180,7 +183,7 @@ fn stream_completion_with_config(
         let text = response.text().unwrap_or_default();
         return Err(http_error(status, &text));
     }
-    read_stream(BufReader::new(response), cancel, emit)
+    read_stream(BufReader::new(response), !tools.is_empty(), cancel, emit)
 }
 
 fn build_body<'a>(
@@ -236,10 +239,14 @@ fn build_body<'a>(
 
 fn read_stream(
     reader: impl BufRead,
+    parse_tool_calls: bool,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
     let mut finish_reason = None;
+    let mut content_filter = DsmlFilter::new(parse_tool_calls);
+    let mut thinking_filter = DsmlFilter::new(false);
+    let mut dsml_calls = 0_usize;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
@@ -275,13 +282,13 @@ fn read_stream(
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Outcome::Stopped);
                 }
-                emit(StreamEvent::Thinking(text))?;
+                emit_dsml(thinking_filter.push(&text), true, &mut dsml_calls, emit)?;
             }
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Outcome::Stopped);
                 }
-                emit(StreamEvent::Text(text))?;
+                emit_dsml(content_filter.push(&text), false, &mut dsml_calls, emit)?;
             }
             for call in delta.tool_calls {
                 if cancel.load(Ordering::Relaxed) {
@@ -299,11 +306,40 @@ fn read_stream(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Stopped);
     }
+    emit_dsml(thinking_filter.finish(), true, &mut dsml_calls, emit)?;
+    emit_dsml(content_filter.finish(), false, &mut dsml_calls, emit)?;
     if finish_reason.as_deref() == Some("length") {
         Ok(Outcome::Length)
     } else {
         Ok(Outcome::Done)
     }
+}
+
+fn emit_dsml(
+    events: Vec<DsmlEvent>,
+    thinking: bool,
+    dsml_calls: &mut usize,
+    emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
+) -> Result<(), String> {
+    for event in events {
+        match event {
+            DsmlEvent::Text(text) => emit(if thinking {
+                StreamEvent::Thinking(text)
+            } else {
+                StreamEvent::Text(text)
+            })?,
+            DsmlEvent::ToolCall { name, arguments } => {
+                emit(StreamEvent::ToolCallDelta {
+                    index: DSML_TOOL_INDEX_BASE + *dsml_calls,
+                    id: None,
+                    name: Some(name),
+                    arguments: Some(arguments),
+                })?;
+                *dsml_calls += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sse_data(line: &str) -> Option<&str> {
@@ -461,14 +497,25 @@ mod tests {
         }
     }
 
-    fn collect(body: &str) -> (Result<Outcome, String>, Vec<String>) {
+    fn collect_with(body: &str, parse_tool_calls: bool) -> (Result<Outcome, String>, Vec<String>) {
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        let outcome = read_stream(Cursor::new(body), &cancel, &mut |event| {
+        let outcome = read_stream(Cursor::new(body), parse_tool_calls, &cancel, &mut |event| {
             events.push(label(event));
             Ok(())
         });
         (outcome, events)
+    }
+
+    fn collect(body: &str) -> (Result<Outcome, String>, Vec<String>) {
+        collect_with(body, true)
+    }
+
+    fn sse_content(text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": text}}]})
+        )
     }
 
     fn mock_http_server(body: &'static str) -> (String, thread::JoinHandle<String>) {
@@ -563,7 +610,7 @@ mod tests {
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n";
         let cancel = AtomicBool::new(true);
         let mut events = 0_usize;
-        let outcome = read_stream(Cursor::new(body), &cancel, &mut |_event| {
+        let outcome = read_stream(Cursor::new(body), true, &cancel, &mut |_event| {
             events += 1;
             Ok(())
         });
@@ -578,6 +625,57 @@ mod tests {
         assert_eq!(sse_data(""), None);
         assert_eq!(sse_data("data: {\"a\":1}"), Some("{\"a\":1}"));
         assert_eq!(sse_data("data:[DONE]"), Some("[DONE]"));
+    }
+
+    #[test]
+    fn recovers_dsml_tool_calls_from_streamed_content() {
+        let mut body = String::new();
+        body.push_str(&sse_content("Intro <｜DSML｜"));
+        body.push_str(&sse_content(
+            "tool_calls><｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"path\" string=\"true\">a.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        ));
+        body.push_str(&sse_content("\nOutro"));
+        body.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+        body.push_str("data: [DONE]\n\n");
+        let (outcome, events) = collect_with(&body, true);
+        assert!(matches!(outcome, Ok(Outcome::Done)));
+        let text: String = events
+            .iter()
+            .filter_map(|event| event.strip_prefix("text:"))
+            .collect();
+        assert!(text.contains("Intro"), "events: {events:?}");
+        assert!(text.contains("Outro"), "events: {events:?}");
+        assert!(!text.contains("DSML"), "events: {events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains("edit_file") && event.contains("a.rs")),
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn strips_dsml_from_completions_without_tools() {
+        let mut body = sse_content("Summary\n");
+        body.push_str(&sse_content(
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"terminal\"><｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        ));
+        body.push_str("data: [DONE]\n\n");
+        let (outcome, events) = collect_with(&body, false);
+        assert!(matches!(outcome, Ok(Outcome::Done)));
+        assert!(
+            !events.iter().any(|event| event.contains("DSML")),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| event.starts_with("tool:")),
+            "{events:?}"
+        );
+        let text: String = events
+            .iter()
+            .filter_map(|event| event.strip_prefix("text:"))
+            .collect();
+        assert_eq!(text.trim(), "Summary");
     }
 
     #[test]

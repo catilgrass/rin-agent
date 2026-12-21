@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod directories;
 pub mod document;
+pub mod dsml;
 pub mod mcp;
 pub mod opening;
 pub mod paths;
@@ -25,6 +26,7 @@ pub use directories::{
 pub use document::{
     DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
 };
+pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{McpBinding, McpServer, McpTool};
 pub use opening::{build_opening, build_project_opening};
 pub use paths::{config_dir, home_dir, sessions_dir};

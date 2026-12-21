@@ -28,7 +28,7 @@ use rin_core::{
     build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
     home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
     rename_session, save_pinned_directories, save_ui_state, sessions_dir, should_auto_send,
-    take_lead, write_message,
+    strip_dsml_markup, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -49,7 +49,7 @@ const TITLE_MAX_CHARS: usize = 48;
 /// Longest conversation excerpt sent with a title request.
 const TITLE_EXCERPT_CHARS: usize = 4000;
 /// System prompt used to compact a conversation into a handoff summary.
-const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words.";
+const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words. Do not call tools or output tool-call markup.";
 /// Longest transcript sent with one compaction request.
 const COMPACT_MAX_CHARS: usize = 160_000;
 /// Lines shown by a half-folded element preview.
@@ -2442,7 +2442,8 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let summary = stream.buffer.trim();
+        let cleaned = strip_dsml_markup(stream.buffer.trim());
+        let summary = cleaned.trim();
         if summary.is_empty() {
             self.show_error("Compaction returned an empty summary".to_string(), cx);
             return;
@@ -5805,6 +5806,7 @@ fn compact_transcript(session: &Session) -> String {
         } else {
             element.body.as_str()
         };
+        let body = strip_dsml_markup(body);
         let body = body.trim();
         if body.is_empty() {
             continue;
@@ -6037,11 +6039,11 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold,
-        pinned_title_index, startup_session_path, streamed_result_body, zoom_after,
+        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, compact_transcript,
+        default_fold, pinned_title_index, startup_session_path, streamed_result_body, zoom_after,
     };
     use gpui::px;
-    use rin_core::{Element, ElementKind, list_sessions};
+    use rin_core::{Element, ElementKind, Session, list_sessions};
     use std::fs;
     use tempfile::tempdir;
 
@@ -6073,6 +6075,22 @@ mod tests {
             startup_session_path(Some(root.path()), &tree, Some(&foreign)),
             Some(alpha)
         );
+    }
+
+    #[test]
+    fn strips_dsml_markup_from_compaction_transcript() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "hello");
+        session.push(
+            ElementKind::Assistant,
+            Some(1),
+            "Done\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"terminal\"><｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        );
+        let transcript = compact_transcript(&session);
+        assert!(transcript.contains("hello"));
+        assert!(transcript.contains("Done"));
+        assert!(!transcript.contains("DSML"), "transcript: {transcript}");
+        assert!(!transcript.contains("pwd"), "transcript: {transcript}");
     }
 
     #[test]
