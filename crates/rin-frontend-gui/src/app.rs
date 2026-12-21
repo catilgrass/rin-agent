@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
-    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Svg, Window, canvas, div,
-    prelude::FluentBuilder as _, px, relative, rgb, svg,
+    FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Svg, Window, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
 use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
@@ -22,9 +22,9 @@ use gpui_component::tooltip::Tooltip;
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, DeltaKind, Element, ElementKind, FrontMatter, InputLock,
     Message, Permission, Session, SessionFile, SessionNode, Stop, add_pinned_directory,
-    build_chat_messages, build_opening, has_segment, home_dir, is_ssh_directory, list_sessions,
-    load_pinned_directories, new_session_path, save_pinned_directories, sessions_dir, take_lead,
-    write_message,
+    build_chat_messages, build_opening, build_project_opening, delete_session, has_segment,
+    home_dir, is_ssh_directory, list_sessions, load_pinned_directories, new_session_path,
+    rename_session, save_pinned_directories, sessions_dir, take_lead, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -44,6 +44,12 @@ const ZOOM_MAX: f32 = 3.;
 const ZOOM_STEP: f32 = 1.1;
 /// Pixel scroll delta that counts as one wheel step before clamping.
 const ZOOM_WHEEL_PIXELS: f32 = 40.;
+/// System prompt sent to generate a title for an untitled session.
+const TITLE_SYSTEM_PROMPT: &str = "You name chat sessions. Reply with a short plain-text title of at most six words. No quotes, no trailing punctuation, no explanation.";
+/// Longest title kept from a model reply.
+const TITLE_MAX_CHARS: usize = 48;
+/// Longest conversation excerpt sent with a title request.
+const TITLE_EXCERPT_CHARS: usize = 4000;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -55,14 +61,6 @@ enum Overlay {
     Permissions,
     Usage,
     Sessions,
-    Settings,
-}
-
-/// Which edge a sheet attaches to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SheetSide {
-    Left,
-    Right,
 }
 
 /// What the inline editor is changing.
@@ -84,11 +82,13 @@ struct ElementEditor {
 enum SheetFormKind {
     NewSession,
     NewDirectory,
+    RenameSession,
 }
 
 /// Inline form in the sessions sheet for a session name or directory path.
 struct SheetForm {
     kind: SheetFormKind,
+    target: Option<PathBuf>,
     input: Entity<TextareaState>,
     error: Option<String>,
     _subscription: Subscription,
@@ -101,6 +101,7 @@ struct SheetSection {
     hint: Option<&'static str>,
     new_tip: &'static str,
     kind: SheetFormKind,
+    multi: bool,
 }
 
 /// Session state loaded when the view starts.
@@ -120,6 +121,53 @@ struct LiveStream {
     assistant_index: Option<usize>,
 }
 
+/// Active title-generation stream for a session still named `untitled`.
+struct TitleStream {
+    id: u32,
+    session: PathBuf,
+    buffer: String,
+    stop_stream: TcpStream,
+}
+
+/// Value dragged from a pinned directory row onto the context.
+#[derive(Clone)]
+struct DirectoryDrag {
+    path: String,
+}
+
+/// Floating chip shown while dragging a pinned directory.
+struct DirectoryDragPreview {
+    path: String,
+}
+
+impl Render for DirectoryDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let mono = theme::mono(cx);
+        div()
+            .id("drag-preview")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .font_family(mono)
+            .text_size(px(11.))
+            .text_color(rgb(theme::FG_STRONG))
+            .child(
+                icons::folder_simple()
+                    .size(px(12.))
+                    .text_color(tone(theme::FG, 0.6)),
+            )
+            .child(self.path.clone())
+    }
+}
+
 /// Permission modes listed in the permission popover, in display order.
 const PERMISSIONS: [Permission; 5] = [
     Permission::Chat,
@@ -129,11 +177,10 @@ const PERMISSIONS: [Permission; 5] = [
     Permission::Allow,
 ];
 
-/// Toggle states shown in the usage popover and the settings sheet.
+/// Toggle states shown in the usage popover.
 #[derive(Clone, Copy)]
 struct Settings {
     auto_compact: bool,
-    memory_enabled: bool,
 }
 
 /// Blueprint pixel lengths scaled by the current zoom factor.
@@ -171,12 +218,15 @@ fn startup_session() -> StartupSession {
     }
     if let Some(path) = first_session_path(&tree) {
         return match Session::load(&path) {
-            Ok(session) => StartupSession {
-                session,
-                path: Some(path),
-                tree,
-                error,
-            },
+            Ok(mut session) => {
+                ensure_loaded_opening(&mut session);
+                StartupSession {
+                    session,
+                    path: Some(path),
+                    tree,
+                    error,
+                }
+            }
             Err(load_error) => StartupSession {
                 session: Session::default(),
                 path: None,
@@ -254,7 +304,7 @@ fn first_session_path(nodes: &[SessionNode]) -> Option<PathBuf> {
 
 fn new_session_document(name: &str) -> Result<Session, String> {
     let home = home_dir();
-    let elements = build_opening(None, home.as_deref())
+    let elements = build_opening(&[], home.as_deref())
         .map_err(|error| format!("Cannot load opening context: {error}"))?;
     let mut session = Session::new(FrontMatter {
         desc: Some(name.to_string()),
@@ -266,18 +316,36 @@ fn new_session_document(name: &str) -> Result<Session, String> {
     Ok(session)
 }
 
+fn ensure_loaded_opening(session: &mut Session) {
+    if session
+        .elements
+        .iter()
+        .any(|element| matches!(element.kind, ElementKind::System | ElementKind::Skills))
+    {
+        return;
+    }
+    let home = home_dir();
+    match build_opening(&session.front.projects, home.as_deref()) {
+        Ok(elements) => session.elements = elements,
+        Err(error) => eprintln!("rin: cannot load opening context: {error}"),
+    }
+}
+
 pub struct RinView {
     session: Session,
     current_session: Option<PathBuf>,
     session_tree: Vec<SessionNode>,
     pinned_dirs: Vec<String>,
     sheet_form: Option<SheetForm>,
+    multi_select: bool,
+    checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
     editing: Option<ElementEditor>,
     memory: String,
     scroll: ScrollHandle,
     stick: bool,
     live: Option<LiveStream>,
+    title_stream: Option<TitleStream>,
     next_stream_id: u32,
     error: Option<String>,
     host: IpAddr,
@@ -290,6 +358,7 @@ pub struct RinView {
     collapsed_folders: BTreeSet<PathBuf>,
     expanded: BTreeSet<usize>,
     selected_options: BTreeSet<OptionKey>,
+    focus: FocusHandle,
     markdown: gpui_component::text::TextViewStyle,
     _subscriptions: Vec<Subscription>,
 }
@@ -332,6 +401,7 @@ impl RinView {
             ),
         };
         input.update(cx, |state, cx| state.focus(window, cx));
+        let focus = cx.focus_handle();
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
         // The first frame measures Markdown after the initial scroll request, so one follow-up
@@ -348,27 +418,28 @@ impl RinView {
             session_tree: startup.tree,
             pinned_dirs,
             sheet_form: None,
+            multi_select: false,
+            checked_sessions: BTreeSet::new(),
             input,
             editing: None,
             memory: sample::MEMORY.to_string(),
             scroll,
             stick: true,
             live: None,
+            title_stream: None,
             next_stream_id: 1,
             error: startup.error.or(pinned_error),
             host,
             port,
             zoom: 1.,
             overlay: Overlay::None,
-            settings: Settings {
-                auto_compact: true,
-                memory_enabled: false,
-            },
+            settings: Settings { auto_compact: true },
             threshold,
             threshold_percent: 80.,
             collapsed_folders: BTreeSet::new(),
             expanded: BTreeSet::new(),
             selected_options: BTreeSet::new(),
+            focus,
             markdown: theme::markdown_style(1.),
             _subscriptions: vec![subscription, threshold_subscription, quit_subscription],
         }
@@ -416,20 +487,39 @@ impl RinView {
         cx.notify();
     }
 
-    fn on_insert_breakpoint(
+    fn on_key_down(
         &mut self,
-        _event: &ClickEvent,
+        event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.input.update(cx, |state, cx| {
-            state.insert(";;", window, cx);
-            state.focus(window, cx);
-        });
-        if self.stick {
-            self.scroll.scroll_to_bottom();
+        if event.keystroke.modifiers.modified()
+            || self.overlay != Overlay::Sessions
+            || self.sheet_form.is_some()
+        {
+            return;
         }
-        cx.notify();
+        match event.keystroke.key.to_lowercase().as_str() {
+            "f2" if !self.multi_select => {
+                if let Some(path) = self.current_session.clone() {
+                    self.start_rename(path, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "delete" | "del" => {
+                if self.multi_select {
+                    let paths: Vec<PathBuf> = self.checked_sessions.iter().cloned().collect();
+                    if !paths.is_empty() {
+                        self.delete_sessions(&paths, window, cx);
+                        cx.stop_propagation();
+                    }
+                } else if let Some(path) = self.current_session.clone() {
+                    self.delete_sessions(&[path], window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_cycle_lock(
@@ -471,7 +561,12 @@ impl RinView {
         }
     }
 
-    fn toggle_overlay(&mut self, overlay: Overlay, cx: &mut Context<'_, Self>) {
+    fn toggle_overlay(
+        &mut self,
+        overlay: Overlay,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.overlay = if self.overlay == overlay {
             Overlay::None
         } else {
@@ -479,17 +574,25 @@ impl RinView {
         };
         if self.overlay != Overlay::Sessions {
             self.sheet_form = None;
+            self.multi_select = false;
+            self.checked_sessions.clear();
         }
         if self.overlay == Overlay::Sessions {
             self.refresh_sessions(cx);
+            self.focus.focus(window, cx);
+        } else {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
     }
 
-    fn close_overlay(&mut self, cx: &mut Context<'_, Self>) {
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
             self.sheet_form = None;
+            self.multi_select = false;
+            self.checked_sessions.clear();
+            self.input.update(cx, |state, cx| state.focus(window, cx));
             cx.notify();
         }
     }
@@ -551,8 +654,9 @@ impl RinView {
         if self.live.is_some() {
             self.stop_stream(cx);
         }
+        self.cancel_title_stream();
         self.persist_session(cx, true);
-        let session = match Session::load(&path) {
+        let mut session = match Session::load(&path) {
             Ok(session) => session,
             Err(error) => {
                 self.show_error(
@@ -562,6 +666,7 @@ impl RinView {
                 return;
             }
         };
+        ensure_loaded_opening(&mut session);
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
@@ -573,6 +678,8 @@ impl RinView {
         self.expanded.clear();
         self.selected_options.clear();
         self.sheet_form = None;
+        self.multi_select = false;
+        self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
         self.scroll.scroll_to_bottom();
@@ -601,19 +708,70 @@ impl RinView {
             .any(|project| project == path)
         {
             self.session.front.projects.push(path.to_string());
+            self.insert_project_opening(path, cx);
             self.save_current_session(cx);
         }
         self.overlay = Overlay::None;
         self.sheet_form = None;
+        self.multi_select = false;
+        self.checked_sessions.clear();
         cx.notify();
     }
 
-    fn on_remove_project(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if index < self.session.front.projects.len() {
-            self.session.front.projects.remove(index);
-            self.save_current_session(cx);
-            cx.notify();
+    fn insert_project_opening(&mut self, path: &str, cx: &mut Context<'_, Self>) {
+        if is_ssh_directory(path) {
+            return;
         }
+        let elements = match build_project_opening(Path::new(path)) {
+            Ok(elements) => elements,
+            Err(error) => {
+                self.show_error(format!("Cannot load opening for `{path}`: {error}"), cx);
+                return;
+            }
+        };
+        if elements.is_empty() {
+            return;
+        }
+        self.commit_edit(cx);
+        let index = self
+            .session
+            .elements
+            .iter()
+            .take_while(|element| matches!(element.kind, ElementKind::System | ElementKind::Skills))
+            .count();
+        for (offset, element) in elements.into_iter().enumerate() {
+            self.session.elements.insert(index + offset, element);
+        }
+        self.expanded.clear();
+        self.selected_options.clear();
+    }
+
+    fn on_remove_project(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if index >= self.session.front.projects.len() {
+            return;
+        }
+        self.commit_edit(cx);
+        let path = self.session.front.projects.remove(index);
+        if !is_ssh_directory(&path) {
+            match build_project_opening(Path::new(&path)) {
+                Ok(elements) => {
+                    for element in elements {
+                        if let Some(position) = self.session.elements.iter().position(|candidate| {
+                            candidate.kind == element.kind && candidate.body == element.body
+                        }) {
+                            self.session.elements.remove(position);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rin: cannot read opening of `{path}`: {error}");
+                }
+            }
+        }
+        self.expanded.clear();
+        self.selected_options.clear();
+        self.save_current_session(cx);
+        cx.notify();
     }
 
     fn on_toggle_sheet_form(
@@ -632,8 +790,9 @@ impl RinView {
             return;
         }
         let placeholder = match kind {
-            SheetFormKind::NewSession => "Session name",
+            SheetFormKind::NewSession => "Session name (optional)",
             SheetFormKind::NewDirectory => "Absolute path or ssh:// address",
+            SheetFormKind::RenameSession => "Session name",
         };
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -650,6 +809,7 @@ impl RinView {
         input.update(cx, |state, cx| state.focus(window, cx));
         self.sheet_form = Some(SheetForm {
             kind,
+            target: None,
             input,
             error: None,
             _subscription: subscription,
@@ -684,6 +844,7 @@ impl RinView {
         match kind {
             SheetFormKind::NewSession => self.create_named_session(&text, window, cx),
             SheetFormKind::NewDirectory => self.create_pinned_directory(&text, cx),
+            SheetFormKind::RenameSession => self.rename_session_to(&text, window, cx),
         }
     }
 
@@ -693,6 +854,8 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let name = name.trim();
+        let name = if name.is_empty() { "untitled" } else { name };
         let Some(root) = sessions_dir() else {
             self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
             return;
@@ -732,6 +895,7 @@ impl RinView {
         if self.live.is_some() {
             self.stop_stream(cx);
         }
+        self.cancel_title_stream();
         self.persist_session(cx, true);
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
@@ -745,6 +909,8 @@ impl RinView {
         self.selected_options.clear();
         self.sheet_form = None;
         self.overlay = Overlay::None;
+        self.multi_select = false;
+        self.checked_sessions.clear();
         self.refresh_sessions(cx);
         self.stick = true;
         self.scroll.scroll_to_bottom();
@@ -777,6 +943,209 @@ impl RinView {
             return;
         }
         self.pinned_dirs = entries;
+        cx.notify();
+    }
+
+    fn browse_directory(window: &Window, cx: &Context<'_, Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select directory".into()),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let receiver = match cx.update(|_window, cx| cx.prompt_for_paths(options)) {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    eprintln!("rin: cannot open directory picker: {error}");
+                    return;
+                }
+            };
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    eprintln!("rin: directory picker failed: {error}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rin: directory picker dropped: {error:?}");
+                    return;
+                }
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let raw = path.display().to_string();
+            if this
+                .update(cx, |view, cx| view.create_pinned_directory(&raw, cx))
+                .is_err()
+            {
+                eprintln!("rin: directory picker result dropped: view closed");
+            }
+        })
+        .detach();
+    }
+
+    fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(name) = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 2)
+                .default_value(name)
+        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                this.on_sheet_form_event(event, window, cx);
+            },
+        );
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.sheet_form = Some(SheetForm {
+            kind: SheetFormKind::RenameSession,
+            target: Some(path),
+            input,
+            error: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn rename_session_to(&mut self, name: &str, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(path) = self
+            .sheet_form
+            .as_ref()
+            .and_then(|form| form.target.clone())
+        else {
+            return;
+        };
+        let renamed = match rename_session(&path, name) {
+            Ok(renamed) => renamed,
+            Err(message) => {
+                self.set_form_error(message, cx);
+                return;
+            }
+        };
+        let stem = renamed.file_stem().map_or_else(
+            || name.trim().to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        if self.current_session.as_deref() == Some(path.as_path()) {
+            self.current_session = Some(renamed);
+            self.session.front.desc = Some(stem);
+            self.save_current_session(cx);
+        } else {
+            match Session::load(&renamed) {
+                Ok(mut session) => {
+                    session.front.desc = Some(stem);
+                    if let Err(error) = session.save(&renamed) {
+                        self.show_error(
+                            format!("Cannot save session `{}`: {error}", renamed.display()),
+                            cx,
+                        );
+                    }
+                }
+                Err(error) => self.show_error(
+                    format!("Cannot load session `{}`: {error}", renamed.display()),
+                    cx,
+                ),
+            }
+        }
+        self.sheet_form = None;
+        self.refresh_sessions(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn delete_sessions(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let current = self.current_session.clone();
+        let deleting_current = current
+            .as_ref()
+            .is_some_and(|current| paths.iter().any(|path| path == current));
+        if deleting_current {
+            self.commit_edit(cx);
+            if self.live.is_some() {
+                self.stop_stream(cx);
+            }
+            self.cancel_title_stream();
+        }
+        let mut error_message = None;
+        let mut removed_current = false;
+        for path in paths {
+            match delete_session(path) {
+                Ok(()) => {
+                    if current.as_deref() == Some(path.as_path()) {
+                        removed_current = true;
+                    }
+                    self.checked_sessions.remove(path);
+                }
+                Err(message) => {
+                    error_message.get_or_insert(message);
+                }
+            }
+        }
+        if let Some(message) = error_message {
+            self.show_error(message, cx);
+        }
+        if removed_current {
+            self.current_session = None;
+            self.session = Session::default();
+            self.editing = None;
+            self.expanded.clear();
+            self.selected_options.clear();
+            self.live = None;
+            self.refresh_sessions(cx);
+            if let Some(next) = first_session_path(&self.session_tree) {
+                self.open_session(next, window, cx);
+            } else {
+                self.create_named_session("untitled", window, cx);
+            }
+            return;
+        }
+        self.refresh_sessions(cx);
+        cx.notify();
+    }
+
+    fn on_toggle_multi_select(&mut self, cx: &mut Context<'_, Self>) {
+        self.multi_select = !self.multi_select;
+        if self.multi_select {
+            self.sheet_form = None;
+        } else {
+            self.checked_sessions.clear();
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_checked(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        if !self.checked_sessions.remove(&path) {
+            self.checked_sessions.insert(path);
+        }
+        cx.notify();
+    }
+
+    fn on_select_all_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        self.checked_sessions = collect_session_paths(&self.session_tree)
+            .into_iter()
+            .collect();
+        cx.notify();
+    }
+
+    fn on_deselect_all_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        self.checked_sessions.clear();
         cx.notify();
     }
 
@@ -1007,6 +1376,7 @@ impl RinView {
                         self.scroll.scroll_to_bottom();
                     }
                     cx.notify();
+                    self.maybe_start_title_stream(window, cx);
                     let next = self.input.read(cx).value();
                     if take_lead(&next).is_some_and(|(segment, _)| !segment.is_keep) {
                         self.toggle_play(window, cx);
@@ -1071,6 +1441,158 @@ impl RinView {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    fn needs_ai_title(&self) -> bool {
+        self.session_title() == "untitled"
+    }
+
+    fn maybe_start_title_stream(&mut self, window: &Window, cx: &Context<'_, Self>) {
+        if !self.needs_ai_title() || self.title_stream.is_some() {
+            return;
+        }
+        let Some(session_path) = self.current_session.clone() else {
+            return;
+        };
+        let excerpt = conversation_excerpt(&self.session);
+        if excerpt.is_empty() {
+            return;
+        }
+        let mut stream = match client::connect(self.host, self.port) {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("rin: cannot start title stream: {error}");
+                return;
+            }
+        };
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1);
+        let request = Message::Chat(ChatRequest {
+            stream_id,
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::System,
+                    text: TITLE_SYSTEM_PROMPT.to_string(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: format!("Name this conversation:\n\n{excerpt}"),
+                },
+            ],
+            model: None,
+        });
+        if let Err(error) = write_message(&mut stream, &request) {
+            eprintln!("rin: cannot send title request: {error}");
+            return;
+        }
+        let read_stream = match stream.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("rin: cannot clone title stream: {error}");
+                return;
+            }
+        };
+        let (sender, receiver) = async_channel::unbounded();
+        client::spawn_reader(read_stream, stream_id, sender);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                let terminal = event.is_terminal();
+                if this
+                    .update_in(cx, |view, _window, cx| view.on_title_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.title_stream = Some(TitleStream {
+            id: stream_id,
+            session: session_path,
+            buffer: String::new(),
+            stop_stream: stream,
+        });
+    }
+
+    fn on_title_event(&mut self, event: BackendEvent, cx: &mut Context<'_, Self>) {
+        let Some(active) = self.title_stream.as_ref().map(|title| title.id) else {
+            return;
+        };
+        match event {
+            BackendEvent::Delta {
+                stream_id,
+                kind: DeltaKind::Text,
+                text,
+            } if stream_id == active => {
+                if let Some(title) = self.title_stream.as_mut() {
+                    title.buffer.push_str(&text);
+                }
+            }
+            BackendEvent::Done { stream_id } if stream_id == active => {
+                let Some(title) = self.title_stream.take() else {
+                    return;
+                };
+                if self.current_session.as_deref() == Some(title.session.as_path()) {
+                    self.apply_ai_title(&title.buffer, cx);
+                }
+            }
+            BackendEvent::Error { stream_id, message }
+                if stream_id == Some(active) || stream_id.is_none() =>
+            {
+                self.title_stream = None;
+                eprintln!("rin: title stream failed: {message}");
+            }
+            BackendEvent::Closed { stream_id, message } if stream_id == active => {
+                self.title_stream = None;
+                eprintln!("rin: title stream closed: {message}");
+            }
+            BackendEvent::Delta { .. }
+            | BackendEvent::Done { .. }
+            | BackendEvent::Error { .. }
+            | BackendEvent::Closed { .. } => {}
+        }
+    }
+
+    fn apply_ai_title(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
+        if !self.needs_ai_title() {
+            return;
+        }
+        let Some(name) = clean_title(raw) else {
+            return;
+        };
+        let Some(path) = self.current_session.clone() else {
+            return;
+        };
+        match rename_session(&path, &name) {
+            Ok(new_path) => {
+                let stem = new_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or(name);
+                self.current_session = Some(new_path);
+                self.session.front.desc = Some(stem);
+                self.save_current_session(cx);
+                self.refresh_sessions(cx);
+                cx.notify();
+            }
+            Err(error) => eprintln!("rin: cannot rename session: {error}"),
+        }
+    }
+
+    fn cancel_title_stream(&mut self) {
+        let Some(title) = self.title_stream.take() else {
+            return;
+        };
+        let stop = Message::Stop(Stop {
+            stream_id: title.id,
+        });
+        let mut stream = &title.stop_stream;
+        if let Err(error) = write_message(&mut stream, &stop) {
+            eprintln!("rin: cannot stop title stream: {error}");
+        }
     }
 
     fn toggle_fold(&mut self, index: usize, cx: &mut Context<'_, Self>) {
@@ -1148,8 +1670,8 @@ impl RinView {
                 }),
             "Sessions",
         )
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.toggle_overlay(Overlay::Sessions, cx);
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.toggle_overlay(Overlay::Sessions, window, cx);
         }));
         let perm = with_tooltip(
             Self::icon_button(s, "top-perm", perm_icon(), perm_color)
@@ -1158,8 +1680,8 @@ impl RinView {
                 }),
             "Permissions",
         )
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.toggle_overlay(Overlay::Permissions, cx);
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
         let usage = with_tooltip(
             Self::usage_button(s, sample::usage_total())
@@ -1168,18 +1690,8 @@ impl RinView {
                 }),
             "Context usage",
         )
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.toggle_overlay(Overlay::Usage, cx);
-        }));
-        let gear = with_tooltip(
-            Self::icon_button(s, "top-gear", icons::gear_six(), tone(theme::FG, 0.6))
-                .when(self.overlay == Overlay::Settings, |button| {
-                    button.bg(rgb(theme::BG_HOVER))
-                }),
-            "Settings",
-        )
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.toggle_overlay(Overlay::Settings, cx);
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.toggle_overlay(Overlay::Usage, window, cx);
         }));
         div()
             .flex()
@@ -1219,8 +1731,7 @@ impl RinView {
                     .gap(s.px(1.))
                     .flex_none()
                     .child(perm)
-                    .child(usage)
-                    .child(gear),
+                    .child(usage),
             )
             .into_any_element()
     }
@@ -1336,7 +1847,7 @@ impl RinView {
         if self.error.is_some() {
             content.push(self.render_error(cx));
         }
-        content.push(self.render_input_box(&mono, window, cx));
+        let input = self.render_input_box(&mono, window, cx);
         div()
             .id("context")
             .flex()
@@ -1358,13 +1869,22 @@ impl RinView {
                     }
                 });
             }))
+            .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                this.on_add_project(&drag.path, cx);
+            }))
+            .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                style.bg(tone(theme::ACCENT, 0.04))
+            })
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_none()
                     .w_full()
-                    .children(content),
+                    .min_h(relative(1.))
+                    .children(content)
+                    .child(div().flex_1())
+                    .child(input),
             )
             .into_any_element()
     }
@@ -1759,18 +2279,9 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .pl(s.px(12.))
+            .justify_end()
             .pr(s.px(8.))
             .pb(s.px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(2.))
-                    .child(Self::breakpoint_button(s, mono, cx)),
-            )
             .child(
                 div()
                     .flex()
@@ -1781,34 +2292,6 @@ impl RinView {
                     .child(self.play_button(cx)),
             )
             .into_any_element()
-    }
-
-    fn breakpoint_button(s: Scale, mono: &SharedString, cx: &Context<'_, Self>) -> Stateful<Div> {
-        let button = div()
-            .id("bp-btn")
-            .h(s.px(20.))
-            .px(s.px(6.))
-            .flex()
-            .items_center()
-            .flex_none()
-            .rounded(s.px(3.))
-            .bg(rgb(theme::BG_RAISED))
-            .border_1()
-            .border_color(rgb(theme::LINE))
-            .font_family(mono.clone())
-            .text_size(s.px(11.))
-            .text_color(rgb(theme::FG_DIM))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(tone(theme::ACCENT, 0.13))
-                    .border_color(rgb(theme::LINE_ACCENT))
-                    .text_color(rgb(theme::ACCENT))
-            })
-            .active(|style| style.bg(tone(theme::ACCENT, 0.2)))
-            .on_click(cx.listener(Self::on_insert_breakpoint))
-            .child(";;");
-        with_tooltip(button, "Insert breakpoint (;;)")
     }
 
     fn lock_button(&self, mono: &SharedString, cx: &Context<'_, Self>) -> Stateful<Div> {
@@ -2456,7 +2939,6 @@ impl RinView {
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
             Overlay::Usage => Some(self.render_usage_popover(cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
-            Overlay::Settings => Some(self.render_settings_sheet(cx)),
         }
     }
 
@@ -2786,9 +3268,10 @@ impl RinView {
             SheetSection {
                 icon: icons::star(),
                 name: "Pinned directories",
-                hint: Some("Click a row to associate a directory as a project"),
+                hint: Some("Drag a row into the context to associate it as a project"),
                 new_tip: "New directory",
                 kind: SheetFormKind::NewDirectory,
+                multi: false,
             },
             cx,
         ));
@@ -2805,6 +3288,7 @@ impl RinView {
                     hint: None,
                     new_tip: "New session",
                     kind: SheetFormKind::NewSession,
+                    multi: true,
                 },
                 cx,
             ));
@@ -2814,14 +3298,10 @@ impl RinView {
         let body = body
             .child(self.render_session_tree(s, cx))
             .into_any_element();
-        Self::sheet_frame(
-            s,
-            SheetSide::Left,
-            icons::tree_structure(),
-            "Sessions",
-            body,
-            cx,
-        )
+        let footer = self
+            .multi_select
+            .then(|| self.render_sessions_footer(s, cx));
+        Self::sheet_frame(s, icons::tree_structure(), "Sessions", body, footer, cx)
     }
 
     fn section_head(&self, s: Scale, section: SheetSection, cx: &Context<'_, Self>) -> AnyElement {
@@ -2885,6 +3365,22 @@ impl RinView {
                 hint,
             ));
         }
+        if section.multi {
+            let color: Hsla = if self.multi_select {
+                rgb(theme::ACCENT).into()
+            } else {
+                tone(theme::FG, 0.55)
+            };
+            let toggle = with_tooltip(
+                Self::small_icon_button(s, "sessions-multi", icons::list_checks(), color)
+                    .when(self.multi_select, |button| button.bg(rgb(theme::BG_HOVER))),
+                "Select multiple sessions",
+            )
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.on_toggle_multi_select(cx);
+            }));
+            row = row.child(toggle);
+        }
         row.child(new_button).into_any_element()
     }
 
@@ -2920,6 +3416,18 @@ impl RinView {
             this.sheet_form = None;
             cx.notify();
         }));
+        let browse = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sheet-form-browse",
+                icons::folder_open(),
+                tone(theme::FG, 0.6),
+            ),
+            "Choose folder",
+        )
+        .on_click(cx.listener(|_this, _event: &ClickEvent, window, cx| {
+            Self::browse_directory(window, cx);
+        }));
         let mut column = div()
             .flex()
             .flex_col()
@@ -2939,6 +3447,9 @@ impl RinView {
                     .items_center()
                     .justify_end()
                     .gap(s.px(2.))
+                    .when(form.kind == SheetFormKind::NewDirectory, |row| {
+                        row.child(browse)
+                    })
                     .child(cancel)
                     .child(confirm),
             );
@@ -2970,10 +3481,8 @@ impl RinView {
             } else {
                 icons::desktop()
             };
-            let associate_path = path.clone();
             let row_group = SharedString::from(format!("pinned-dir-{index}"));
             let click_area = div()
-                .id(("pinned-associate", index))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2981,9 +3490,6 @@ impl RinView {
                 .flex_1()
                 .min_w_0()
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.on_add_project(&associate_path, cx);
-                }))
                 .child(
                     icons::dots_six_vertical()
                         .size(s.px(10.))
@@ -3025,7 +3531,14 @@ impl RinView {
                 .hover(|style| style.bg(rgb(theme::BG_HOVER)))
                 .child(click_area)
                 .child(remove);
-            with_tooltip(row, "Click to associate this directory as a project").into_any_element()
+            let row = row.on_drag(
+                DirectoryDrag { path: path.clone() },
+                |drag, _offset, _window, cx| {
+                    let path = drag.path.clone();
+                    cx.new(move |_| DirectoryDragPreview { path })
+                },
+            );
+            with_tooltip(row, "Drag into the context to associate as a project").into_any_element()
         });
         div().flex().flex_col().children(rows).into_any_element()
     }
@@ -3099,19 +3612,95 @@ impl RinView {
         div().flex().flex_col().children(items).into_any_element()
     }
 
-    fn session_row(&self, s: Scale, file: &SessionFile, cx: &Context<'_, Self>) -> AnyElement {
-        let active = self.current_session.as_deref() == Some(file.path.as_path());
-        let icon_color: Hsla = if active {
-            rgb(theme::ACCENT).into()
+    fn render_sessions_footer(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let has_checked = !self.checked_sessions.is_empty();
+        let delete = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sessions-delete",
+                icons::trash(),
+                if has_checked {
+                    tone(theme::RED, 0.9)
+                } else {
+                    tone(theme::FG, 0.3)
+                },
+            ),
+            "Delete selected",
+        );
+        let delete = if has_checked {
+            delete.on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                let paths: Vec<PathBuf> = this.checked_sessions.iter().cloned().collect();
+                this.delete_sessions(&paths, window, cx);
+            }))
         } else {
-            tone(theme::FG, 0.55)
+            delete
         };
-        let path = file.path.clone();
+        let select_all = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sessions-select-all",
+                icons::checks(),
+                tone(theme::FG, 0.6),
+            ),
+            "Select all",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.on_select_all_sessions(cx);
+        }));
+        let select_none = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sessions-select-none",
+                icons::square(),
+                tone(theme::FG, 0.6),
+            ),
+            "Deselect all",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.on_deselect_all_sessions(cx);
+        }));
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_none()
+            .h(s.px(32.))
+            .px(s.px(8.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .child(delete)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(select_all)
+                    .child(select_none),
+            )
+            .into_any_element()
+    }
+
+    fn session_row(&self, s: Scale, file: &SessionFile, cx: &Context<'_, Self>) -> AnyElement {
+        let renaming = self.sheet_form.as_ref().is_some_and(|form| {
+            form.kind == SheetFormKind::RenameSession
+                && form.target.as_deref() == Some(file.path.as_path())
+        });
+        if renaming {
+            return self.render_rename_row(s, cx);
+        }
+        let active = self.current_session.as_deref() == Some(file.path.as_path());
+        let checked = self.checked_sessions.contains(&file.path);
+        let path = file.path.clone();
+        let open_path = file.path.clone();
+        let group = SharedString::from(format!("session-row-{}", file.path.display()));
+        let row = div()
             .id(SharedString::from(format!(
                 "session-{}",
                 file.path.display()
             )))
+            .group(group.clone())
             .flex()
             .flex_row()
             .items_center()
@@ -3121,134 +3710,178 @@ impl RinView {
             .rounded(s.px(4.))
             .cursor_pointer()
             .text_size(s.px(12.))
-            .text_color(rgb(if active { theme::FG_STRONG } else { theme::FG }))
-            .when(active, |row| row.bg(tone(theme::ACCENT, 0.13)))
-            .when(!active, |row| {
+            .text_color(rgb(if active || checked {
+                theme::FG_STRONG
+            } else {
+                theme::FG
+            }))
+            .when(self.multi_select && checked, |row| {
+                row.bg(tone(theme::ACCENT, 0.16))
+            })
+            .when(!self.multi_select && active, |row| {
+                row.bg(tone(theme::ACCENT, 0.13))
+            })
+            .when(!(active || (self.multi_select && checked)), |row| {
                 row.hover(|style| style.bg(rgb(theme::BG_HOVER)))
             })
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                this.open_session(path.clone(), window, cx);
-            }))
-            .child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
-            .child(div().min_w_0().truncate().child(file.name.clone()))
+                if this.multi_select {
+                    this.on_toggle_checked(path.clone(), cx);
+                } else {
+                    this.open_session(open_path.clone(), window, cx);
+                }
+            }));
+        if self.multi_select {
+            let icon = if checked {
+                icons::check_square_fill()
+            } else {
+                icons::square()
+            };
+            return row
+                .child(icon.size(s.px(13.)).text_color(if checked {
+                    rgb(theme::ACCENT).into()
+                } else {
+                    tone(theme::FG, 0.55)
+                }))
+                .child(div().min_w_0().truncate().child(file.name.clone()))
+                .into_any_element();
+        }
+        let icon_color: Hsla = if active {
+            rgb(theme::ACCENT).into()
+        } else {
+            tone(theme::FG, 0.55)
+        };
+        let actions = Self::session_row_actions(s, file, group, cx);
+        row.child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
+            .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
+            .child(actions)
             .into_any_element()
     }
 
-    fn render_settings_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let s = Scale(self.zoom);
-        let mono = theme::mono(cx);
-        let model = Self::setting_chip(s, &mono, 0, sample::MODEL, icons::caret_down());
-        let shell = Self::setting_chip(s, &mono, 1, sample::SHELL, icons::caret_down());
-        let image = Self::setting_chip(s, &mono, 2, sample::IMAGE_OUTPUT, icons::caret_down());
-        let key = Self::setting_chip(s, &mono, 3, sample::API_KEY, icons::pencil_simple());
-        let memory = with_tooltip(
-            Self::switch_control(s, "memory-switch", self.settings.memory_enabled),
-            "Memory vector database",
+    fn session_row_actions(
+        s: Scale,
+        file: &SessionFile,
+        group: SharedString,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let rename_path = file.path.clone();
+        let delete_path = file.path.clone();
+        let rename = with_tooltip(
+            Self::small_icon_button(
+                s,
+                SharedString::from(format!("session-rename-{}", file.path.display())),
+                icons::pencil_simple(),
+                tone(theme::FG, 0.5),
+            )
+            .size(s.px(18.))
+            .opacity(0.)
+            .group_hover(group.clone(), |style| style.opacity(1.)),
+            "Rename (F2)",
         )
-        .ml_auto()
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.settings.memory_enabled = !this.settings.memory_enabled;
+        .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.start_rename(rename_path.clone(), window, cx);
+        }));
+        let delete = with_tooltip(
+            Self::small_icon_button(
+                s,
+                SharedString::from(format!("session-delete-{}", file.path.display())),
+                icons::trash(),
+                tone(theme::FG, 0.5),
+            )
+            .size(s.px(18.))
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.)),
+            "Delete (Del)",
+        )
+        .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.delete_sessions(std::slice::from_ref(&delete_path), window, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(1.))
+            .child(rename)
+            .child(delete)
+            .into_any_element()
+    }
+
+    fn render_rename_row(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let Some(form) = self.sheet_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let mono = theme::mono(cx);
+        let field = Textarea::new(&form.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .font_family(mono)
+            .text_size(s.px(11.))
+            .text_color(rgb(theme::FG_STRONG));
+        let confirm = with_tooltip(
+            Self::small_icon_button(s, "rename-save", icons::check(), rgb(theme::ACCENT).into()),
+            "Rename",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.submit_sheet_form(window, cx);
+        }));
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "rename-cancel", icons::x(), tone(theme::FG, 0.6)),
+            "Cancel",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.sheet_form = None;
+            this.focus.focus(window, cx);
             cx.notify();
-        }))
-        .into_any_element();
-        let body = div()
+        }));
+        let mut column = div()
             .flex()
             .flex_col()
-            .child(Self::setting_row(s, 0, icons::sparkle(), "Model", model))
-            .child(Self::setting_row(
-                s,
-                1,
-                icons::terminal_window(),
-                "Shell",
-                shell,
-            ))
-            .child(Self::setting_row(s, 2, icons::image(), "Image", image))
-            .child(Self::setting_row(s, 3, icons::key(), "API Key", key))
-            .child(Self::setting_row(s, 4, icons::database(), "Memory", memory))
-            .into_any_element();
-        Self::sheet_frame(s, SheetSide::Right, icons::gear_six(), "Settings", body, cx)
-    }
-
-    fn setting_row(
-        s: Scale,
-        index: usize,
-        icon: Svg,
-        name: &'static str,
-        trailing: AnyElement,
-    ) -> AnyElement {
-        div()
-            .id(("set-row", index))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(s.px(8.))
-            .px(s.px(8.))
-            .py(s.px(6.))
-            .min_h(s.px(32.))
+            .gap(s.px(2.))
+            .mx(s.px(4.))
+            .my(s.px(1.))
+            .p(s.px(4.))
             .rounded(s.px(4.))
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+            .bg(rgb(theme::BG_EDITOR))
+            .border_1()
+            .border_color(rgb(theme::LINE_FOCUS))
             .child(
                 div()
-                    .flex_none()
-                    .w(s.px(58.))
-                    .text_size(s.px(12.))
-                    .text_color(rgb(theme::FG_DIM))
-                    .child(name),
-            )
-            .child(trailing)
-            .into_any_element()
-    }
-
-    fn setting_chip(
-        s: Scale,
-        mono: &SharedString,
-        index: usize,
-        text: &'static str,
-        icon: Svg,
-    ) -> AnyElement {
-        div()
-            .id(("set-chip", index))
-            .ml_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(s.px(4.))
-            .px(s.px(5.))
-            .py(s.px(2.))
-            .rounded(s.px(3.))
-            .border_1()
-            .border_color(rgb(theme::LINE))
-            .bg(rgb(theme::BG_EDITOR))
-            .font_family(mono.clone())
-            .text_size(s.px(10.5))
-            .text_color(rgb(theme::FG))
-            .max_w(s.px(150.))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::LINE_STRONG)))
-            .child(div().min_w_0().truncate().child(text))
-            .child(icon.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
-            .into_any_element()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(div().flex_1().min_w_0().child(field))
+                    .child(cancel)
+                    .child(confirm),
+            );
+        if let Some(error) = form.error.as_deref() {
+            column = column.child(
+                div()
+                    .text_size(s.px(10.5))
+                    .text_color(tone(theme::RED, 0.95))
+                    .child(error.to_string()),
+            );
+        }
+        column.into_any_element()
     }
 
     fn sheet_frame(
         s: Scale,
-        side: SheetSide,
         icon: Svg,
         title: &'static str,
         body: AnyElement,
+        footer: Option<AnyElement>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        let close_id = match side {
-            SheetSide::Left => "sheet-left-close",
-            SheetSide::Right => "sheet-right-close",
-        };
         let close = with_tooltip(
-            Self::small_icon_button(s, close_id, icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "sheet-left-close", icons::x(), tone(theme::FG, 0.6)),
             "Close",
         )
-        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.close_overlay(cx);
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.close_overlay(window, cx);
         }));
         let head = div()
             .flex()
@@ -3272,14 +3905,12 @@ impl RinView {
             )
             .child(close);
         let frame = div()
-            .id(match side {
-                SheetSide::Left => "sheet-left",
-                SheetSide::Right => "sheet-right",
-            })
+            .id("sheet-left")
             .occlude()
             .absolute()
             .top_0()
             .bottom_0()
+            .left_0()
             .w(s.px(248.))
             .max_w(relative(0.74))
             .flex()
@@ -3288,26 +3919,24 @@ impl RinView {
             .border_1()
             .border_color(rgb(theme::LINE_STRONG))
             .shadow_2xl();
-        let frame = match side {
-            SheetSide::Left => frame.left_0(),
-            SheetSide::Right => frame.right_0(),
+        let frame = frame.child(head).child(
+            div()
+                .id("sheet-body")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pt(s.px(6.))
+                .pb(s.px(10.))
+                .px(s.px(4.))
+                .child(body),
+        );
+        let frame = match footer {
+            Some(footer) => frame.child(footer),
+            None => frame,
         };
-        frame
-            .child(head)
-            .child(
-                div()
-                    .id("sheet-body")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .pt(s.px(6.))
-                    .pb(s.px(10.))
-                    .px(s.px(4.))
-                    .child(body),
-            )
-            .into_any_element()
+        frame.into_any_element()
     }
 
     fn small_icon_button(
@@ -3337,6 +3966,9 @@ impl Render for RinView {
         let mono = theme::mono(cx);
         let overlay = self.render_overlay(cx);
         let mut root = div()
+            .id("root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .flex()
             .flex_col()
@@ -3361,8 +3993,14 @@ impl Render for RinView {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                            this.close_overlay(cx);
+                        .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                            this.on_add_project(&drag.path, cx);
+                        }))
+                        .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                            style.bg(tone(theme::ACCENT, 0.04))
+                        })
+                        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                            this.close_overlay(window, cx);
                         })),
                 )
             });
@@ -3432,6 +4070,90 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
 
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
+}
+
+fn collect_session_paths(nodes: &[SessionNode]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for node in nodes {
+        match node {
+            SessionNode::Session(file) => paths.push(file.path.clone()),
+            SessionNode::Folder(folder) => paths.extend(collect_session_paths(&folder.children)),
+        }
+    }
+    paths
+}
+
+fn conversation_excerpt(session: &Session) -> String {
+    let mut excerpt = String::new();
+    let mut length = 0_usize;
+    for element in &session.elements {
+        let label = match element.kind {
+            ElementKind::User => "User",
+            ElementKind::Assistant => "Assistant",
+            _ => continue,
+        };
+        let body = element.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if !excerpt.is_empty() {
+            excerpt.push_str("\n\n");
+        }
+        excerpt.push_str(label);
+        excerpt.push_str(": ");
+        excerpt.push_str(body);
+        length += label.len() + 2 + body.chars().count();
+        if length >= TITLE_EXCERPT_CHARS {
+            break;
+        }
+    }
+    excerpt.chars().take(TITLE_EXCERPT_CHARS).collect()
+}
+
+fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut text = line.trim_matches(|c: char| matches!(c, '#' | '*' | ' '));
+    for prefix in ["Title:", "title:", "TITLE:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim();
+            break;
+        }
+    }
+    let text = text.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '*' | '#' | ' '
+        )
+    });
+    let mut cleaned = String::new();
+    let mut last_space = false;
+    for ch in text.chars() {
+        let ch = if ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            ' '
+        } else {
+            ch
+        };
+        if ch.is_whitespace() {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            last_space = false;
+        }
+    }
+    let cleaned: String = cleaned
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .chars()
+        .take(TITLE_MAX_CHARS)
+        .collect();
+    let cleaned = cleaned
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn option_id((element, question, option): OptionKey) -> SharedString {
@@ -3533,7 +4255,7 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ZOOM_MAX, ZOOM_MIN, near_bottom, zoom_after};
+    use super::{TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, near_bottom, zoom_after};
     use gpui::px;
 
     #[test]
@@ -3555,5 +4277,22 @@ mod tests {
         assert!((zoom_after(2.9, 4.) - ZOOM_MAX).abs() < 1e-6);
         assert!((zoom_after(0.52, -4.) - ZOOM_MIN).abs() < 1e-6);
         assert!((zoom_after(1., 4.) - zoom_after(1., 1.)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cleans_model_titles_for_file_names() {
+        assert_eq!(
+            clean_title("  \"Fix CRLF parsing\"  "),
+            Some("Fix CRLF parsing".to_string())
+        );
+        assert_eq!(
+            clean_title("Title: Session name"),
+            Some("Session name".to_string())
+        );
+        assert_eq!(clean_title("a/b: c?\nnext"), Some("a b c".to_string()));
+        assert_eq!(clean_title("   \n  "), None);
+        let long = "word ".repeat(40);
+        let cleaned = clean_title(&long).expect("keeps a long title");
+        assert!(cleaned.chars().count() <= TITLE_MAX_CHARS);
     }
 }

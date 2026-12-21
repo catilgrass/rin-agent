@@ -62,6 +62,55 @@ pub fn list_sessions(root: &Path) -> io::Result<Vec<SessionNode>> {
 /// Returns an error message when the name is empty or contains path
 /// separators.
 pub fn new_session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = validate_session_name(name)?;
+    Ok(unique_session_path(root, &name))
+}
+
+/// Renames a session file to `name` beside the existing file.
+///
+/// Duplicate names receive a numeric suffix such as `name-2.md`. Renaming to
+/// the current file stem returns the original path unchanged.
+///
+/// # Errors
+///
+/// Returns an error message when the name is invalid, the path has no parent
+/// directory or the rename fails.
+pub fn rename_session(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = validate_session_name(name)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Session path has no parent directory".to_string())?;
+    if path.file_stem().and_then(|stem| stem.to_str()) == Some(name.as_str()) {
+        return Ok(path.to_path_buf());
+    }
+    let target = unique_session_path(parent, &name);
+    fs::rename(path, &target).map_err(|error| {
+        format!(
+            "Cannot rename session `{}` to `{}`: {error}",
+            path.display(),
+            target.display()
+        )
+    })?;
+    Ok(target)
+}
+
+/// Deletes a session file, treating a missing file as already deleted.
+///
+/// # Errors
+///
+/// Returns an error message when the file exists but cannot be removed.
+pub fn delete_session(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Cannot delete session `{}`: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn validate_session_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Session name is empty".to_string());
@@ -69,13 +118,17 @@ pub fn new_session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     if name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err("Session name cannot contain path separators".to_string());
     }
+    Ok(name.to_string())
+}
+
+fn unique_session_path(root: &Path, name: &str) -> PathBuf {
     let mut candidate = root.join(format!("{name}.{SESSION_EXTENSION}"));
     let mut suffix = 2_u32;
     while candidate.exists() {
         candidate = root.join(format!("{name}-{suffix}.{SESSION_EXTENSION}"));
         suffix = suffix.saturating_add(1);
     }
-    Ok(candidate)
+    candidate
 }
 
 fn read_nodes(entries: fs::ReadDir) -> io::Result<Vec<SessionNode>> {
@@ -122,7 +175,7 @@ fn is_session_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionNode, list_sessions, new_session_path};
+    use super::{SessionNode, delete_session, list_sessions, new_session_path, rename_session};
     use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -178,5 +231,35 @@ mod tests {
             new_session_path(&PathBuf::from("root"), "name").expect("builds relative root path"),
             PathBuf::from("root").join("name.md")
         );
+    }
+
+    #[test]
+    fn renames_and_deletes_session_files() {
+        let root = tempdir().expect("temp dir");
+        let first = root.path().join("untitled.md");
+        fs::write(&first, "first").expect("writes first session");
+        fs::write(root.path().join("taken.md"), "taken").expect("writes taken session");
+
+        assert_eq!(
+            rename_session(&first, "untitled").expect("keeps the same name"),
+            first
+        );
+        let renamed = rename_session(&first, "fix-parser").expect("renames");
+        assert_eq!(renamed, root.path().join("fix-parser.md"));
+        assert!(!first.exists());
+        assert_eq!(
+            fs::read_to_string(&renamed).expect("reads renamed"),
+            "first"
+        );
+
+        fs::write(&first, "second").expect("writes second session");
+        let suffixed = rename_session(&first, "taken").expect("renames with suffix");
+        assert_eq!(suffixed, root.path().join("taken-2.md"));
+        assert!(rename_session(&suffixed, "  ").is_err());
+        assert!(rename_session(&suffixed, "a/b").is_err());
+
+        delete_session(&suffixed).expect("deletes");
+        assert!(!suffixed.exists());
+        delete_session(&suffixed).expect("ignores a missing file");
     }
 }

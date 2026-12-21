@@ -1,33 +1,155 @@
-//! Opening context loading from global and project `AGENTS.md` files.
+//! Opening context loading from global and project `AGENTS.md` files and skill indexes.
 
-use crate::document::{Element, ElementKind};
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Builds opening system elements from global and project `AGENTS.md` files.
+use serde::Deserialize;
+
+use crate::directories::is_ssh_directory;
+use crate::document::{Element, ElementKind};
+
+/// File name of a skill entry inside a skill folder.
+const SKILL_FILE: &str = "SKILL.md";
+
+/// Front matter keys read from a skill file.
+#[derive(Default, Deserialize)]
+struct SkillFrontMatter {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Builds opening system elements from global files and associated projects.
 ///
-/// Global `~/.agents/AGENTS.md` comes before the project root `AGENTS.md`.
-/// Missing or blank files are skipped, and each file becomes its own element.
+/// Global `~/.agents/AGENTS.md` and its skill index come first, then each local
+/// project's `AGENTS.md` and skill index in association order. SSH addresses are
+/// skipped. Missing or blank files are skipped, and `AGENTS.md` and the skill
+/// index each become their own element.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when an existing file cannot be read.
-pub fn build_opening(project_root: Option<&Path>, home: Option<&Path>) -> io::Result<Vec<Element>> {
+/// Returns an I/O error when an existing file or directory cannot be read.
+pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec<Element>> {
     let mut elements = Vec::new();
     if let Some(home) = home {
-        let path = home.join(".agents").join("AGENTS.md");
-        if let Some(body) = read_optional(&path)? {
+        if let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))? {
             elements.push(Element::new(ElementKind::System, None, body));
+        }
+        if let Some(index) = skill_index(&home.join(".agents").join("skills"))? {
+            elements.push(Element::new(ElementKind::Skills, None, index));
         }
     }
-    if let Some(project_root) = project_root {
-        let path = project_root.join("AGENTS.md");
-        if let Some(body) = read_optional(&path)? {
-            elements.push(Element::new(ElementKind::System, None, body));
+    for project in projects {
+        if is_ssh_directory(project) {
+            continue;
         }
+        elements.extend(build_project_opening(Path::new(project))?);
     }
     Ok(elements)
+}
+
+/// Builds opening elements for one local project directory.
+///
+/// Reads `<project>/AGENTS.md` as a system element and indexes skills under
+/// `<project>/.agents/skills`.
+///
+/// # Errors
+///
+/// Returns an I/O error when an existing file or directory cannot be read.
+pub fn build_project_opening(project_root: &Path) -> io::Result<Vec<Element>> {
+    let mut elements = Vec::new();
+    if let Some(body) = read_optional(&project_root.join("AGENTS.md"))? {
+        elements.push(Element::new(ElementKind::System, None, body));
+    }
+    if let Some(index) = skill_index(&project_root.join(".agents").join("skills"))? {
+        elements.push(Element::new(ElementKind::Skills, None, index));
+    }
+    Ok(elements)
+}
+
+fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
+    let entries = match fs::read_dir(skills_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        let skill_file = if file_type.is_dir() {
+            let candidate = path.join(SKILL_FILE);
+            if !candidate.is_file() {
+                continue;
+            }
+            candidate
+        } else if file_type.is_file() && has_markdown_extension(&path) {
+            path
+        } else {
+            continue;
+        };
+        let text = fs::read_to_string(&skill_file)?;
+        let meta = skill_meta(&text);
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let fallback = skill_file
+            .file_stem()
+            .map_or_else(|| folder, |stem| stem.to_string_lossy().into_owned());
+        let name = meta
+            .name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback);
+        let description = meta
+            .description
+            .map_or_else(String::new, |value| value.trim().to_string());
+        let row = if description.is_empty() {
+            format!("- `{name}` (`{}`)", skill_file.display())
+        } else {
+            format!("- `{name}`: {description} (`{}`)", skill_file.display())
+        };
+        rows.push((name.to_lowercase(), row));
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    let body = rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(body))
+}
+
+fn has_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn skill_meta(text: &str) -> SkillFrontMatter {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = text.strip_prefix("---") else {
+        return SkillFrontMatter::default();
+    };
+    let Some(rest) = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+    else {
+        return SkillFrontMatter::default();
+    };
+    let Some((yaml, _)) = rest.split_once("\n---") else {
+        return SkillFrontMatter::default();
+    };
+    match serde_yaml::from_str(yaml) {
+        Ok(meta) => meta,
+        Err(error) => {
+            eprintln!("rin: skipped unreadable skill front matter: {error}");
+            SkillFrontMatter::default()
+        }
+    }
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<String>> {
@@ -43,10 +165,21 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_opening;
+    use super::{build_opening, build_project_opening};
     use crate::document::ElementKind;
     use std::fs;
+    use std::path::Path;
     use tempfile::tempdir;
+
+    fn write_skill(root: &Path, name: &str, description: &str) {
+        let dir = root.join(".agents").join("skills").join(name);
+        fs::create_dir_all(&dir).expect("skill dir");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"),
+        )
+        .expect("writes skill");
+    }
 
     #[test]
     fn loads_global_then_project_agents() {
@@ -58,22 +191,53 @@ mod tests {
         fs::write(home.join(".agents").join("AGENTS.md"), "global rules\n").expect("write");
         fs::write(project.join("AGENTS.md"), "project rules\n").expect("write");
 
-        let elements = build_opening(Some(&project), Some(&home)).expect("opening");
+        let elements =
+            build_opening(&[project.display().to_string()], Some(&home)).expect("opening");
         assert_eq!(elements.len(), 2);
         assert_eq!(elements[0].kind, ElementKind::System);
         assert_eq!(elements[0].round, None);
         assert_eq!(elements[0].body, "global rules");
         assert_eq!(elements[1].body, "project rules");
+
+        let project_only = build_project_opening(&project).expect("project opening");
+        assert_eq!(project_only.len(), 1);
+        assert_eq!(project_only[0].body, "project rules");
     }
 
     #[test]
-    fn skips_missing_and_blank_files() {
+    fn indexes_global_and_project_skills_in_order() {
+        let root = tempdir().expect("temp dir");
+        let home = root.path().join("home");
+        let project = root.path().join("project");
+        fs::create_dir_all(home.join(".agents")).expect("home dirs");
+        fs::create_dir_all(&project).expect("project dir");
+        write_skill(&home, "beta", "Global beta skill");
+        write_skill(&project, "alpha", "Project alpha skill");
+
+        let elements =
+            build_opening(&[project.display().to_string()], Some(&home)).expect("opening");
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].kind, ElementKind::Skills);
+        assert!(elements[0].body.contains("`beta`: Global beta skill"));
+        assert_eq!(elements[1].kind, ElementKind::Skills);
+        assert!(elements[1].body.contains("`alpha`: Project alpha skill"));
+    }
+
+    #[test]
+    fn skips_missing_and_blank_files_and_ssh_projects() {
         let root = tempdir().expect("temp dir");
         let project = root.path().join("project");
         fs::create_dir_all(&project).expect("project dir");
         fs::write(project.join("AGENTS.md"), "  \n").expect("write");
 
-        let elements = build_opening(Some(&project), None).expect("opening");
+        let elements = build_opening(
+            &[
+                project.display().to_string(),
+                "ssh://catil@box/var/rin".to_string(),
+            ],
+            None,
+        )
+        .expect("opening");
         assert_eq!(elements, Vec::new());
     }
 }

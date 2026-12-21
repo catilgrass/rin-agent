@@ -19,7 +19,6 @@ pub const LINE: u32 = 0x26_2a32;
 pub const LINE_STRONG: u32 = 0x34_3a45;
 pub const LINE_FOCUS: u32 = 0x3a_4657;
 pub const LINE_HOVER: u32 = 0x4a_5568;
-pub const LINE_ACCENT: u32 = 0x3b_4a63;
 pub const FG: u32 = 0xb7_bec8;
 pub const FG_STRONG: u32 = 0xe0_e5ec;
 pub const FG_DIM: u32 = 0x81_8a96;

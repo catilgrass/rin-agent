@@ -2,7 +2,7 @@
 
 ## Introduction
 
-Shared domain model and wire types for Rin: the Markdown session document, the on-disk session tree, pinned directories, input queue rules, opening context loading, request building, config paths, handshake token storage and the loopback protocol.
+Shared domain model and wire types for Rin: the Markdown session document, the on-disk session tree with rename and delete, pinned directories, input queue rules, opening context loading from `AGENTS.md` and skill indexes, request building, config paths, handshake token storage and the loopback protocol.
 
 ## Boundary
 

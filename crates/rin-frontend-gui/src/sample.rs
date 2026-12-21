@@ -1,4 +1,4 @@
-//! Demo values shown until usage, settings and memory are wired to live data.
+//! Demo values shown until usage and memory are wired to live data.
 
 /// One slice of the context usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,15 +79,6 @@ pub const MEMORY: &str = "Related memory: `span_end` failures usually come from 
 
 /// Explanation of the request-only additions shown after the context stream.
 pub const TAIL_NOTE: &str = "Tail additions: tool definitions (read, edit, search, terminal, question); reply format rules; 1 related memory.";
-
-/// Model shown in the settings sheet.
-pub const MODEL: &str = "deepseek-flash";
-/// Shell shown in the settings sheet.
-pub const SHELL: &str = "pwsh";
-/// Image encoding shown in the settings sheet.
-pub const IMAGE_OUTPUT: &str = "base64";
-/// Masked API key shown in the settings sheet.
-pub const API_KEY: &str = "********";
 
 /// A demo image attachment pinned after one element body.
 pub struct ImageNote {

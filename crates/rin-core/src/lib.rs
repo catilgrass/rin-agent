@@ -23,7 +23,7 @@ pub use directories::{
 pub use document::{
     DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
 };
-pub use opening::build_opening;
+pub use opening::{build_opening, build_project_opening};
 pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, DEFAULT_HOST, DEFAULT_PORT, Delta, DeltaKind, Done, FinishReason, FrameError,
@@ -33,5 +33,6 @@ pub use protocol::{
 pub use queue::{LeadSegment, has_segment, take_lead};
 pub use request::{ChatMessage, ChatRole, build_chat_messages};
 pub use sessions::{
-    SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, list_sessions, new_session_path,
+    SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,
+    new_session_path, rename_session,
 };
