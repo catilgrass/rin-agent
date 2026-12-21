@@ -1,0 +1,330 @@
+//! Parsers for element bodies that render with dedicated layouts.
+
+use std::ops::Range;
+
+/// One choice of a blocking question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    /// The option text including its `A. ` prefix.
+    pub text: String,
+    /// Whether the option is marked as recommended.
+    pub recommended: bool,
+}
+
+/// A blocking question parsed from a question element body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The question title without the `Question N:` prefix.
+    pub title: String,
+    /// Selectable options in body order.
+    pub options: Vec<QuestionOption>,
+    /// Free-text answer slot, when the body has an `Other:` line.
+    pub other: Option<String>,
+}
+
+/// Parses the line-based question format into questions.
+///
+/// Empty input and bodies without a `Question N:` line yield no questions, so
+/// the caller can fall back to plain Markdown.
+pub fn parse_questions(body: &str) -> Vec<Question> {
+    let mut questions: Vec<Question> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(title) = question_title(line) {
+            questions.push(Question {
+                title: title.to_string(),
+                options: Vec::new(),
+                other: None,
+            });
+            continue;
+        }
+        let Some(current) = questions.last_mut() else {
+            continue;
+        };
+        if let Some(value) = line.strip_prefix("Other:") {
+            current.other = Some(value.trim().to_string());
+        } else if let Some(option) = parse_option(line) {
+            current.options.push(option);
+        } else if current.options.is_empty() && current.other.is_none() {
+            current.title.push(' ');
+            current.title.push_str(line);
+        }
+    }
+    questions
+}
+
+const RECOMMENDED: &str = "(recommended)";
+
+fn question_title(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("Question ")?;
+    let (_, title) = rest.split_once(':')?;
+    let title = title.trim();
+    (!title.is_empty()).then_some(title)
+}
+
+fn parse_option(line: &str) -> Option<QuestionOption> {
+    let mut chars = line.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_uppercase() || chars.next()? != '.' || chars.next()? != ' ' {
+        return None;
+    }
+    let text = chars.as_str().trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (text, recommended) = text
+        .strip_suffix(RECOMMENDED)
+        .map_or((text, false), |rest| (rest.trim_end(), true));
+    Some(QuestionOption {
+        text: format!("{letter}. {text}"),
+        recommended,
+    })
+}
+
+/// Splits a tool body into its summary line and the foldable output below it.
+pub fn split_tool_body(body: &str) -> (&str, &str) {
+    body.split_once('\n').map_or_else(
+        || (body.trim(), ""),
+        |(summary, rest)| (summary.trim(), rest.trim_matches('\n')),
+    )
+}
+
+/// Splits a tool call summary into the tool name and its argument text.
+pub fn split_tool_call(summary: &str) -> (&str, &str) {
+    let mut parts = summary.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or(summary);
+    let arg = parts.next().map_or("", str::trim_start);
+    (name, arg)
+}
+
+/// Splits a tool result summary at its first comma for a dimmed detail part.
+pub fn split_tool_result(summary: &str) -> (&str, &str) {
+    summary
+        .split_once(", ")
+        .map_or((summary, ""), |(head, tail)| (head, tail.trim()))
+}
+
+/// Returns the non-empty trimmed lines of an answer body.
+pub fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
+/// A control token highlighted inside queue text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueTokenKind {
+    /// A `;;` breakpoint between sendable segments.
+    Breakpoint,
+    /// A leading `/keep` marker that keeps its segment in the queue.
+    Keep,
+}
+
+/// One control token found in queue text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueToken {
+    /// UTF-8 byte range of the token text.
+    pub range: Range<usize>,
+    /// What the token means for queue splitting.
+    pub kind: QueueTokenKind,
+    /// The exact token text at `range`.
+    pub text: &'static str,
+}
+
+/// Finds `;;` breakpoints and valid leading `/keep` markers in queue text.
+///
+/// Tokens never overlap; scanning resumes after each breakpoint so `;;;`
+/// yields one breakpoint for the first two semicolons.
+pub fn queue_tokens(text: &str) -> Vec<QueueToken> {
+    let mut tokens = Vec::new();
+    let mut segment_start = 0;
+    let mut cursor = 0;
+    loop {
+        let next = text[cursor..].find(";;").map(|found| cursor + found);
+        let segment_end = next.unwrap_or(text.len());
+        if let Some(range) = keep_marker(text, segment_start, segment_end) {
+            tokens.push(QueueToken {
+                range,
+                kind: QueueTokenKind::Keep,
+                text: "/keep",
+            });
+        }
+        let Some(start) = next else {
+            break;
+        };
+        tokens.push(QueueToken {
+            range: start..start + 2,
+            kind: QueueTokenKind::Breakpoint,
+            text: ";;",
+        });
+        cursor = start + 2;
+        segment_start = cursor;
+    }
+    tokens
+}
+
+fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
+    let segment = &text[start..end];
+    let trimmed = segment.trim_start();
+    let rest = trimmed.strip_prefix("/keep")?;
+    if !rest.starts_with(char::is_whitespace) || rest.trim().is_empty() {
+        return None;
+    }
+    let marker_start = start + (segment.len() - trimmed.len());
+    Some(marker_start..marker_start + "/keep".len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Question, QuestionOption, QueueToken, QueueTokenKind, answer_lines, parse_questions,
+        queue_tokens, split_tool_body, split_tool_call, split_tool_result,
+    };
+
+    #[test]
+    fn parses_questions_options_and_other() {
+        let body = "Question 1: Pick one\nA. First (recommended)\nB. Second\nOther:\n\
+                    Question 2: Keep going?\nA. Stop\nB. Go\nOther: Go slowly";
+        let questions = parse_questions(body);
+        assert_eq!(questions.len(), 2);
+        assert_eq!(
+            questions.first(),
+            Some(&Question {
+                title: "Pick one".to_string(),
+                options: vec![
+                    QuestionOption {
+                        text: "A. First".to_string(),
+                        recommended: true,
+                    },
+                    QuestionOption {
+                        text: "B. Second".to_string(),
+                        recommended: false,
+                    },
+                ],
+                other: Some(String::new()),
+            })
+        );
+        assert_eq!(
+            questions.get(1),
+            Some(&Question {
+                title: "Keep going?".to_string(),
+                options: vec![
+                    QuestionOption {
+                        text: "A. Stop".to_string(),
+                        recommended: false,
+                    },
+                    QuestionOption {
+                        text: "B. Go".to_string(),
+                        recommended: false,
+                    },
+                ],
+                other: Some("Go slowly".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_bodies_without_questions() {
+        assert_eq!(parse_questions("Just Markdown").first(), None);
+        assert_eq!(parse_questions("A. Not a question").first(), None);
+    }
+
+    #[test]
+    fn splits_tool_bodies_and_summaries() {
+        let body = "read src/main.rs\nline one\nline two";
+        assert_eq!(
+            split_tool_body(body),
+            ("read src/main.rs", "line one\nline two")
+        );
+        assert_eq!(split_tool_body("terminal ls"), ("terminal ls", ""));
+        assert_eq!(
+            split_tool_call("read src/main.rs L1-20"),
+            ("read", "src/main.rs L1-20")
+        );
+        assert_eq!(split_tool_call("terminal"), ("terminal", ""));
+        assert_eq!(
+            split_tool_result("61 lines, 2 unwraps"),
+            ("61 lines", "2 unwraps")
+        );
+        assert_eq!(split_tool_result("terminal"), ("terminal", ""));
+    }
+
+    #[test]
+    fn keeps_non_empty_answer_lines() {
+        let lines: Vec<&str> = answer_lines("Question 1: B\n\n  Question 2: Keep\n").collect();
+        assert_eq!(lines, vec!["Question 1: B", "Question 2: Keep"]);
+    }
+
+    #[test]
+    fn finds_non_overlapping_breakpoints() {
+        assert_eq!(queue_tokens("").first(), None);
+        assert_eq!(queue_tokens("plain text").first(), None);
+        assert_eq!(
+            queue_tokens("a;;b;;c"),
+            vec![
+                QueueToken {
+                    range: 1..3,
+                    kind: QueueTokenKind::Breakpoint,
+                    text: ";;",
+                },
+                QueueToken {
+                    range: 4..6,
+                    kind: QueueTokenKind::Breakpoint,
+                    text: ";;",
+                },
+            ]
+        );
+        assert_eq!(
+            queue_tokens(";;;"),
+            vec![QueueToken {
+                range: 0..2,
+                kind: QueueTokenKind::Breakpoint,
+                text: ";;",
+            }]
+        );
+    }
+
+    #[test]
+    fn finds_keep_markers_only_at_segment_heads_with_a_target() {
+        assert_eq!(
+            queue_tokens("/keep a;; /keep b"),
+            vec![
+                QueueToken {
+                    range: 0..5,
+                    kind: QueueTokenKind::Keep,
+                    text: "/keep",
+                },
+                QueueToken {
+                    range: 7..9,
+                    kind: QueueTokenKind::Breakpoint,
+                    text: ";;",
+                },
+                QueueToken {
+                    range: 10..15,
+                    kind: QueueTokenKind::Keep,
+                    text: "/keep",
+                },
+            ]
+        );
+        assert_eq!(
+            queue_tokens(";;\n  /keep steady"),
+            vec![
+                QueueToken {
+                    range: 0..2,
+                    kind: QueueTokenKind::Breakpoint,
+                    text: ";;",
+                },
+                QueueToken {
+                    range: 5..10,
+                    kind: QueueTokenKind::Keep,
+                    text: "/keep",
+                },
+            ]
+        );
+        assert_eq!(queue_tokens("/keepgoing").first(), None);
+        assert_eq!(queue_tokens("/keep").first(), None);
+        assert_eq!(queue_tokens("/keep ").first(), None);
+        assert_eq!(queue_tokens("hello\n/keep a").first(), None);
+    }
+}

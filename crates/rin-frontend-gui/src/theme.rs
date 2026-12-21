@@ -1,0 +1,110 @@
+//! Palette and theme values taken from the interface blueprint.
+
+use std::sync::Arc;
+
+use gpui::{
+    App, HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _, px, rems, rgb,
+};
+use gpui_component::ActiveTheme as _;
+use gpui_component::highlighter::HighlightTheme;
+use gpui_component::text::TextViewStyle;
+use gpui_component::theme::{Theme, ThemeMode};
+
+pub const BG_CHROME: u32 = 0x15_171b;
+pub const BG_EDITOR: u32 = 0x1a_1d22;
+pub const BG_RAISED: u32 = 0x1f_232a;
+pub const BG_HOVER: u32 = 0x21_252c;
+pub const BG_ACTIVE: u32 = 0x28_2d36;
+pub const LINE: u32 = 0x26_2a32;
+pub const LINE_STRONG: u32 = 0x34_3a45;
+pub const LINE_FOCUS: u32 = 0x3a_4657;
+pub const LINE_HOVER: u32 = 0x4a_5568;
+pub const LINE_ACCENT: u32 = 0x3b_4a63;
+pub const FG: u32 = 0xb7_bec8;
+pub const FG_STRONG: u32 = 0xe0_e5ec;
+pub const FG_DIM: u32 = 0x81_8a96;
+pub const FG_FAINT: u32 = 0x5b_636e;
+pub const ACCENT: u32 = 0x6e_a0ec;
+pub const INLINE_CODE_FG: u32 = 0xc9_d3e0;
+pub const CODE_BLOCK_BG: u32 = 0x14_161a;
+pub const CODE_BLOCK_FG: u32 = 0xae_b8c6;
+pub const AMBER: u32 = 0xd0_a26e;
+pub const RED: u32 = 0xd9_7c7c;
+pub const RING_TRACK: u32 = 0x2b_303a;
+
+/// Builds a color with an explicit alpha factor.
+pub fn tone(hex: u32, alpha: f32) -> Hsla {
+    rgb(hex).opacity(alpha).into()
+}
+
+/// Installs the dark palette and the Noto Sans typography into the component theme.
+pub fn apply(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        theme.font_family = "Noto Sans".into();
+        theme.font_size = px(13.);
+        theme.radius = px(4.);
+        theme.focus_ring = false;
+        theme.colors.background = rgb(BG_EDITOR).into();
+        theme.colors.foreground = rgb(FG).into();
+        theme.colors.muted = rgb(BG_RAISED).into();
+        theme.colors.muted_foreground = rgb(FG_DIM).into();
+        theme.colors.border = rgb(LINE).into();
+        theme.colors.input = rgb(BG_EDITOR).into();
+        theme.colors.primary = rgb(ACCENT).into();
+        theme.colors.primary_foreground = rgb(BG_CHROME).into();
+        theme.colors.accent = rgb(BG_RAISED).into();
+        theme.colors.caret = rgb(FG_STRONG).into();
+        theme.colors.selection = tone(ACCENT, 0.28);
+        theme.colors.scrollbar = rgb(BG_EDITOR).into();
+        theme.colors.scrollbar_thumb = rgb(LINE_STRONG).into();
+        theme.colors.scrollbar_thumb_hover = rgb(LINE_HOVER).into();
+    });
+}
+
+/// Returns the resolved monospace family for code, tool rows and compact labels.
+pub fn mono(cx: &App) -> SharedString {
+    cx.theme().mono_font_family.clone()
+}
+
+/// Builds the Markdown presentation for context elements at the given zoom.
+pub fn markdown_style(zoom: f32) -> TextViewStyle {
+    let code_block = StyleRefinement::default()
+        .bg(rgb(CODE_BLOCK_BG))
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(4. * zoom))
+        .p(px(8. * zoom))
+        .text_size(px(11.5 * zoom))
+        .text_color(rgb(CODE_BLOCK_FG));
+    let heading_font_size = Arc::new(move |level: u8, _base: Pixels| match level {
+        1 => px(14. * zoom),
+        2 => px(13.5 * zoom),
+        _ => px(13. * zoom),
+    });
+    TextViewStyle {
+        paragraph_gap: rems(0.6 * zoom),
+        heading_base_font_size: px(13. * zoom),
+        heading_font_size: Some(heading_font_size),
+        highlight_theme: HighlightTheme::default_dark(),
+        code_block,
+        table: StyleRefinement::default(),
+        table_head: StyleRefinement::default(),
+        table_cell: StyleRefinement::default(),
+        inline_code: HighlightStyle {
+            color: Some(rgb(INLINE_CODE_FG).into()),
+            background_color: Some(rgb(BG_RAISED).into()),
+            ..Default::default()
+        },
+        is_dark: true,
+    }
+}
+
+/// Refines inline code boxes to the blueprint's bordered chips at the given zoom.
+pub fn inline_code_refinement(zoom: f32) -> StyleRefinement {
+    StyleRefinement::default()
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(3. * zoom))
+        .px(px(4. * zoom))
+}

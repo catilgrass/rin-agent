@@ -1,0 +1,2410 @@
+//! The main window view: top bar, context document and the input queue.
+
+use std::collections::BTreeSet;
+
+use gpui::{
+    AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Svg, Window, canvas, div,
+    prelude::FluentBuilder as _, px, relative, rgb, svg,
+};
+use gpui_component::input::{
+    InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
+    TextareaState,
+};
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
+use rin_core::{Element, ElementKind, InputLock, Permission, Session, has_segment};
+
+use crate::content::{self, QueueTokenKind};
+use crate::icons;
+use crate::sample;
+use crate::theme;
+use crate::theme::tone;
+
+/// Pixels above the bottom that still count as stuck to the bottom.
+const BOTTOM_SLACK: f32 = 24.;
+/// Lowest UI scale reachable with Ctrl + wheel.
+const ZOOM_MIN: f32 = 0.5;
+/// Highest UI scale reachable with Ctrl + wheel.
+const ZOOM_MAX: f32 = 3.;
+/// Scale multiplier applied per whole wheel step.
+const ZOOM_STEP: f32 = 1.1;
+/// Pixel scroll delta that counts as one wheel step before clamping.
+const ZOOM_WHEEL_PIXELS: f32 = 40.;
+
+/// Identifies one question option: element index, question index, option index.
+type OptionKey = (usize, usize, usize);
+
+/// Which popover or drawer is open, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    None,
+    Permissions,
+    Usage,
+    Sessions,
+    Settings,
+}
+
+/// Which edge a sheet attaches to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetSide {
+    Left,
+    Right,
+}
+
+/// Permission modes listed in the permission popover, in display order.
+const PERMISSIONS: [Permission; 5] = [
+    Permission::Chat,
+    Permission::ReadOnly,
+    Permission::AskAll,
+    Permission::AskTerminal,
+    Permission::Allow,
+];
+
+/// Toggle states shown in the usage popover and the settings sheet.
+#[derive(Clone, Copy)]
+struct Settings {
+    auto_compact: bool,
+    memory_enabled: bool,
+}
+
+/// Blueprint pixel lengths scaled by the current zoom factor.
+#[derive(Clone, Copy)]
+struct Scale(f32);
+
+impl Scale {
+    fn px(self, value: f32) -> Pixels {
+        px(value * self.0)
+    }
+}
+
+pub struct RinView {
+    session: Session,
+    input: Entity<TextareaState>,
+    scroll: ScrollHandle,
+    stick: bool,
+    playing: bool,
+    zoom: f32,
+    overlay: Overlay,
+    settings: Settings,
+    threshold: Entity<SliderState>,
+    threshold_percent: f32,
+    collapsed_folders: BTreeSet<usize>,
+    expanded: BTreeSet<usize>,
+    selected_options: BTreeSet<OptionKey>,
+    markdown: gpui_component::text::TextViewStyle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RinView {
+    pub fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        let session = sample::build();
+        let input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .placeholder("Queue")
+                .default_value(sample::QUEUE);
+            if let Err(error) = state.set_tokens(queue_content(sample::QUEUE), cx) {
+                eprintln!("rin: initial queue tokens rejected: {error}");
+            }
+            state
+        });
+        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            this.on_input_event(&input, event, cx);
+        });
+        let threshold = cx.new(|_| {
+            SliderState::new()
+                .min(50.)
+                .max(95.)
+                .step(1.)
+                .default_value(80.)
+        });
+        let threshold_subscription =
+            cx.subscribe(&threshold, |this, _state, event: &SliderEvent, cx| {
+                this.on_threshold_event(event, cx);
+            });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_bottom();
+        // The first frame measures Markdown after the initial scroll request, so one follow-up
+        // pass keeps the bottom pinned once the real content height is known.
+        cx.on_next_frame(window, |this, _window, cx| {
+            if this.stick {
+                this.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        });
+        Self {
+            session,
+            input,
+            scroll,
+            stick: true,
+            playing: false,
+            zoom: 1.,
+            overlay: Overlay::None,
+            settings: Settings {
+                auto_compact: true,
+                memory_enabled: false,
+            },
+            threshold,
+            threshold_percent: 80.,
+            collapsed_folders: sample::collapsed_folders(),
+            expanded: sample::expanded(),
+            selected_options: sample::selected_options(),
+            markdown: theme::markdown_style(1.),
+            _subscriptions: vec![subscription, threshold_subscription],
+        }
+    }
+
+    fn on_input_event(
+        &mut self,
+        input: &Entity<TextareaState>,
+        event: &InputEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let text = input.read(cx).value();
+                let content = queue_content(&text);
+                if let Err(error) = input.update(cx, |state, cx| state.set_tokens(content, cx)) {
+                    eprintln!("rin: queue token sync skipped: {error}");
+                }
+                if self.stick {
+                    self.scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => self.toggle_play(cx),
+            InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    fn on_jump_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stick = true;
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn on_insert_breakpoint(
+        &mut self,
+        _event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.insert(";;", window, cx);
+            state.focus(window, cx);
+        });
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn on_cycle_lock(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.session.front.input_lock = match self.session.front.input_lock {
+            InputLock::Open => InputLock::HalfOpen,
+            InputLock::HalfOpen => InputLock::Closed,
+            InputLock::Closed => InputLock::Open,
+        };
+        cx.notify();
+    }
+
+    fn on_play_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.toggle_play(cx);
+    }
+
+    fn on_select_option(&mut self, key: OptionKey, cx: &mut Context<'_, Self>) {
+        let (element, question, _) = key;
+        self.selected_options
+            .retain(|&(row, q, _)| row != element || q != question);
+        self.selected_options.insert(key);
+        cx.notify();
+    }
+
+    fn on_threshold_event(&mut self, event: &SliderEvent, cx: &mut Context<'_, Self>) {
+        if let SliderEvent::Change(value) = event {
+            self.threshold_percent = value.end();
+            cx.notify();
+        }
+    }
+
+    fn toggle_overlay(&mut self, overlay: Overlay, cx: &mut Context<'_, Self>) {
+        self.overlay = if self.overlay == overlay {
+            Overlay::None
+        } else {
+            overlay
+        };
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, cx: &mut Context<'_, Self>) {
+        if self.overlay != Overlay::None {
+            self.overlay = Overlay::None;
+            cx.notify();
+        }
+    }
+
+    fn on_select_permission(&mut self, permission: Permission, cx: &mut Context<'_, Self>) {
+        self.session.front.permission = permission;
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    fn on_select_session(&mut self, name: &'static str, cx: &mut Context<'_, Self>) {
+        self.session.front.desc = Some(name.to_string());
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    fn on_toggle_folder(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if !self.collapsed_folders.remove(&index) {
+            self.collapsed_folders.insert(index);
+        }
+        cx.notify();
+    }
+
+    fn on_add_project(&mut self, path: &'static str, cx: &mut Context<'_, Self>) {
+        if !self
+            .session
+            .front
+            .projects
+            .iter()
+            .any(|project| project == path)
+        {
+            self.session.front.projects.push(path.to_string());
+        }
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<'_, Self>) {
+        if self.playing {
+            self.playing = false;
+        } else if has_segment(&self.input.read(cx).value()) {
+            self.playing = true;
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if !self.expanded.remove(&index) {
+            self.expanded.insert(index);
+        }
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<'_, Self>) {
+        if (zoom - self.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.zoom = zoom;
+        self.markdown = theme::markdown_style(zoom);
+        if self.stick {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn zoom_canvas(cx: &Context<'_, Self>) -> AnyElement {
+        let view = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
+                    // Capture phase runs before any scrollable handles the wheel, so zooming
+                    // never leaves the context or the textarea scrolled.
+                    if phase != DispatchPhase::Capture || !event.modifiers.control {
+                        return;
+                    }
+                    let lines = zoom_lines(&event.delta);
+                    if lines.abs() < f32::EPSILON {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        let zoom = zoom_after(this.zoom, lines);
+                        this.set_zoom(zoom, cx);
+                    });
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_top_bar(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let title = self
+            .session
+            .front
+            .desc
+            .clone()
+            .unwrap_or_else(|| "rin".to_string());
+        let (perm_icon, perm_color) = permission_icon(self.session.front.permission);
+        let tree = with_tooltip(
+            Self::icon_button(s, "top-tree", icons::tree_structure(), tone(theme::FG, 0.6))
+                .when(self.overlay == Overlay::Sessions, |button| {
+                    button.bg(rgb(theme::BG_HOVER))
+                }),
+            "Sessions",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_overlay(Overlay::Sessions, cx);
+        }));
+        let perm = with_tooltip(
+            Self::icon_button(s, "top-perm", perm_icon(), perm_color)
+                .when(self.overlay == Overlay::Permissions, |button| {
+                    button.bg(rgb(theme::BG_HOVER))
+                }),
+            "Permissions",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_overlay(Overlay::Permissions, cx);
+        }));
+        let usage = with_tooltip(
+            Self::usage_button(s, sample::usage_total())
+                .when(self.overlay == Overlay::Usage, |button| {
+                    button.bg(rgb(theme::BG_HOVER))
+                }),
+            "Context usage",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_overlay(Overlay::Usage, cx);
+        }));
+        let gear = with_tooltip(
+            Self::icon_button(s, "top-gear", icons::gear_six(), tone(theme::FG, 0.6))
+                .when(self.overlay == Overlay::Settings, |button| {
+                    button.bg(rgb(theme::BG_HOVER))
+                }),
+            "Settings",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_overlay(Overlay::Settings, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .h(s.px(36.))
+            .flex_none()
+            .px(s.px(8.))
+            .bg(rgb(theme::BG_CHROME))
+            .border_b_1()
+            .border_color(rgb(theme::LINE))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(tree)
+                    .child(
+                        div()
+                            .text_size(s.px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::FG_STRONG))
+                            .pl(s.px(2.))
+                            .truncate()
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(1.))
+                    .flex_none()
+                    .child(perm)
+                    .child(usage)
+                    .child(gear),
+            )
+            .into_any_element()
+    }
+
+    fn render_meta(&self, mono: &SharedString) -> AnyElement {
+        let s = Scale(self.zoom);
+        let chips = self
+            .session
+            .front
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| {
+                let icon = if project.starts_with("ssh://") {
+                    icons::globe()
+                } else {
+                    icons::folder_simple()
+                };
+                div()
+                    .id(("project", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .pl(s.px(5.))
+                    .pr(s.px(7.))
+                    .py(s.px(2.))
+                    .border_1()
+                    .border_color(rgb(theme::LINE))
+                    .rounded(s.px(4.))
+                    .max_w(s.px(210.))
+                    .font_family(mono.clone())
+                    .text_size(s.px(11.))
+                    .text_color(rgb(theme::FG_DIM))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Associated project (metadata, not in context)")
+                            .build(window, cx)
+                    })
+                    .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+                    .child(div().min_w_0().truncate().child(project.clone()))
+            });
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(10.))
+            .flex_none()
+            .px(s.px(14.))
+            .py(s.px(6.))
+            .bg(rgb(theme::BG_EDITOR))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .children(chips),
+            )
+            .child(with_tooltip(
+                div()
+                    .id("index-count")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(3.))
+                    .flex_none()
+                    .child(
+                        icons::database()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::FG_FAINT, 0.9)),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_FAINT))
+                            .child(sample::INDEX_COUNT),
+                    ),
+                "Indexed files",
+            ))
+            .into_any_element()
+    }
+
+    fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let mono = theme::mono(cx);
+        let mut content: Vec<AnyElement> = Vec::with_capacity(self.session.elements.len() + 2);
+        for (index, element) in self.session.elements.iter().enumerate() {
+            content.push(self.render_element(&mono, index, element, cx));
+        }
+        content.push(self.render_memory());
+        content.push(self.render_input_box(&mono, window, cx));
+        div()
+            .id("context")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(|_this, _event: &ScrollEvent, window, cx| {
+                // The scroll offset updates after user listeners run, so read it once the
+                // frame settles.
+                cx.on_next_frame(window, |this, _window, cx| {
+                    let offset = this.scroll.offset();
+                    let max = this.scroll.max_offset();
+                    let at_bottom = near_bottom(offset.y, max.y);
+                    if this.stick != at_bottom {
+                        this.stick = at_bottom;
+                        cx.notify();
+                    }
+                });
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .children(content),
+            )
+            .into_any_element()
+    }
+
+    fn render_element(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let md = |slot: usize, text: &str| self.markdown(view_id("md", index, slot), text);
+        let (icon, label, body): (Svg, &'static str, AnyElement) = match element.kind {
+            ElementKind::System => (icons::gear_six(), "System prompt", md(0, &element.body)),
+            ElementKind::Skills => (icons::books(), "Skill index", md(0, &element.body)),
+            ElementKind::User => {
+                let mut body = vec![md(0, &element.body)];
+                if index == sample::IMAGE.element {
+                    body.push(Self::image_chip(
+                        s,
+                        mono,
+                        index,
+                        sample::IMAGE.name,
+                        sample::IMAGE.dims,
+                    ));
+                }
+                (
+                    icons::user(),
+                    "User",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .children(body)
+                        .into_any_element(),
+                )
+            }
+            ElementKind::Thinking => (
+                icons::brain(),
+                "Thinking",
+                div()
+                    .opacity(0.78)
+                    .italic()
+                    .child(md(0, &element.body))
+                    .into_any_element(),
+            ),
+            ElementKind::Assistant => (
+                icons::sparkle(),
+                "Assistant",
+                self.assistant_body(mono, index, &element.body),
+            ),
+            ElementKind::ToolCall => (
+                icons::wrench(),
+                "Tool call",
+                self.tool_body(mono, index, &element.body, true, cx),
+            ),
+            ElementKind::ToolResult => (
+                icons::file_text(),
+                "Tool result",
+                self.tool_body(mono, index, &element.body, false, cx),
+            ),
+            ElementKind::Question => (
+                icons::question(),
+                "Question",
+                self.question_body(index, &element.body, cx),
+            ),
+            ElementKind::Answer => (
+                icons::check_square(),
+                "Answer",
+                Self::answer_body(s, &element.body),
+            ),
+        };
+        let gutter = Self::gutter_icon(s, ("gutter", index), icon, label);
+        Self::element_row(s, ("el", index), vec![gutter], body, None)
+    }
+
+    fn render_memory(&self) -> AnyElement {
+        let s = Scale(self.zoom);
+        let body = self.markdown(view_id("mem", 0, 0), sample::MEMORY);
+        let gutter = vec![
+            with_tooltip(
+                div()
+                    .id("gutter-memory")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(s.px(3.))
+                    .child(
+                        icons::database()
+                            .size(s.px(14.))
+                            .text_color(tone(theme::FG, 0.55)),
+                    )
+                    .child(
+                        icons::eye_slash()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::FG, 0.35)),
+                    ),
+                "Related memory: request only, not stored in the session",
+            )
+            .into_any_element(),
+        ];
+        let memory = Self::element_row(s, ("memory", 0_usize), gutter, body, Some(0.62));
+        let tail = div()
+            .id("req-tail")
+            .group("req-tail")
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .flex_none()
+            .w_full()
+            .pt(s.px(10.))
+            .pb(s.px(6.))
+            .pl(s.px(8.))
+            .pr(s.px(16.))
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::LINE)))
+            .child(
+                icons::plugs_connected()
+                    .size(s.px(10.))
+                    .text_color(tone(theme::FG, 0.4))
+                    .group_hover("req-tail", |style| style.text_color(tone(theme::FG, 0.9))),
+            )
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::LINE)))
+            .child(
+                div()
+                    .absolute()
+                    .left(s.px(14.))
+                    .right(s.px(14.))
+                    .bottom_full()
+                    .mb(s.px(2.))
+                    .p(s.px(6.))
+                    .px(s.px(8.))
+                    .rounded(s.px(4.))
+                    .bg(rgb(theme::BG_RAISED))
+                    .border_1()
+                    .border_color(rgb(theme::LINE_STRONG))
+                    .shadow_lg()
+                    .text_size(s.px(11.5))
+                    .text_color(rgb(theme::FG_DIM))
+                    .opacity(0.)
+                    .group_hover("req-tail", |style| style.opacity(1.))
+                    .child(sample::TAIL_NOTE),
+            )
+            .into_any_element();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(memory)
+            .child(tail)
+            .into_any_element()
+    }
+
+    fn render_input_box(
+        &self,
+        mono: &SharedString,
+        window: &Window,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let field = Textarea::new(&self.input)
+            .appearance(false)
+            .bordered(false)
+            .size_full()
+            .font_family("Noto Sans")
+            .text_size(s.px(13.))
+            .text_color(rgb(theme::FG_STRONG))
+            .token(move |context, _window, cx| token_chip(context, cx, s));
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .h(s.px(106.))
+            .border_t_1()
+            .border_color(rgb(if focused {
+                theme::LINE_FOCUS
+            } else {
+                theme::LINE
+            }))
+            .bg(rgb(theme::BG_EDITOR))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(field))
+            .child(self.render_input_footer(mono, cx))
+            .into_any_element()
+    }
+
+    fn render_input_footer(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        div()
+            .flex_none()
+            .h(s.px(28.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pl(s.px(12.))
+            .pr(s.px(8.))
+            .pb(s.px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(Self::breakpoint_button(s, mono, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .child(self.lock_button(mono, cx))
+                    .child(self.play_button(cx)),
+            )
+            .into_any_element()
+    }
+
+    fn breakpoint_button(s: Scale, mono: &SharedString, cx: &Context<'_, Self>) -> Stateful<Div> {
+        let button = div()
+            .id("bp-btn")
+            .h(s.px(20.))
+            .px(s.px(6.))
+            .flex()
+            .items_center()
+            .flex_none()
+            .rounded(s.px(3.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE))
+            .font_family(mono.clone())
+            .text_size(s.px(11.))
+            .text_color(rgb(theme::FG_DIM))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(tone(theme::ACCENT, 0.13))
+                    .border_color(rgb(theme::LINE_ACCENT))
+                    .text_color(rgb(theme::ACCENT))
+            })
+            .active(|style| style.bg(tone(theme::ACCENT, 0.2)))
+            .on_click(cx.listener(Self::on_insert_breakpoint))
+            .child(";;");
+        with_tooltip(button, "Insert breakpoint (;;)")
+    }
+
+    fn lock_button(&self, mono: &SharedString, cx: &Context<'_, Self>) -> Stateful<Div> {
+        let s = Scale(self.zoom);
+        let (label, icon, tip): (&str, fn() -> Svg, &'static str) =
+            match self.session.front.input_lock {
+                InputLock::Open => (
+                    "UNLOCK",
+                    icons::lock_simple_open,
+                    "Input lock: open, the model edits the queue freely",
+                ),
+                InputLock::HalfOpen => (
+                    "HALF",
+                    icons::lock_simple,
+                    "Input lock: half open, the model edits only /keep segments",
+                ),
+                InputLock::Closed => (
+                    "LOCKED",
+                    icons::lock_simple_fill,
+                    "Input lock: locked, the model asks before editing",
+                ),
+            };
+        let button = div()
+            .id("lock-btn")
+            .h(s.px(22.))
+            .w(s.px(80.))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(s.px(5.))
+            .rounded(s.px(11.))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .bg(rgb(theme::BG_RAISED))
+            .font_family(mono.clone())
+            .text_size(s.px(10.))
+            .text_color(rgb(theme::FG_DIM))
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(rgb(theme::BG_HOVER))
+                    .border_color(rgb(theme::LINE_HOVER))
+            })
+            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .on_click(cx.listener(Self::on_cycle_lock))
+            .child(label)
+            .child(icon().size(s.px(11.)).text_color(rgb(theme::FG_DIM)));
+        with_tooltip(button, tip)
+    }
+
+    fn play_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
+        let s = Scale(self.zoom);
+        let has = has_segment(&self.input.read(cx).value());
+        let enabled = self.playing || has;
+        let tip = if self.playing {
+            "Stop playing"
+        } else if has {
+            "Continue playing (Ctrl+Enter)"
+        } else {
+            "Queue is empty, nothing to send"
+        };
+        let hover = if self.playing {
+            tone(theme::RED, 0.2)
+        } else {
+            tone(theme::ACCENT, 0.22)
+        };
+        let background = if self.playing {
+            Some(tone(theme::RED, 0.13))
+        } else if has {
+            Some(tone(theme::ACCENT, 0.13))
+        } else {
+            None
+        };
+        let color: Hsla = if self.playing {
+            rgb(theme::RED).into()
+        } else if has {
+            rgb(theme::ACCENT).into()
+        } else {
+            tone(theme::FG, 0.22)
+        };
+        let icon = if self.playing {
+            icons::stop_fill()
+        } else {
+            icons::play_fill()
+        };
+        let button = div()
+            .id("play-btn")
+            .size(s.px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(s.px(13.))
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            })
+            .on_click(cx.listener(Self::on_play_click))
+            .child(icon.size(s.px(14.)).text_color(color));
+        let button = match background {
+            Some(background) => button.bg(background),
+            None => button,
+        };
+        with_tooltip(button, tip)
+    }
+
+    fn render_jump_button(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let button = div()
+            .id("jump-btn")
+            .absolute()
+            .right(s.px(14.))
+            .bottom(s.px(14.))
+            .size(s.px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(s.px(14.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .on_click(cx.listener(Self::on_jump_click))
+            .child(
+                icons::arrow_down()
+                    .size(s.px(14.))
+                    .text_color(tone(theme::FG, 0.65)),
+            );
+        with_tooltip(button, "Jump to bottom").into_any_element()
+    }
+
+    fn markdown(&self, id: SharedString, text: &str) -> AnyElement {
+        let s = Scale(self.zoom);
+        TextView::markdown(id, text.to_owned())
+            .style(self.markdown.clone())
+            .selectable(true)
+            .scrollable(false)
+            .text_size(s.px(13.))
+            .inline_code_style(theme::inline_code_refinement(self.zoom))
+            .w_full()
+            .into_any_element()
+    }
+
+    fn assistant_body(&self, mono: &SharedString, index: usize, body: &str) -> AnyElement {
+        let s = Scale(self.zoom);
+        let Some((before, after)) = body.split_once(";;") else {
+            return self.markdown(view_id("md", index, 0), body);
+        };
+        let mut parts: Vec<AnyElement> = Vec::new();
+        if !before.trim().is_empty() {
+            parts.push(self.markdown(view_id("md", index, 0), before));
+        }
+        parts.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(6.))
+                .my(s.px(7.))
+                .child(
+                    div()
+                        .px(s.px(3.))
+                        .rounded(s.px(3.))
+                        .bg(tone(theme::ACCENT, 0.13))
+                        .font_family(mono.clone())
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::ACCENT))
+                        .child(";;"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .border_t_1()
+                        .border_dashed()
+                        .border_color(rgb(theme::LINE_STRONG)),
+                )
+                .into_any_element(),
+        );
+        if !after.trim().is_empty() {
+            parts.push(
+                div()
+                    .opacity(0.5)
+                    .child(self.markdown(view_id("md", index, 1), after))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .children(parts)
+            .into_any_element()
+    }
+
+    fn tool_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        body: &str,
+        is_call: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let (summary, rest) = content::split_tool_body(body);
+        let open = self.expanded.contains(&index);
+        let (primary, detail) = if is_call {
+            content::split_tool_call(summary)
+        } else {
+            content::split_tool_result(summary)
+        };
+        let caret = if open {
+            icons::caret_down()
+        } else {
+            icons::caret_right()
+        };
+        let row = div()
+            .id(("fold", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.toggle_fold(index, cx);
+            }))
+            .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono.clone())
+                    .text_size(s.px(12.))
+                    .text_color(rgb(theme::FG))
+                    .child(primary.to_owned()),
+            )
+            .when(!detail.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(s.px(12.))
+                        .text_color(rgb(if is_call {
+                            theme::FG_DIM
+                        } else {
+                            theme::FG_FAINT
+                        }))
+                        .child(detail.to_owned()),
+                )
+            });
+        let fold = div()
+            .mt(s.px(6.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::CODE_BLOCK_BG))
+            .border_1()
+            .border_color(rgb(theme::LINE))
+            .rounded(s.px(4.))
+            .px(s.px(10.))
+            .py(s.px(8.))
+            .font_family(mono.clone())
+            .text_size(s.px(11.5))
+            .text_color(rgb(theme::CODE_BLOCK_FG))
+            .children(rest.lines().map(|line| {
+                let color = if line.contains("FAILED") {
+                    theme::RED
+                } else {
+                    theme::CODE_BLOCK_FG
+                };
+                let text = if line.is_empty() { " " } else { line };
+                div().text_color(rgb(color)).child(text.to_owned())
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(row)
+            .when(open && !rest.is_empty(), |this| this.child(fold))
+            .into_any_element()
+    }
+
+    fn question_body(&self, index: usize, body: &str, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let questions = content::parse_questions(body);
+        if questions.is_empty() {
+            return self.markdown(view_id("md", index, 0), body);
+        }
+        let items = questions
+            .iter()
+            .enumerate()
+            .map(|(question_index, question)| {
+                let title = TextView::markdown(
+                    view_id("qt", index, question_index),
+                    question.title.clone(),
+                )
+                .selectable(true)
+                .scrollable(false)
+                .text_size(s.px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme::FG_STRONG))
+                .into_any_element();
+                let options = div().flex().flex_col().gap(s.px(2.)).ml(s.px(1.)).children(
+                    question
+                        .options
+                        .iter()
+                        .enumerate()
+                        .map(|(option_index, option)| {
+                            self.question_option(
+                                s,
+                                (index, question_index, option_index),
+                                option,
+                                cx,
+                            )
+                        }),
+                );
+                let other = question
+                    .other
+                    .as_ref()
+                    .map(|value| Self::question_other(s, value));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s.px(4.))
+                    .child(title)
+                    .child(options)
+                    .children(other)
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(s.px(8.))
+            .w_full()
+            .children(items)
+            .into_any_element()
+    }
+
+    fn question_option(
+        &self,
+        s: Scale,
+        key: OptionKey,
+        option: &content::QuestionOption,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let selected = self.selected_options.contains(&key);
+        let icon = if selected {
+            icons::check_square_fill()
+        } else {
+            icons::square()
+        };
+        let icon_color: Hsla = if selected {
+            rgb(theme::ACCENT).into()
+        } else {
+            tone(theme::FG, 0.4)
+        };
+        let row = div()
+            .id(option_id(key))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .ml(s.px(-2.))
+            .px(s.px(2.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(tone(theme::FG, 0.05)))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.on_select_option(key, cx);
+            }))
+            .child(icon.size(s.px(12.)).text_color(icon_color))
+            .child(
+                div()
+                    .text_size(s.px(12.5))
+                    .text_color(rgb(if selected {
+                        theme::FG_STRONG
+                    } else {
+                        theme::FG
+                    }))
+                    .child(option.text.clone()),
+            );
+        if option.recommended {
+            row.child(icons::star().size(s.px(10.)).text_color(rgb(theme::ACCENT)))
+        } else {
+            row
+        }
+    }
+
+    fn question_other(s: Scale, value: &str) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .ml(s.px(1.))
+            .child(
+                icons::square()
+                    .size(s.px(12.))
+                    .text_color(tone(theme::FG, 0.4)),
+            )
+            .child(
+                div()
+                    .text_size(s.px(12.5))
+                    .text_color(rgb(theme::FG_DIM))
+                    .child("Other:"),
+            )
+            .child(
+                div()
+                    .min_w(s.px(60.))
+                    .min_h(s.px(15.))
+                    .border_b_1()
+                    .border_color(rgb(theme::LINE_STRONG))
+                    .pl(s.px(2.))
+                    .pr(s.px(4.))
+                    .text_size(s.px(12.5))
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child(value.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    fn answer_body(s: Scale, body: &str) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(s.px(2.))
+            .children(content::answer_lines(body).map(|line| {
+                div()
+                    .text_size(s.px(12.5))
+                    .text_color(rgb(theme::FG))
+                    .child(line.to_owned())
+            }))
+            .into_any_element()
+    }
+
+    fn image_chip(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        name: &str,
+        dims: &str,
+    ) -> AnyElement {
+        let group = view_id("img-chip", index, 0);
+        let thumb = div()
+            .absolute()
+            .left_0()
+            .bottom_full()
+            .mb(s.px(6.))
+            .w(s.px(132.))
+            .h(s.px(82.))
+            .flex()
+            .flex_col()
+            .gap(s.px(4.))
+            .p(s.px(8.))
+            .rounded(s.px(4.))
+            .bg(rgb(0x10_1216))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .opacity(0.)
+            .group_hover(group.clone(), |style| style.opacity(1.))
+            .child(Self::image_bar(s, 0.55, 0x39_404b))
+            .child(Self::image_bar(s, 1., 0x39_404b))
+            .child(Self::image_bar(s, 1., 0xb4_585c))
+            .child(Self::image_bar(s, 1., 0x39_404b))
+            .child(Self::image_bar(s, 0.55, 0x39_404b))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(s.px(9.))
+                    .text_color(rgb(theme::FG_FAINT))
+                    .child(name.to_owned()),
+            );
+        div()
+            .id(("image-chip", index))
+            .group(group)
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
+            .mt(s.px(6.))
+            .self_start()
+            .pl(s.px(5.))
+            .pr(s.px(7.))
+            .py(s.px(3.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE))
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(theme::LINE_STRONG)))
+            .child(
+                icons::image()
+                    .size(s.px(12.))
+                    .text_color(tone(theme::FG, 0.55)),
+            )
+            .child(
+                div()
+                    .text_size(s.px(11.5))
+                    .text_color(rgb(theme::FG_DIM))
+                    .child(name.to_owned()),
+            )
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(s.px(10.))
+                    .text_color(rgb(theme::FG_FAINT))
+                    .child(dims.to_owned()),
+            )
+            .child(thumb)
+            .into_any_element()
+    }
+
+    fn image_bar(s: Scale, width: f32, color: u32) -> AnyElement {
+        div()
+            .h(s.px(3.))
+            .w(relative(width))
+            .rounded(s.px(1.))
+            .bg(rgb(color))
+            .into_any_element()
+    }
+
+    fn element_row(
+        s: Scale,
+        id: impl Into<ElementId>,
+        gutter: Vec<AnyElement>,
+        body: AnyElement,
+        opacity: Option<f32>,
+    ) -> AnyElement {
+        let row = div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(4.))
+            .flex_none()
+            .py(s.px(8.))
+            .pl(s.px(6.))
+            .pr(s.px(16.));
+        let row = match opacity {
+            Some(opacity) => row.opacity(opacity),
+            None => row,
+        };
+        row.hover(|style| style.bg(tone(0xff_ffff, 0.018)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w(s.px(28.))
+                    .flex_none()
+                    .pt(s.px(3.))
+                    .gap(s.px(3.))
+                    .children(gutter),
+            )
+            .child(div().flex().flex_col().flex_1().min_w_0().child(body))
+            .into_any_element()
+    }
+
+    fn gutter_icon(
+        s: Scale,
+        id: impl Into<ElementId>,
+        icon: Svg,
+        label: &'static str,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .child(icon.size(s.px(14.)).text_color(tone(theme::FG, 0.55)))
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .into_any_element()
+    }
+
+    fn icon_button(s: Scale, id: &'static str, icon: Svg, color: Hsla) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(s.px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .child(icon.size(s.px(15.)).text_color(color))
+    }
+
+    fn usage_button(s: Scale, percent: u8) -> Stateful<Div> {
+        let ring = s.px(15.);
+        div()
+            .id("top-usage")
+            .size(s.px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .child(
+                div()
+                    .relative()
+                    .size(ring)
+                    .child(
+                        usage_track()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(ring)
+                            .text_color(rgb(theme::RING_TRACK)),
+                    )
+                    .child(
+                        usage_arc(percent)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(ring)
+                            .text_color(rgb(theme::ACCENT)),
+                    ),
+            )
+    }
+
+    fn render_overlay(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        match self.overlay {
+            Overlay::None => None,
+            Overlay::Permissions => Some(self.render_permissions_popover(cx)),
+            Overlay::Usage => Some(self.render_usage_popover(cx)),
+            Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
+            Overlay::Settings => Some(self.render_settings_sheet(cx)),
+        }
+    }
+
+    fn render_permissions_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let items = PERMISSIONS.iter().enumerate().map(|(index, &permission)| {
+            let (icon, color) = permission_icon(permission);
+            let active = self.session.front.permission == permission;
+            let row = div()
+                .id(("perm-item", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(7.))
+                .w_full()
+                .px(s.px(7.))
+                .py(s.px(5.))
+                .rounded(s.px(4.))
+                .cursor_pointer()
+                .text_size(s.px(11.5))
+                .text_color(rgb(if active { theme::FG_STRONG } else { theme::FG }))
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.on_select_permission(permission, cx);
+                }))
+                .child(icon().size(s.px(13.)).text_color(color))
+                .child(div().flex_1().child(permission_label(permission)))
+                .when(active, |row| {
+                    row.child(
+                        icons::check()
+                            .size(s.px(12.))
+                            .text_color(rgb(theme::ACCENT)),
+                    )
+                });
+            with_tooltip(row, permission_tip(permission)).into_any_element()
+        });
+        div()
+            .id("perm-pop")
+            .occlude()
+            .absolute()
+            .top(s.px(40.))
+            .right(s.px(8.))
+            .min_w(s.px(150.))
+            .p(s.px(4.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .rounded(s.px(6.))
+            .shadow_lg()
+            .children(items)
+            .into_any_element()
+    }
+
+    fn render_usage_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        div()
+            .id("usage-pop")
+            .occlude()
+            .absolute()
+            .top(s.px(40.))
+            .right(s.px(8.))
+            .w(s.px(204.))
+            .pt(s.px(10.))
+            .px(s.px(10.))
+            .pb(s.px(8.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .rounded(s.px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(10.))
+                    .child(Self::usage_donut(s))
+                    .child(Self::usage_legend(s, &mono)),
+            )
+            .child(self.usage_controls(s, cx))
+            .into_any_element()
+    }
+
+    fn usage_donut(s: Scale) -> AnyElement {
+        let size = s.px(68.);
+        let mut cumulative = 0_f32;
+        // One Svg layer per slice because an Svg is a single-color alpha mask.
+        let mut arcs: Vec<AnyElement> = Vec::with_capacity(sample::USAGE.len());
+        for slice in &sample::USAGE {
+            let percent = f32::from(slice.percent);
+            arcs.push(
+                usage_slice_arc(percent, cumulative)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(size)
+                    .text_color(rgb(slice.color))
+                    .into_any_element(),
+            );
+            cumulative += percent;
+        }
+        let total = sample::usage_total();
+        div()
+            .relative()
+            .flex_none()
+            .size(size)
+            .child(
+                usage_donut_track()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(size)
+                    .text_color(rgb(theme::RING_TRACK)),
+            )
+            .children(arcs)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(s.px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child(format!("{total}%")),
+            )
+            .into_any_element()
+    }
+
+    fn usage_legend(s: Scale, mono: &SharedString) -> AnyElement {
+        let mut left: Vec<AnyElement> = Vec::new();
+        let mut right: Vec<AnyElement> = Vec::new();
+        for (index, slice) in sample::USAGE.iter().enumerate() {
+            let item = Self::usage_legend_item(s, mono, index, slice);
+            if index % 2 == 0 {
+                left.push(item);
+            } else {
+                right.push(item);
+            }
+        }
+        div()
+            .flex()
+            .flex_row()
+            .gap(s.px(8.))
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s.px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .children(left),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s.px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .children(right),
+            )
+            .into_any_element()
+    }
+
+    fn usage_legend_item(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        slice: &sample::UsageSlice,
+    ) -> AnyElement {
+        let name = slice.name;
+        let percent = slice.percent;
+        let color = slice.color;
+        let row = div()
+            .id(("legend", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(4.))
+            .font_family(mono.clone())
+            .text_size(s.px(10.))
+            .text_color(rgb(theme::FG_DIM))
+            .child(
+                div()
+                    .flex_none()
+                    .size(s.px(6.))
+                    .rounded(s.px(2.))
+                    .bg(rgb(color)),
+            )
+            .child(
+                usage_kind_icon(slice.kind)
+                    .size(s.px(10.))
+                    .text_color(tone(theme::FG, 0.55)),
+            )
+            .child(format!("{percent}%"));
+        with_tooltip(row, name).into_any_element()
+    }
+
+    fn usage_controls(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let mono = theme::mono(cx);
+        let auto_switch = with_tooltip(
+            Self::switch_control(s, "auto-switch", self.settings.auto_compact),
+            "Auto-compact the context",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.settings.auto_compact = !this.settings.auto_compact;
+            cx.notify();
+        }));
+        let threshold = self.threshold_percent;
+        div()
+            .flex()
+            .flex_col()
+            .gap(s.px(6.))
+            .mt(s.px(8.))
+            .pt(s.px(8.))
+            .border_t_1()
+            .border_color(rgb(theme::LINE))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(7.))
+                    .text_color(rgb(theme::FG_DIM))
+                    .child(
+                        icons::arrows_in()
+                            .size(s.px(12.))
+                            .text_color(tone(theme::FG, 0.6)),
+                    )
+                    .child(auto_switch)
+                    .child(
+                        div()
+                            .w(s.px(30.))
+                            .flex_none()
+                            .text_right()
+                            .font_family(mono.clone())
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .child("Auto"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(7.))
+                    .child(
+                        icons::clock()
+                            .size(s.px(12.))
+                            .text_color(tone(theme::FG, 0.6)),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Slider::new(&self.threshold)
+                                .bg(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::ACCENT)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(s.px(30.))
+                            .flex_none()
+                            .text_right()
+                            .font_family(mono)
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .child(format!("{threshold:.0}%")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn switch_control(s: Scale, id: &'static str, on: bool) -> Stateful<Div> {
+        let track: Hsla = if on {
+            tone(theme::ACCENT, 0.35)
+        } else {
+            rgb(theme::BG_ACTIVE).into()
+        };
+        let knob: Hsla = if on {
+            rgb(theme::ACCENT).into()
+        } else {
+            rgb(theme::FG_DIM).into()
+        };
+        let offset = if on { 14. } else { 2. };
+        div()
+            .id(id)
+            .relative()
+            .flex_none()
+            .w(s.px(26.))
+            .h(s.px(14.))
+            .rounded(s.px(8.))
+            .bg(track)
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .top(s.px(2.))
+                    .left(s.px(offset))
+                    .size(s.px(10.))
+                    .rounded(s.px(5.))
+                    .bg(knob),
+            )
+    }
+
+    fn render_sessions_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(Self::section_head(
+                s,
+                icons::star(),
+                "Pinned directories",
+                Some("Click a row to associate a directory as a project"),
+                "New directory",
+            ))
+            .child(Self::pinned_dirs(s, cx))
+            .child(Self::section_head(
+                s,
+                icons::chat_dots(),
+                "Sessions",
+                None,
+                "New session",
+            ))
+            .child(self.render_session_tree(s, cx))
+            .into_any_element();
+        Self::sheet_frame(
+            s,
+            SheetSide::Left,
+            icons::tree_structure(),
+            "Sessions",
+            body,
+            cx,
+        )
+    }
+
+    fn section_head(
+        s: Scale,
+        icon: Svg,
+        name: &'static str,
+        hint: Option<&'static str>,
+        new_tip: &'static str,
+    ) -> AnyElement {
+        let new_button = with_tooltip(
+            div()
+                .id(SharedString::from(format!("sec-new-{name}")))
+                .size(s.px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .rounded(s.px(4.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .child(
+                    icons::plus()
+                        .size(s.px(11.))
+                        .text_color(tone(theme::FG, 0.55)),
+                ),
+            new_tip,
+        );
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
+            .pt(s.px(4.))
+            .pb(s.px(3.))
+            .pl(s.px(8.))
+            .pr(s.px(6.))
+            .text_color(rgb(theme::FG_DIM))
+            .child(icon.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+            .child(div().flex_1().text_size(s.px(10.5)).child(name));
+        if let Some(hint) = hint {
+            row = row.child(with_tooltip(
+                div()
+                    .id(SharedString::from(format!("sec-hint-{name}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icons::info()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::FG, 0.5)),
+                    ),
+                hint,
+            ));
+        }
+        row.child(new_button).into_any_element()
+    }
+
+    fn pinned_dirs(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let mono = theme::mono(cx);
+        let rows = sample::PINNED_DIRS.iter().enumerate().map(|(index, dir)| {
+            let path = dir.path;
+            let icon = if dir.ssh {
+                icons::globe()
+            } else {
+                icons::desktop()
+            };
+            let row = div()
+                .id(("pinned-dir", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(6.))
+                .pl(s.px(4.))
+                .pr(s.px(6.))
+                .py(s.px(4.))
+                .rounded(s.px(4.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.on_add_project(path, cx);
+                }))
+                .child(
+                    icons::dots_six_vertical()
+                        .size(s.px(10.))
+                        .text_color(tone(theme::FG, 0.35)),
+                )
+                .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::FG_DIM))
+                        .child(path),
+                );
+            with_tooltip(row, "Click to associate this directory as a project").into_any_element()
+        });
+        div().flex().flex_col().children(rows).into_any_element()
+    }
+
+    fn render_session_tree(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let folders = sample::SESSIONS.iter().enumerate().map(|(index, folder)| {
+            let collapsed = self.collapsed_folders.contains(&index);
+            let caret = if collapsed {
+                icons::caret_right()
+            } else {
+                icons::caret_down()
+            };
+            let folder_row = div()
+                .id(("tree-folder", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(6.))
+                .h(s.px(26.))
+                .px(s.px(6.))
+                .rounded(s.px(4.))
+                .cursor_pointer()
+                .text_size(s.px(12.))
+                .text_color(rgb(theme::FG))
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.on_toggle_folder(index, cx);
+                }))
+                .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+                .child(
+                    icons::folder_simple()
+                        .size(s.px(12.))
+                        .text_color(tone(theme::FG, 0.55)),
+                )
+                .child(div().min_w_0().truncate().child(folder.name));
+            let children = div().flex().flex_col().pl(s.px(14.)).children(
+                folder
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(session_index, name)| {
+                        self.session_row(s, index, session_index, name, cx)
+                    }),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .child(folder_row)
+                .when(!collapsed, |node| node.child(children))
+        });
+        div().flex().flex_col().children(folders).into_any_element()
+    }
+
+    fn session_row(
+        &self,
+        s: Scale,
+        folder_index: usize,
+        session_index: usize,
+        name: &&'static str,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let name = *name;
+        let active = self.session.front.desc.as_deref() == Some(name);
+        let icon_color: Hsla = if active {
+            rgb(theme::ACCENT).into()
+        } else {
+            tone(theme::FG, 0.55)
+        };
+        div()
+            .id(view_id("session", folder_index, session_index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .h(s.px(26.))
+            .px(s.px(6.))
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .text_size(s.px(12.))
+            .text_color(rgb(if active { theme::FG_STRONG } else { theme::FG }))
+            .when(active, |row| row.bg(tone(theme::ACCENT, 0.13)))
+            .when(!active, |row| {
+                row.hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            })
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.on_select_session(name, cx);
+            }))
+            .child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
+            .child(div().min_w_0().truncate().child(name))
+            .into_any_element()
+    }
+
+    fn render_settings_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        let model = Self::setting_chip(s, &mono, 0, sample::MODEL, icons::caret_down());
+        let shell = Self::setting_chip(s, &mono, 1, sample::SHELL, icons::caret_down());
+        let image = Self::setting_chip(s, &mono, 2, sample::IMAGE_OUTPUT, icons::caret_down());
+        let key = Self::setting_chip(s, &mono, 3, sample::API_KEY, icons::pencil_simple());
+        let memory = with_tooltip(
+            Self::switch_control(s, "memory-switch", self.settings.memory_enabled),
+            "Memory vector database",
+        )
+        .ml_auto()
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.settings.memory_enabled = !this.settings.memory_enabled;
+            cx.notify();
+        }))
+        .into_any_element();
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(Self::setting_row(s, 0, icons::sparkle(), "Model", model))
+            .child(Self::setting_row(
+                s,
+                1,
+                icons::terminal_window(),
+                "Shell",
+                shell,
+            ))
+            .child(Self::setting_row(s, 2, icons::image(), "Image", image))
+            .child(Self::setting_row(s, 3, icons::key(), "API Key", key))
+            .child(Self::setting_row(s, 4, icons::database(), "Memory", memory))
+            .into_any_element();
+        Self::sheet_frame(s, SheetSide::Right, icons::gear_six(), "Settings", body, cx)
+    }
+
+    fn setting_row(
+        s: Scale,
+        index: usize,
+        icon: Svg,
+        name: &'static str,
+        trailing: AnyElement,
+    ) -> AnyElement {
+        div()
+            .id(("set-row", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(8.))
+            .px(s.px(8.))
+            .py(s.px(6.))
+            .min_h(s.px(32.))
+            .rounded(s.px(4.))
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+            .child(
+                div()
+                    .flex_none()
+                    .w(s.px(58.))
+                    .text_size(s.px(12.))
+                    .text_color(rgb(theme::FG_DIM))
+                    .child(name),
+            )
+            .child(trailing)
+            .into_any_element()
+    }
+
+    fn setting_chip(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        text: &'static str,
+        icon: Svg,
+    ) -> AnyElement {
+        div()
+            .id(("set-chip", index))
+            .ml_auto()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(4.))
+            .px(s.px(5.))
+            .py(s.px(2.))
+            .rounded(s.px(3.))
+            .border_1()
+            .border_color(rgb(theme::LINE))
+            .bg(rgb(theme::BG_EDITOR))
+            .font_family(mono.clone())
+            .text_size(s.px(10.5))
+            .text_color(rgb(theme::FG))
+            .max_w(s.px(150.))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(theme::LINE_STRONG)))
+            .child(div().min_w_0().truncate().child(text))
+            .child(icon.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+            .into_any_element()
+    }
+
+    fn sheet_frame(
+        s: Scale,
+        side: SheetSide,
+        icon: Svg,
+        title: &'static str,
+        body: AnyElement,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let close_id = match side {
+            SheetSide::Left => "sheet-left-close",
+            SheetSide::Right => "sheet-right-close",
+        };
+        let close = with_tooltip(
+            Self::small_icon_button(s, close_id, icons::x(), tone(theme::FG, 0.6)),
+            "Close",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.close_overlay(cx);
+        }));
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .h(s.px(36.))
+            .flex_none()
+            .pl(s.px(10.))
+            .pr(s.px(6.))
+            .border_b_1()
+            .border_color(rgb(theme::LINE))
+            .child(icon.size(s.px(15.)).text_color(tone(theme::FG, 0.6)))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(s.px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child(title),
+            )
+            .child(close);
+        let frame = div()
+            .id(match side {
+                SheetSide::Left => "sheet-left",
+                SheetSide::Right => "sheet-right",
+            })
+            .occlude()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(s.px(248.))
+            .max_w(relative(0.74))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_CHROME))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_2xl();
+        let frame = match side {
+            SheetSide::Left => frame.left_0(),
+            SheetSide::Right => frame.right_0(),
+        };
+        frame
+            .child(head)
+            .child(
+                div()
+                    .id("sheet-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pt(s.px(6.))
+                    .pb(s.px(10.))
+                    .px(s.px(4.))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn small_icon_button(s: Scale, id: &'static str, icon: Svg, color: Hsla) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(s.px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .child(icon.size(s.px(12.)).text_color(color))
+    }
+}
+
+impl Render for RinView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        let overlay = self.render_overlay(cx);
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::BG_EDITOR))
+            .text_color(rgb(theme::FG))
+            .font_family("Noto Sans")
+            .text_size(s.px(13.))
+            .child(self.render_top_bar(cx))
+            .child(self.render_meta(&mono))
+            .child(self.render_context(window, cx))
+            .when(!self.stick, |this| {
+                this.child(Self::render_jump_button(s, cx))
+            })
+            .when(self.overlay != Overlay::None, |this| {
+                this.child(
+                    div()
+                        .id("overlay-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top(s.px(36.))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.close_overlay(cx);
+                        })),
+                )
+            });
+        if let Some(overlay) = overlay {
+            root = root.child(overlay);
+        }
+        root.child(Self::zoom_canvas(cx))
+    }
+}
+
+fn queue_content(text: &str) -> InputContent {
+    match build_queue_content(text) {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("rin: queue token scan failed: {error}");
+            InputContent::new(text)
+        }
+    }
+}
+
+fn build_queue_content(text: &str) -> Result<InputContent, InlineTokenError> {
+    let mut content = InputContent::new(text);
+    for token in content::queue_tokens(text) {
+        let id = match token.kind {
+            QueueTokenKind::Breakpoint => "breakpoint",
+            QueueTokenKind::Keep => "keep",
+        };
+        content = content.with_token(token.range, InlineToken::new(id, token.text))?;
+    }
+    Ok(content)
+}
+
+fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
+    let mono = theme::mono(cx);
+    let keep = context.token().id().as_ref() == "keep";
+    let selected = context.is_selected();
+    let (fg, bg): (Hsla, Hsla) = if keep {
+        (
+            rgb(theme::AMBER).into(),
+            tone(theme::AMBER, if selected { 0.22 } else { 0.1 }),
+        )
+    } else {
+        (
+            rgb(theme::ACCENT).into(),
+            tone(theme::ACCENT, if selected { 0.3 } else { 0.13 }),
+        )
+    };
+    let chip = div()
+        .id("queue-token")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(context.line_height())
+        .max_w(context.available_width())
+        .px(s.px(3.))
+        .rounded(s.px(3.))
+        .bg(bg)
+        .font_family(mono)
+        .text_size(s.px(10.5))
+        .text_color(fg)
+        .when(keep, |chip| {
+            chip.border_1().border_color(tone(theme::AMBER, 0.35))
+        })
+        .child(context.token().label().clone());
+    chip.into_any_element()
+}
+
+fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
+    SharedString::from(format!("{prefix}-{index}-{slot}"))
+}
+
+fn option_id((element, question, option): OptionKey) -> SharedString {
+    SharedString::from(format!("opt-{element}-{question}-{option}"))
+}
+
+fn near_bottom(offset_y: Pixels, max_y: Pixels) -> bool {
+    // Scroll offsets are non-positive: zero is the top and `-max_y` is the bottom.
+    offset_y + max_y <= px(BOTTOM_SLACK)
+}
+
+fn zoom_lines(delta: &ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(delta) => delta.y,
+        ScrollDelta::Pixels(delta) => f32::from(delta.y) / ZOOM_WHEEL_PIXELS,
+    }
+}
+
+fn zoom_after(zoom: f32, lines: f32) -> f32 {
+    let steps = lines.clamp(-1., 1.);
+    (zoom * ZOOM_STEP.powf(steps)).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+fn permission_icon(permission: Permission) -> (fn() -> Svg, Hsla) {
+    match permission {
+        Permission::Chat => (icons::chat_circle as fn() -> Svg, tone(theme::FG, 0.6)),
+        Permission::ReadOnly => (icons::eye, tone(theme::FG, 0.6)),
+        Permission::AskAll => (icons::hand_palm, rgb(theme::AMBER).into()),
+        Permission::AskTerminal => (icons::terminal_window, rgb(theme::AMBER).into()),
+        Permission::Allow => (icons::lightning, tone(theme::FG, 0.6)),
+    }
+}
+
+const fn permission_label(permission: Permission) -> &'static str {
+    match permission {
+        Permission::Chat => "Chat",
+        Permission::ReadOnly => "ReadOnly",
+        Permission::AskAll => "Ask All",
+        Permission::AskTerminal => "Ask Terminal",
+        Permission::Allow => "Allow",
+    }
+}
+
+const fn permission_tip(permission: Permission) -> &'static str {
+    match permission {
+        Permission::Chat => "Chat only, no tools, may ask questions",
+        Permission::ReadOnly => "Read-only, terminal disabled",
+        Permission::AskAll => "Ask before every operation",
+        Permission::AskTerminal => "File edits stay in associated directories, terminal asks first",
+        Permission::Allow => "Full permissions",
+    }
+}
+
+fn usage_kind_icon(kind: sample::UsageKind) -> Svg {
+    match kind {
+        sample::UsageKind::System => icons::gear_six(),
+        sample::UsageKind::Skills => icons::books(),
+        sample::UsageKind::User => icons::user(),
+        sample::UsageKind::Assistant => icons::sparkle(),
+        sample::UsageKind::Thinking => icons::brain(),
+        sample::UsageKind::Tools => icons::wrench(),
+    }
+}
+
+fn usage_track() -> Svg {
+    let ring = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.4" fill="none" stroke="black" stroke-width="2.6"/></svg>"#;
+    svg().data(ring.as_bytes())
+}
+
+fn usage_arc(percent: u8) -> Svg {
+    let radius = 7.4_f32;
+    let circumference = 2.0 * std::f32::consts::PI * radius;
+    let dash = circumference * f32::from(percent) / 100.0;
+    let ring = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="{radius:.1}" fill="none" stroke="black" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="{dash:.2} {circumference:.2}" transform="rotate(-90 10 10)"/></svg>"#
+    );
+    svg().data(ring.as_bytes())
+}
+
+fn usage_donut_track() -> Svg {
+    let ring = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72"><circle cx="36" cy="36" r="26" fill="none" stroke="black" stroke-width="8"/></svg>"#;
+    svg().data(ring.as_bytes())
+}
+
+fn usage_slice_arc(percent: f32, offset: f32) -> Svg {
+    let radius = 26.0_f32;
+    let circumference = 2.0 * std::f32::consts::PI * radius;
+    let len = circumference * percent / 100.0;
+    let shift = -circumference * offset / 100.0;
+    let ring = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72"><circle cx="36" cy="36" r="{radius:.1}" fill="none" stroke="black" stroke-width="8" stroke-dasharray="{len:.2} {circumference:.2}" stroke-dashoffset="{shift:.2}" transform="rotate(-90 36 36)"/></svg>"#
+    );
+    svg().data(ring.as_bytes())
+}
+
+fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
+    button.tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZOOM_MAX, ZOOM_MIN, near_bottom, zoom_after};
+    use gpui::px;
+
+    #[test]
+    fn detects_the_bottom_and_stays_clear_of_the_top() {
+        assert!(near_bottom(px(0.), px(0.)));
+        assert!(near_bottom(px(-100.), px(100.)));
+        assert!(near_bottom(px(-90.), px(100.)));
+        assert!(!near_bottom(px(0.), px(500.)));
+        assert!(!near_bottom(px(-400.), px(500.)));
+    }
+
+    #[test]
+    fn zooms_by_wheel_steps_and_clamps() {
+        assert!(zoom_after(1., 1.) > 1.);
+        assert!(zoom_after(1., -1.) < 1.);
+        assert!((zoom_after(1., 0.) - 1.).abs() < 1e-6);
+        assert!((zoom_after(10., 1.) - ZOOM_MAX).abs() < 1e-6);
+        assert!((zoom_after(0.01, -1.) - ZOOM_MIN).abs() < 1e-6);
+        assert!((zoom_after(2.9, 4.) - ZOOM_MAX).abs() < 1e-6);
+        assert!((zoom_after(0.52, -4.) - ZOOM_MIN).abs() < 1e-6);
+        assert!((zoom_after(1., 4.) - zoom_after(1., 1.)).abs() < 1e-6);
+    }
+}

@@ -50,8 +50,6 @@ lpt9
 target/
 **/*.rs.bk
 *.pdb
-Cargo.lock
-
 
 # Added by cargo
 
