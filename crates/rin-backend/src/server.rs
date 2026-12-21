@@ -51,16 +51,26 @@ pub fn serve(config: &ServerConfig) -> io::Result<()> {
 }
 
 fn handle_connection(stream: TcpStream, expected_token: Option<&str>) -> io::Result<()> {
+    handle_connection_with_timeout(stream, expected_token, IO_TIMEOUT)
+}
+
+fn handle_connection_with_timeout(
+    stream: TcpStream,
+    expected_token: Option<&str>,
+    io_timeout: Duration,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(io_timeout))?;
+    stream.set_write_timeout(Some(io_timeout))?;
     let mut reader = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(stream));
     match handshake(&mut reader, &writer, expected_token)? {
         Handshake::Accepted => {}
         Handshake::Rejected => return Ok(()),
     }
-    lock(&writer).set_read_timeout(None)?;
+    // A cloned socket keeps its own read timeout on Windows, so clear the handle the loop
+    // reads from rather than the writer clone.
+    reader.set_read_timeout(None)?;
 
     let active: ActiveStreams = Arc::new(Mutex::new(HashMap::new()));
     let mut reader = BufReader::new(reader);
@@ -388,7 +398,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::handle_connection;
+    use super::{handle_connection, handle_connection_with_timeout};
     use rin_core::{Hello, Message, PROTOCOL_VERSION, read_message, write_message};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -449,5 +459,40 @@ mod tests {
     fn skips_the_token_when_auth_is_disabled() {
         let reply = handshake_reply(None, None);
         assert!(matches!(reply, Some(Message::Welcome(_))));
+    }
+
+    #[test]
+    fn keeps_an_idle_connection_open_past_the_io_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            handle_connection_with_timeout(stream, None, Duration::from_millis(100))
+                .expect("handles the connection");
+        });
+        let mut client = TcpStream::connect(addr).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets read timeout");
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("sets write timeout");
+        let hello = Message::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        });
+        write_message(&mut client, &hello).expect("writes the hello frame");
+        assert!(matches!(
+            read_message(&mut client).expect("reads the welcome"),
+            Some(Message::Welcome(_))
+        ));
+        thread::sleep(Duration::from_millis(300));
+        write_message(&mut client, &hello).expect("writes the second hello frame");
+        let reply = read_message(&mut client).expect("reads the error frame");
+        assert!(
+            matches!(reply, Some(Message::Error(error)) if error.message.contains("already authenticated"))
+        );
+        drop(client);
+        server.join().expect("joins the server thread");
     }
 }
