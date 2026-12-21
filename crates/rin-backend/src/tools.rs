@@ -93,13 +93,12 @@ pub fn workspace_note(projects: &[String]) -> Option<String> {
     if projects.is_empty() {
         return None;
     }
-    let shell = match shell() {
-        Shell::PowerShell(path) => format!("PowerShell ({path})"),
-        Shell::Posix(path) => format!("POSIX shell ({path})"),
-    };
+    let shell = shell();
+    let legacy_powershell = matches!(shell, Shell::PowerShell(path) if !is_pwsh(path));
     let mut note = format!(
-        "Workspace context:\nOS: {}\nShell: {shell}\nAssociated project directories:\n",
-        env::consts::OS
+        "Workspace context:\nOS: {}\nShell: {}\nAssociated project directories:\n",
+        env::consts::OS,
+        shell_description(shell)
     );
     for project in projects {
         writeln!(note, "- {project}").unwrap_or(());
@@ -108,6 +107,11 @@ pub fn workspace_note(projects: &[String]) -> Option<String> {
         "Relative file paths resolve against the first project directory.\n\
          Terminal working directory: `cwd` accepts one directory path or an array of paths to run the command once in each. With one project, `cwd` may be omitted and the command runs in that directory. With several projects, `cwd` is required and must be inside an associated project directory.",
     );
+    if legacy_powershell {
+        note.push_str(
+            "\nWindows PowerShell 5.1 does not support `&&` or `||`; chain commands with `;` or use separate terminal calls.",
+        );
+    }
     Some(note)
 }
 
@@ -869,6 +873,26 @@ enum Shell {
     Posix(String),
 }
 
+fn shell_description(shell: &Shell) -> String {
+    match shell {
+        Shell::PowerShell(path) => {
+            if is_pwsh(path) {
+                format!("PowerShell 7+ (pwsh, {path})")
+            } else {
+                format!("Windows PowerShell 5.1 ({path})")
+            }
+        }
+        Shell::Posix(path) => format!("POSIX shell ({path})"),
+    }
+}
+
+fn is_pwsh(path: &str) -> bool {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("pwsh"))
+}
+
 fn shell() -> &'static Shell {
     static SHELL: OnceLock<Shell> = OnceLock::new();
     SHELL.get_or_init(detect_shell)
@@ -1268,8 +1292,8 @@ fn truncate_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Emitter, Utf8Decoder, call_summary, format_question, only_keep_changed, terminal,
-        terminal_dirs, workspace_note,
+        Decision, Emitter, Shell, Utf8Decoder, call_summary, format_question, only_keep_changed,
+        shell_description, terminal, terminal_dirs, workspace_note,
     };
     use crate::agent::StreamControl;
     use rin_core::{DeltaKind, OutputStream};
@@ -1417,6 +1441,16 @@ mod tests {
         assert!(note.contains("D:\\rin"));
         assert!(note.contains("`cwd`"));
         assert_eq!(workspace_note(&[]), None);
+    }
+
+    #[test]
+    fn distinguishes_powershell_5_and_pwsh() {
+        let pwsh = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
+        assert!(shell_description(&pwsh).contains("PowerShell 7+"));
+        let legacy = Shell::PowerShell(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+        );
+        assert!(shell_description(&legacy).contains("Windows PowerShell 5.1"));
     }
 
     #[test]
