@@ -13,7 +13,9 @@ use crate::provider::{self, Outcome, ProviderMessage, ProviderToolCall, StreamEv
 use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
-const MAX_TOOL_ROUNDS: usize = 16;
+const MAX_STREAM_ROUNDS: usize = 64;
+/// User message sent when the provider stops at its length limit.
+const CONTINUE_PROMPT: &str = "Continue exactly where you stopped. Do not repeat earlier content.";
 
 struct PendingConfirm {
     id: u32,
@@ -197,7 +199,7 @@ pub fn run(
         mcp: &bindings,
         queue: &mut queue,
     };
-    for round in 0..MAX_TOOL_ROUNDS {
+    for round in 0..MAX_STREAM_ROUNDS {
         if control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
@@ -210,6 +212,13 @@ pub fn run(
         )?;
         if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
+        }
+        if matches!(outcome, Outcome::Length) {
+            if !assistant_text.is_empty() {
+                messages.push(ProviderMessage::assistant(&assistant_text));
+            }
+            messages.push(ProviderMessage::user(CONTINUE_PROMPT));
+            continue;
         }
         let ordered = collect_calls(calls, round);
         if ordered.is_empty() {
@@ -238,7 +247,7 @@ pub fn run(
             }
         }
     }
-    Err(format!("tool loop exceeded {MAX_TOOL_ROUNDS} rounds"))
+    Err(format!("stream exceeded {MAX_STREAM_ROUNDS} rounds"))
 }
 
 fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {

@@ -28,7 +28,7 @@ use crate::provider::ToolSpec;
 /// Longest file slice returned by one read.
 const MAX_READ_LINES: usize = 200;
 /// Longest terminal output kept in a tool result.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 /// Terminal command timeout.
 const TERMINAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Terminal screen width in columns.

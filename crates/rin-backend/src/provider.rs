@@ -123,6 +123,8 @@ pub enum StreamEvent {
 pub enum Outcome {
     /// The provider finished the reply.
     Done,
+    /// The provider stopped because the reply reached its length limit.
+    Length,
     /// The client cancelled the stream.
     Stopped,
 }
@@ -233,6 +235,7 @@ fn read_stream(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
+    let mut finish_reason = None;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(Outcome::Stopped);
@@ -255,6 +258,9 @@ fn read_stream(
         for choice in chunk.choices {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(Outcome::Stopped);
+            }
+            if choice.finish_reason.is_some() {
+                finish_reason = choice.finish_reason;
             }
             let delta = choice.delta;
             if let Some(text) = delta
@@ -289,7 +295,11 @@ fn read_stream(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Stopped);
     }
-    Ok(Outcome::Done)
+    if finish_reason.as_deref() == Some("length") {
+        Ok(Outcome::Length)
+    } else {
+        Ok(Outcome::Done)
+    }
 }
 
 fn sse_data(line: &str) -> Option<&str> {
@@ -380,6 +390,8 @@ struct ApiError {
 struct StreamChoice {
     #[serde(default)]
     delta: WireDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -508,7 +520,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let (outcome, events) = collect(body);
-        assert!(matches!(outcome, Ok(Outcome::Done)));
+        assert!(matches!(outcome, Ok(Outcome::Length)));
         assert_eq!(events, vec!["thinking:think ", "text:Hello", "text: world"]);
     }
 

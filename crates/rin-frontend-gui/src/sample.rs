@@ -1,6 +1,6 @@
 //! Context usage estimation for the top bar ring and its popover.
 
-use rin_core::{ElementKind, Session};
+use rin_core::{Element, ElementKind, Session};
 
 /// Token budget assumed for one context window.
 pub const CONTEXT_WINDOW_TOKENS: u64 = 128_000;
@@ -70,49 +70,126 @@ pub struct UsageSlice {
     pub percent: u8,
 }
 
-/// Estimates tokens from text: four ASCII bytes or one non-ASCII character per token.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> u64 {
-    let ascii = u64::try_from(text.bytes().filter(u8::is_ascii).count()).unwrap_or(u64::MAX);
-    let other = u64::try_from(text.chars().filter(|ch| !ch.is_ascii()).count()).unwrap_or(u64::MAX);
-    ascii.saturating_add(3) / 4 + other
+/// Incrementally maintained token estimate for the session elements.
+#[derive(Debug, Default)]
+pub struct UsageCache {
+    entries: Vec<UsageEntry>,
 }
 
-/// Computes the usage breakdown of one session.
-#[must_use]
-pub fn usage_slices(session: &Session) -> [UsageSlice; 6] {
-    let mut tokens = [0_u64; 6];
-    for element in &session.elements {
-        let index = match element.kind {
-            ElementKind::System | ElementKind::Mcp => 0,
-            ElementKind::Skills => 1,
-            ElementKind::User | ElementKind::Answer => 2,
-            ElementKind::Assistant | ElementKind::Question => 3,
-            ElementKind::Thinking => 4,
-            ElementKind::ToolCall | ElementKind::ToolResult => 5,
-        };
-        tokens[index] = tokens[index].saturating_add(estimate_tokens(&element.body));
+#[derive(Debug, Clone, Copy)]
+struct UsageEntry {
+    kind: UsageKind,
+    ascii: u64,
+    other: u64,
+}
+
+impl UsageCache {
+    /// Builds a cache for the current session elements.
+    #[must_use]
+    pub fn new(session: &Session) -> Self {
+        let entries = session.elements.iter().map(entry_for).collect();
+        Self { entries }
     }
-    UsageKind::ALL.map(|kind| {
-        let index = match kind {
-            UsageKind::System => 0,
-            UsageKind::Skills => 1,
-            UsageKind::User => 2,
-            UsageKind::Assistant => 3,
-            UsageKind::Thinking => 4,
-            UsageKind::Tools => 5,
-        };
-        let count = tokens[index];
-        let percent = count
-            .saturating_mul(100)
-            .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
-            / CONTEXT_WINDOW_TOKENS;
-        UsageSlice {
-            kind,
-            tokens: count,
-            percent: u8::try_from(percent.min(100)).unwrap_or(100),
+
+    /// Rebuilds the cache from a session.
+    pub fn reset(&mut self, session: &Session) {
+        self.entries.clear();
+        self.entries.extend(session.elements.iter().map(entry_for));
+    }
+
+    /// Inserts a new element at an index.
+    pub fn insert(&mut self, index: usize, element: &Element) {
+        let index = index.min(self.entries.len());
+        self.entries.insert(index, entry_for(element));
+    }
+
+    /// Removes the element at an index.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.entries.remove(index);
         }
-    })
+    }
+
+    /// Replaces the token count for one element body.
+    pub fn replace(&mut self, index: usize, element: &Element) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            *entry = entry_for(element);
+        }
+    }
+
+    /// Adds the counts of text appended to one element.
+    pub fn append(&mut self, index: usize, text: &str) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        let (ascii, other) = count_text(text);
+        entry.ascii = entry.ascii.saturating_add(ascii);
+        entry.other = entry.other.saturating_add(other);
+    }
+
+    /// Computes the usage breakdown from the cached counts.
+    #[must_use]
+    pub fn slices(&self) -> [UsageSlice; 6] {
+        let mut tokens = [0_u64; 6];
+        for entry in &self.entries {
+            let index = usage_index(entry.kind);
+            tokens[index] =
+                tokens[index].saturating_add(tokens_from_counts(entry.ascii, entry.other));
+        }
+        UsageKind::ALL.map(|kind| {
+            let count = tokens[usage_index(kind)];
+            let percent = count
+                .saturating_mul(100)
+                .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
+                / CONTEXT_WINDOW_TOKENS;
+            UsageSlice {
+                kind,
+                tokens: count,
+                percent: u8::try_from(percent.min(100)).unwrap_or(100),
+            }
+        })
+    }
+}
+
+fn entry_for(element: &Element) -> UsageEntry {
+    let (ascii, other) = count_text(&element.body);
+    UsageEntry {
+        kind: kind_for(element.kind),
+        ascii,
+        other,
+    }
+}
+
+const fn kind_for(kind: ElementKind) -> UsageKind {
+    match kind {
+        ElementKind::System | ElementKind::Mcp => UsageKind::System,
+        ElementKind::Skills => UsageKind::Skills,
+        ElementKind::User | ElementKind::Answer => UsageKind::User,
+        ElementKind::Assistant | ElementKind::Question => UsageKind::Assistant,
+        ElementKind::Thinking => UsageKind::Thinking,
+        ElementKind::ToolCall | ElementKind::ToolResult => UsageKind::Tools,
+    }
+}
+
+const fn usage_index(kind: UsageKind) -> usize {
+    match kind {
+        UsageKind::System => 0,
+        UsageKind::Skills => 1,
+        UsageKind::User => 2,
+        UsageKind::Assistant => 3,
+        UsageKind::Thinking => 4,
+        UsageKind::Tools => 5,
+    }
+}
+
+fn count_text(text: &str) -> (u64, u64) {
+    let ascii = u64::try_from(text.bytes().filter(u8::is_ascii).count()).unwrap_or(u64::MAX);
+    let other = u64::try_from(text.chars().filter(|ch| !ch.is_ascii()).count()).unwrap_or(u64::MAX);
+    (ascii, other)
+}
+
+const fn tokens_from_counts(ascii: u64, other: u64) -> u64 {
+    (ascii.saturating_add(3) / 4).saturating_add(other)
 }
 
 /// Total estimated context usage in percent, capped at 100.
@@ -138,3 +215,46 @@ pub const IMAGE: ImageNote = ImageNote {
     name: "span-panic.png",
     dims: "1440×900",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::UsageCache;
+    use rin_core::{Element, ElementKind, Session};
+
+    #[test]
+    fn cache_tracks_structural_and_body_changes() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "hello");
+        let mut cache = UsageCache::new(&session);
+        assert_eq!(cache.slices()[2].tokens, 2);
+
+        session.elements[0].body.push_str(" world");
+        cache.append(0, " world");
+        assert_eq!(cache.slices()[2].tokens, 3);
+
+        let tool = Element::new(ElementKind::ToolResult, Some(1), "12345678");
+        session.elements.push(tool.clone());
+        cache.insert(1, &tool);
+        assert_eq!(cache.slices()[5].tokens, 2);
+
+        let replaced = Element::new(ElementKind::ToolResult, Some(1), "1234");
+        session.elements[1] = replaced.clone();
+        cache.replace(1, &replaced);
+        assert_eq!(cache.slices()[5].tokens, 1);
+
+        cache.remove(1);
+        session.elements.remove(1);
+        assert_eq!(cache.slices()[5].tokens, 0);
+
+        let mut rebuilt = UsageCache::new(&session);
+        assert_eq!(
+            rebuilt.slices().map(|slice| slice.tokens),
+            cache.slices().map(|slice| slice.tokens)
+        );
+        rebuilt.reset(&session);
+        assert_eq!(
+            rebuilt.slices().map(|slice| slice.tokens),
+            cache.slices().map(|slice| slice.tokens)
+        );
+    }
+}

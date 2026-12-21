@@ -5,15 +5,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Div, ElementId,
-    Entity, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, StyledText, Subscription, Svg, Window, canvas, div, prelude::FluentBuilder as _,
-    px, relative, rgb, svg,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity,
+    FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
+    canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
 use gpui_component::input::{
     InlineToken, InlineTokenContext, InlineTokenError, InputContent, InputEvent, Textarea,
@@ -39,8 +38,6 @@ use crate::sample;
 use crate::theme;
 use crate::theme::tone;
 
-/// Pixels above the bottom that still count as stuck to the bottom.
-const BOTTOM_SLACK: f32 = 24.;
 /// Scale multiplier applied per whole wheel step.
 const ZOOM_STEP: f32 = 1.1;
 /// Pixel scroll delta that counts as one wheel step before clamping.
@@ -59,6 +56,15 @@ const COMPACT_MAX_CHARS: usize = 160_000;
 const PREVIEW_LINES: usize = 3;
 /// Longest character count of a half-folded element preview.
 const PREVIEW_CHARS: usize = 200;
+/// Fixed rows after the context elements: tail, error, confirm and input.
+const CONTEXT_TRAILING_ITEMS: usize = 4;
+/// Item offsets of the fixed rows after the context elements.
+const CONTEXT_TAIL_ITEM: usize = 0;
+const CONTEXT_ERROR_ITEM: usize = 1;
+const CONTEXT_CONFIRM_ITEM: usize = 2;
+const CONTEXT_INPUT_ITEM: usize = 3;
+/// Extra pixels rendered around the viewport by the context list.
+const CONTEXT_OVERDRAW: f32 = 600.;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -409,7 +415,7 @@ pub struct RinView {
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
     editing: Option<ElementEditor>,
-    scroll: ScrollHandle,
+    context_list: ListState,
     stick: bool,
     live: Option<LiveStream>,
     title_stream: Option<TitleStream>,
@@ -424,7 +430,7 @@ pub struct RinView {
     zoom: f32,
     window_width: f32,
     window_height: f32,
-    row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    usage: RefCell<sample::UsageCache>,
     overlay: Overlay,
     settings: Settings,
     threshold: Entity<SliderState>,
@@ -492,13 +498,13 @@ impl RinView {
         };
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_bottom();
+        let context_list = context_list_for(&startup.session);
+        let usage = sample::UsageCache::new(&startup.session);
         // The first frame measures Markdown after the initial scroll request, so one follow-up
         // pass keeps the bottom pinned once the real content height is known.
         cx.on_next_frame(window, |this, _window, cx| {
             if this.stick {
-                this.scroll.scroll_to_bottom();
+                this.context_list.scroll_to_end();
                 cx.notify();
             }
         });
@@ -513,7 +519,7 @@ impl RinView {
             checked_sessions: BTreeSet::new(),
             input,
             editing: None,
-            scroll,
+            context_list,
             stick: true,
             live: None,
             title_stream: None,
@@ -528,7 +534,7 @@ impl RinView {
             zoom,
             window_width,
             window_height,
-            row_bounds: Rc::new(RefCell::new(Vec::new())),
+            usage: RefCell::new(usage),
             overlay: Overlay::None,
             settings: Settings { auto_compact: true },
             threshold,
@@ -588,7 +594,7 @@ impl RinView {
                     eprintln!("rin: queue token sync skipped: {error}");
                 }
                 if self.stick {
-                    self.scroll.scroll_to_bottom();
+                    self.context_list.scroll_to_end();
                 }
                 cx.notify();
             }
@@ -614,7 +620,7 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         self.stick = true;
-        self.scroll.scroll_to_bottom();
+        self.context_list.scroll_to_end();
         cx.notify();
     }
 
@@ -694,8 +700,7 @@ impl RinView {
         };
         match target {
             DeleteTarget::Element(index) => {
-                if index < self.session.elements.len() {
-                    self.session.elements.remove(index);
+                if self.remove_context_element(index).is_some() {
                     self.folds.clear();
                     if self
                         .pending_question
@@ -712,7 +717,7 @@ impl RinView {
         self.editing = None;
         self.input.update(cx, |state, cx| state.focus(window, cx));
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -891,7 +896,7 @@ impl RinView {
             state.set_value(queue_content(&queue), window, cx);
             state.focus(window, cx);
         });
-        self.session = session;
+        self.set_session(session);
         self.current_session = Some(path);
         self.editing = None;
         self.folds.clear();
@@ -905,11 +910,11 @@ impl RinView {
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
-        self.scroll.scroll_to_bottom();
+        self.context_list.scroll_to_end();
         self.request_reindex();
         cx.on_next_frame(window, |this, _window, cx| {
             if this.stick {
-                this.scroll.scroll_to_bottom();
+                this.context_list.scroll_to_end();
                 cx.notify();
             }
         });
@@ -973,12 +978,12 @@ impl RinView {
         for element in elements {
             match element.kind {
                 ElementKind::System => {
-                    self.session.elements.insert(system_index, element);
+                    self.insert_context_element(system_index, element);
                     system_index += 1;
                     skill_index += 1;
                 }
                 ElementKind::Skills => {
-                    self.session.elements.insert(skill_index, element);
+                    self.insert_context_element(skill_index, element);
                     skill_index += 1;
                 }
                 _ => {}
@@ -1001,7 +1006,7 @@ impl RinView {
                         if let Some(position) = self.session.elements.iter().position(|candidate| {
                             candidate.kind == element.kind && candidate.body == element.body
                         }) {
-                            self.session.elements.remove(position);
+                            let _removed = self.remove_context_element(position);
                         }
                     }
                 }
@@ -1146,7 +1151,7 @@ impl RinView {
             state.set_value(queue_content(&queue), window, cx);
             state.focus(window, cx);
         });
-        self.session = session;
+        self.set_session(session);
         self.current_session = Some(path);
         self.editing = None;
         self.folds.clear();
@@ -1162,7 +1167,7 @@ impl RinView {
         self.refresh_sessions(cx);
         self.request_reindex();
         self.stick = true;
-        self.scroll.scroll_to_bottom();
+        self.context_list.scroll_to_end();
         cx.notify();
     }
 
@@ -1353,7 +1358,7 @@ impl RinView {
         }
         if removed_current {
             self.current_session = None;
-            self.session = Session::default();
+            self.set_session(Session::default());
             self.editing = None;
             self.folds.clear();
             self.selected_options.clear();
@@ -1446,8 +1451,10 @@ impl RinView {
             input,
             _subscription: subscription,
         });
+        let EditTarget::Element(index) = target;
+        self.refresh_context_item(index);
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -1458,8 +1465,12 @@ impl RinView {
                 secondary: true, ..
             } => self.commit_edit(cx),
             InputEvent::Change => {
+                if let Some(editor) = self.editing.as_ref() {
+                    let EditTarget::Element(index) = editor.target;
+                    self.refresh_context_item(index);
+                }
                 if self.stick {
-                    self.scroll.scroll_to_bottom();
+                    self.context_list.scroll_to_end();
                 }
                 cx.notify();
             }
@@ -1474,22 +1485,22 @@ impl RinView {
         let text = editor.input.read(cx).value().to_string();
         match editor.target {
             EditTarget::Element(index) => {
-                if let Some(element) = self.session.elements.get_mut(index) {
-                    element.body = text;
-                }
+                self.replace_context_body(index, text);
                 self.save_current_session(cx);
             }
         }
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<'_, Self>) {
-        if self.editing.take().is_some() {
+        if let Some(editor) = self.editing.take() {
+            let EditTarget::Element(index) = editor.target;
+            self.refresh_context_item(index);
             if self.stick {
-                self.scroll.scroll_to_bottom();
+                self.context_list.scroll_to_end();
             }
             cx.notify();
         }
@@ -1513,7 +1524,7 @@ impl RinView {
                 return;
             };
             self.commit_edit(cx);
-            self.error = None;
+            self.clear_error();
             let round = self
                 .pending_question
                 .as_ref()
@@ -1527,7 +1538,7 @@ impl RinView {
             });
             let queue = self.input.read(cx).value().to_string();
             if self.send_chat(messages, round, queue, window, cx) {
-                self.session.push(ElementKind::Answer, Some(round), answer);
+                self.append_context_element(ElementKind::Answer, Some(round), answer);
                 self.pending_question = None;
                 self.selected_options.clear();
                 self.save_current_session(cx);
@@ -1538,7 +1549,7 @@ impl RinView {
         let Some((segment, rest)) = take_lead(&queue) else {
             if self.resume && self.conversation_len() > 0 {
                 self.commit_edit(cx);
-                self.error = None;
+                self.clear_error();
                 let round = self
                     .session
                     .elements
@@ -1554,7 +1565,7 @@ impl RinView {
             return;
         };
         self.commit_edit(cx);
-        self.error = None;
+        self.clear_error();
         let round = self.session.next_round();
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage {
@@ -1563,8 +1574,7 @@ impl RinView {
         });
         if self.send_chat(messages, round, rest.clone(), window, cx) {
             self.session.input.clone_from(&rest);
-            self.session
-                .push(ElementKind::User, Some(round), segment.text);
+            self.append_context_element(ElementKind::User, Some(round), segment.text);
             self.input.update(cx, |state, cx| {
                 state.set_value(queue_content(&rest), window, cx);
             });
@@ -1636,10 +1646,10 @@ impl RinView {
             assistant_index: None,
             streamed_result: None,
         });
-        self.pending_confirm = None;
+        self.clear_pending_confirm();
         self.resume = false;
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
         true
@@ -1691,6 +1701,7 @@ impl RinView {
         let Some(confirm) = self.pending_confirm.take() else {
             return;
         };
+        self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
         let Some(live) = self.live.as_ref() else {
             return;
         };
@@ -1710,7 +1721,7 @@ impl RinView {
     }
 
     fn stop_stream(&mut self, cx: &mut Context<'_, Self>) {
-        self.pending_confirm = None;
+        self.clear_pending_confirm();
         let Some(live) = self.live.take() else {
             return;
         };
@@ -1722,7 +1733,7 @@ impl RinView {
         }
         self.save_current_session(cx);
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -1809,7 +1820,7 @@ impl RinView {
     #[allow(clippy::needless_pass_by_ref_mut)]
     fn finish_live_update(&mut self, cx: &mut Context<'_, Self>) {
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -1827,9 +1838,7 @@ impl RinView {
         let Some(index) = self.ensure_live_element(kind) else {
             return;
         };
-        if let Some(element) = self.session.elements.get_mut(index) {
-            element.body.push_str(text);
-        }
+        self.append_context_text(index, text);
         self.finish_live_update(cx);
     }
 
@@ -1856,10 +1865,7 @@ impl RinView {
         } else {
             format!("{head}\n{}", arguments.trim_end())
         };
-        let index = self.session.elements.len();
-        self.session
-            .elements
-            .push(Element::new(ElementKind::ToolCall, round, body));
+        let index = self.append_context_element(ElementKind::ToolCall, round, body);
         if name == "terminal" {
             self.folds.insert(index, FoldState::Expanded);
         }
@@ -1890,12 +1896,8 @@ impl RinView {
                     format!("{head}, running")
                 },
             );
-            let index = self.session.elements.len();
-            self.session.elements.push(Element::new(
-                ElementKind::ToolResult,
-                round,
-                summary.clone(),
-            ));
+            let index =
+                self.append_context_element(ElementKind::ToolResult, round, summary.clone());
             if let Some(live) = self.live.as_mut() {
                 live.streamed_result = Some(StreamedResult {
                     index,
@@ -1917,9 +1919,7 @@ impl RinView {
             result.output.push_str(text);
             streamed_result_body(&result.summary, &result.output)
         };
-        if let Some(element) = self.session.elements.get_mut(index) {
-            element.body = body;
-        }
+        self.replace_context_body(index, body);
         self.finish_live_update(cx);
     }
 
@@ -1946,17 +1946,12 @@ impl RinView {
             live.assistant_index = None;
             live.streamed_result.take()
         });
-        if let Some(result) = streamed
-            && let Some(element) = self.session.elements.get_mut(result.index)
-        {
-            element.body = body;
+        if let Some(result) = streamed {
+            self.replace_context_body(result.index, body);
             self.finish_live_update(cx);
             return;
         }
-        let index = self.session.elements.len();
-        self.session
-            .elements
-            .push(Element::new(ElementKind::ToolResult, round, body));
+        let index = self.append_context_element(ElementKind::ToolResult, round, body);
         if name == "terminal" || !ok {
             self.folds.insert(index, FoldState::Expanded);
         }
@@ -1975,6 +1970,7 @@ impl RinView {
         }
         let round = self.live.as_ref().map(|live| live.round);
         let parsed = content::parse_questions(&body);
+        let index = self.session.elements.len();
         let mut others = Vec::new();
         let mut subscriptions = Vec::new();
         for (question_index, question) in parsed.iter().enumerate() {
@@ -1986,20 +1982,21 @@ impl RinView {
                         .placeholder("Other")
                         .default_value(initial)
                 });
-                let subscription = cx.subscribe(&input, |_this, _input, event: &InputEvent, cx| {
-                    if matches!(
-                        event,
-                        InputEvent::Change | InputEvent::Focus | InputEvent::Blur
-                    ) {
-                        cx.notify();
-                    }
-                });
+                let subscription =
+                    cx.subscribe(&input, move |this, _input, event: &InputEvent, cx| {
+                        if matches!(
+                            event,
+                            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                        ) {
+                            this.refresh_context_item(index);
+                            cx.notify();
+                        }
+                    });
                 others.push((question_index, input));
                 subscriptions.push(subscription);
             }
         }
-        let index = self.session.elements.len();
-        self.session.push(ElementKind::Question, round, body);
+        self.append_context_element(ElementKind::Question, round, body);
         self.folds.insert(index, FoldState::Expanded);
         self.pending_question = Some(PendingQuestion {
             element: index,
@@ -2044,7 +2041,7 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        self.pending_confirm = Some(PendingConfirm {
+        self.set_pending_confirm(PendingConfirm {
             stream_id,
             id,
             title,
@@ -2058,11 +2055,11 @@ impl RinView {
             return;
         }
         self.live = None;
-        self.pending_confirm = None;
+        self.clear_pending_confirm();
         self.resume = false;
         self.save_current_session(cx);
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
         self.maybe_start_title_stream(window, cx);
@@ -2101,10 +2098,7 @@ impl RinView {
             DeltaKind::Thinking => ElementKind::Thinking,
             DeltaKind::Text => ElementKind::Assistant,
         };
-        let index = self.session.elements.len();
-        self.session
-            .elements
-            .push(Element::new(element_kind, Some(round), String::new()));
+        let index = self.append_context_element(element_kind, Some(round), String::new());
         if let Some(live) = self.live.as_mut() {
             match kind {
                 DeltaKind::Thinking => live.thinking_index = Some(index),
@@ -2124,14 +2118,13 @@ impl RinView {
                 .live
                 .as_mut()
                 .and_then(|live| live.streamed_result.take());
-            if let Some(result) = streamed
-                && let Some(element) = self.session.elements.get_mut(result.index)
-            {
+            if let Some(result) = streamed {
                 let summary = result.summary.replacen(", running", ", interrupted", 1);
-                element.body = streamed_result_body(&summary, &result.output);
+                let body = streamed_result_body(&summary, &result.output);
+                self.replace_context_body(result.index, body);
             }
             self.live = None;
-            self.pending_confirm = None;
+            self.clear_pending_confirm();
             self.resume = false;
             self.save_current_session(cx);
             self.show_error(message, cx);
@@ -2140,8 +2133,9 @@ impl RinView {
 
     fn show_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
         self.error = Some(message);
+        self.refresh_tail_item(CONTEXT_ERROR_ITEM);
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -2550,8 +2544,12 @@ impl RinView {
         self.open_session(path, window, cx);
     }
 
+    fn usage_slices(&self) -> [sample::UsageSlice; 6] {
+        self.usage.borrow().slices()
+    }
+
     fn usage_percent(&self) -> u8 {
-        sample::usage_percent(&sample::usage_slices(&self.session))
+        sample::usage_percent(&self.usage_slices())
     }
 
     fn apply_ai_title(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
@@ -2593,6 +2591,91 @@ impl RinView {
         }
     }
 
+    fn set_session(&mut self, session: Session) {
+        self.session = session;
+        self.usage.borrow_mut().reset(&self.session);
+        self.context_list
+            .reset(self.session.elements.len() + CONTEXT_TRAILING_ITEMS);
+        self.context_list.set_follow_mode(FollowMode::Tail);
+    }
+
+    fn refresh_context_item(&self, index: usize) {
+        if index < self.context_list.item_count() {
+            self.context_list.remeasure_items(index..index + 1);
+        }
+    }
+
+    fn refresh_tail_item(&self, slot: usize) {
+        self.refresh_context_item(self.session.elements.len() + slot);
+    }
+
+    fn insert_context_element(&mut self, index: usize, element: Element) {
+        let index = index.min(self.session.elements.len());
+        self.session.elements.insert(index, element);
+        if let Some(inserted) = self.session.elements.get(index) {
+            self.usage.borrow_mut().insert(index, inserted);
+        }
+        self.context_list.splice(index..index, 1);
+    }
+
+    fn append_context_element(
+        &mut self,
+        kind: ElementKind,
+        round: Option<u32>,
+        body: impl Into<String>,
+    ) -> usize {
+        let index = self.session.elements.len();
+        self.insert_context_element(index, Element::new(kind, round, body));
+        index
+    }
+
+    fn remove_context_element(&mut self, index: usize) -> Option<Element> {
+        if index >= self.session.elements.len() {
+            return None;
+        }
+        self.context_list.splice(index..index + 1, 0);
+        let removed = self.session.elements.remove(index);
+        self.usage.borrow_mut().remove(index);
+        Some(removed)
+    }
+
+    fn replace_context_body(&mut self, index: usize, body: String) {
+        let Some(element) = self.session.elements.get_mut(index) else {
+            return;
+        };
+        element.body = body;
+        if let Some(element) = self.session.elements.get(index) {
+            self.usage.borrow_mut().replace(index, element);
+        }
+        self.refresh_context_item(index);
+    }
+
+    fn append_context_text(&mut self, index: usize, text: &str) {
+        let Some(element) = self.session.elements.get_mut(index) else {
+            return;
+        };
+        element.body.push_str(text);
+        self.usage.borrow_mut().append(index, text);
+        self.refresh_context_item(index);
+    }
+
+    fn clear_error(&mut self) {
+        if self.error.take().is_some() {
+            self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+        }
+    }
+
+    fn clear_pending_confirm(&mut self) {
+        if self.pending_confirm.take().is_some() {
+            self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
+        }
+    }
+
+    fn set_pending_confirm(&mut self, confirm: PendingConfirm) {
+        self.pending_confirm = Some(confirm);
+        self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
+    }
+
     fn fold_state(&self, index: usize, element: &Element) -> FoldState {
         self.folds
             .get(&index)
@@ -2606,8 +2689,9 @@ impl RinView {
         };
         let next = self.fold_state(index, element).next();
         self.folds.insert(index, next);
+        self.refresh_context_item(index);
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -2618,9 +2702,10 @@ impl RinView {
         }
         self.zoom = zoom;
         self.markdown = theme::markdown_style(zoom);
+        self.context_list.remeasure();
         self.persist_ui_state();
         if self.stick {
-            self.scroll.scroll_to_bottom();
+            self.context_list.scroll_to_end();
         }
         cx.notify();
     }
@@ -2871,21 +2956,8 @@ impl RinView {
         .into_any_element()
     }
 
-    fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_context(&self, cx: &Context<'_, Self>) -> AnyElement {
         let mono = theme::mono(cx);
-        let mut content: Vec<AnyElement> = Vec::with_capacity(self.session.elements.len() + 2);
-        for (index, element) in self.session.elements.iter().enumerate() {
-            content.push(self.render_element(&mono, index, element, cx));
-        }
-        content.push(Self::request_tail(Scale(self.zoom)));
-        if self.error.is_some() {
-            content.push(self.render_error(cx));
-        }
-        let input = self.render_input_box(&mono, window, cx);
-        let confirm = self.render_confirm_bar(&mono, cx);
-        let row_bounds = self.row_bounds.clone();
-        let element_count = self.session.elements.len();
-        let view_id = cx.entity_id();
         let pinned = self.render_pinned_header(&mono, cx);
         div()
             .relative()
@@ -2901,21 +2973,6 @@ impl RinView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .on_scroll(cx.listener(|_this, _event: &ScrollEvent, window, cx| {
-                        // The scroll offset updates after user listeners run, so read it once the
-                        // frame settles.
-                        cx.on_next_frame(window, |this, _window, cx| {
-                            let offset = this.scroll.offset();
-                            let max = this.scroll.max_offset();
-                            let at_bottom = near_bottom(offset.y, max.y);
-                            if this.stick != at_bottom {
-                                this.stick = at_bottom;
-                                cx.notify();
-                            }
-                        });
-                    }))
                     .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
                         this.on_add_project(&drag.path, cx);
                     }))
@@ -2923,41 +2980,37 @@ impl RinView {
                         style.bg(tone(theme::ACCENT, 0.04))
                     })
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .w_full()
-                            .min_h(relative(1.))
-                            .on_children_prepainted(move |bounds, window, _cx| {
-                                let Some(first) = bounds.first() else {
-                                    row_bounds.borrow_mut().clear();
-                                    return;
-                                };
-                                let origin = first.origin.y;
-                                let next = bounds
-                                    .iter()
-                                    .take(element_count)
-                                    .map(|bounds| {
-                                        let mut row = *bounds;
-                                        row.origin.y -= origin;
-                                        row
-                                    })
-                                    .collect::<Vec<_>>();
-                                let changed = row_bounds_changed(&row_bounds.borrow(), &next);
-                                *row_bounds.borrow_mut() = next;
-                                if changed {
-                                    window.on_next_frame(move |_window, cx| cx.notify(view_id));
-                                }
-                            })
-                            .children(content)
-                            .child(div().flex_1())
-                            .child(confirm)
-                            .child(input),
+                        gpui::list(
+                            self.context_list.clone(),
+                            cx.processor(Self::render_context_item),
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
                     ),
             )
             .when_some(pinned, gpui::ParentElement::child)
             .into_any_element()
+    }
+
+    fn render_context_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let mono = theme::mono(cx);
+        let element_count = self.session.elements.len();
+        if let Some(element) = self.session.elements.get(index) {
+            return self.render_element(&mono, index, element, cx);
+        }
+        match index - element_count {
+            CONTEXT_TAIL_ITEM => Self::request_tail(Scale(self.zoom)),
+            CONTEXT_ERROR_ITEM => self.render_error(cx),
+            CONTEXT_CONFIRM_ITEM => self.render_confirm_bar(&mono, cx),
+            CONTEXT_INPUT_ITEM => self.render_input_box(&mono, window, cx),
+            _ => div().into_any_element(),
+        }
     }
 
     fn render_pinned_header(
@@ -2966,14 +3019,13 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
         let s = Scale(self.zoom);
-        let offset = self.scroll.offset();
-        if offset.y >= px(0.) {
-            return None;
-        }
-        let index = {
-            let rows = self.row_bounds.borrow();
-            pinned_title_index(&rows, self.session.elements.len(), -offset.y, s.px(8.))?
-        };
+        let offset = self.context_list.logical_scroll_top();
+        let index = pinned_title_index(
+            self.session.elements.len(),
+            offset.item_ix,
+            offset.offset_in_item,
+            s.px(8.),
+        )?;
         let element = self.session.elements.get(index)?;
         let editing = self
             .editing
@@ -3295,7 +3347,7 @@ impl RinView {
             "Dismiss",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.error = None;
+            this.clear_error();
             cx.notify();
         }));
         div()
@@ -3547,6 +3599,7 @@ impl RinView {
             .flex_none()
             .flex()
             .flex_col()
+            .w_full()
             .h(s.px(106.))
             .border_t_1()
             .border_color(rgb(if focused {
@@ -4359,6 +4412,7 @@ impl RinView {
             .items_start()
             .gap(s.px(4.))
             .flex_none()
+            .w_full()
             .py(s.px(8.))
             .pl(s.px(6.))
             .pr(s.px(16.));
@@ -4526,7 +4580,7 @@ impl RinView {
     fn render_usage_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
-        let slices = sample::usage_slices(&self.session);
+        let slices = self.usage_slices();
         div()
             .id("usage-pop")
             .occlude()
@@ -5551,7 +5605,8 @@ impl RinView {
 }
 
 impl Render for RinView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.stick = self.context_list.is_following_tail();
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let overlay = self.render_overlay(cx);
@@ -5569,7 +5624,7 @@ impl Render for RinView {
             .text_size(s.px(13.))
             .child(self.render_top_bar(cx))
             .child(self.render_meta(&mono, cx))
-            .child(self.render_context(window, cx))
+            .child(self.render_context(cx))
             .when(!self.stick, |this| {
                 this.child(Self::render_jump_button(s, cx))
             })
@@ -5656,6 +5711,16 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
         })
         .child(context.token().label().clone());
     chip.into_any_element()
+}
+
+fn context_list_for(session: &Session) -> ListState {
+    let list = ListState::new(
+        session.elements.len() + CONTEXT_TRAILING_ITEMS,
+        ListAlignment::Bottom,
+        px(CONTEXT_OVERDRAW),
+    );
+    list.set_follow_mode(FollowMode::Tail);
+    list
 }
 
 fn default_fold(element: &Element) -> FoldState {
@@ -5831,11 +5896,6 @@ fn option_id((element, question, option): OptionKey) -> SharedString {
     SharedString::from(format!("opt-{element}-{question}-{option}"))
 }
 
-fn near_bottom(offset_y: Pixels, max_y: Pixels) -> bool {
-    // Scroll offsets are non-positive: zero is the top and `-max_y` is the bottom.
-    offset_y + max_y <= px(BOTTOM_SLACK)
-}
-
 fn window_size(window: &Window) -> (f32, f32) {
     let size = window.window_bounds().get_bounds().size;
     let state = UiState {
@@ -5857,25 +5917,12 @@ fn normalized_zoom(zoom: f32) -> f32 {
 }
 
 fn pinned_title_index(
-    rows: &[Bounds<Pixels>],
     count: usize,
-    viewport_top: Pixels,
+    item_ix: usize,
+    offset_in_item: Pixels,
     header_pad: Pixels,
 ) -> Option<usize> {
-    let index = rows
-        .iter()
-        .take(count)
-        .position(|row| row.top() <= viewport_top && viewport_top < row.bottom())?;
-    let row = rows.get(index)?;
-    (row.top() + header_pad < viewport_top).then_some(index)
-}
-
-fn row_bounds_changed(previous: &[Bounds<Pixels>], next: &[Bounds<Pixels>]) -> bool {
-    previous.len() != next.len()
-        || previous.iter().zip(next).any(|(previous, next)| {
-            (previous.origin.y.as_f32() - next.origin.y.as_f32()).abs() > 0.01
-                || (previous.size.height.as_f32() - next.size.height.as_f32()).abs() > 0.01
-        })
+    (item_ix < count && offset_in_item > header_pad).then_some(item_ix)
 }
 
 fn zoom_lines(delta: &ScrollDelta) -> f32 {
@@ -5969,10 +6016,10 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold, near_bottom,
+        FoldState, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, default_fold,
         pinned_title_index, streamed_result_body, zoom_after,
     };
-    use gpui::{Bounds, point, px, size};
+    use gpui::px;
     use rin_core::{Element, ElementKind};
 
     #[test]
@@ -6033,27 +6080,13 @@ mod tests {
     }
 
     #[test]
-    fn detects_the_bottom_and_stays_clear_of_the_top() {
-        assert!(near_bottom(px(0.), px(0.)));
-        assert!(near_bottom(px(-100.), px(100.)));
-        assert!(near_bottom(px(-90.), px(100.)));
-        assert!(!near_bottom(px(0.), px(500.)));
-        assert!(!near_bottom(px(-400.), px(500.)));
-    }
-
-    #[test]
     fn pins_the_title_after_the_row_header_crosses_the_top() {
-        let rows = [
-            Bounds::new(point(px(0.), px(0.)), size(px(300.), px(100.))),
-            Bounds::new(point(px(0.), px(100.)), size(px(300.), px(120.))),
-        ];
-        assert_eq!(pinned_title_index(&rows, 2, px(0.), px(8.)), None);
-        assert_eq!(pinned_title_index(&rows, 2, px(4.), px(8.)), None);
-        assert_eq!(pinned_title_index(&rows, 2, px(12.), px(8.)), Some(0));
-        assert_eq!(pinned_title_index(&rows, 2, px(100.), px(8.)), None);
-        assert_eq!(pinned_title_index(&rows, 2, px(115.), px(8.)), Some(1));
-        assert_eq!(pinned_title_index(&rows, 2, px(250.), px(8.)), None);
-        assert_eq!(pinned_title_index(&rows, 1, px(115.), px(8.)), None);
+        assert_eq!(pinned_title_index(2, 0, px(0.), px(8.)), None);
+        assert_eq!(pinned_title_index(2, 0, px(4.), px(8.)), None);
+        assert_eq!(pinned_title_index(2, 0, px(12.), px(8.)), Some(0));
+        assert_eq!(pinned_title_index(2, 1, px(115.), px(8.)), Some(1));
+        assert_eq!(pinned_title_index(2, 2, px(115.), px(8.)), None);
+        assert_eq!(pinned_title_index(1, 1, px(115.), px(8.)), None);
     }
 
     #[test]
