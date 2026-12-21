@@ -18,7 +18,7 @@ use alacritty_terminal::tty::{
     self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
 };
 use alacritty_terminal::vte::ansi::Processor;
-use rin_core::{DeltaKind, InputLock, McpBinding, Permission, is_ssh_directory, mcp};
+use rin_core::{DeltaKind, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp};
 use serde_json::{Value, json};
 
 use crate::agent::StreamControl;
@@ -185,7 +185,7 @@ pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> 
 fn read_spec() -> ToolSpec {
     ToolSpec {
         name: "read_file".to_string(),
-        description: "Read a UTF-8 text file inside an associated project. Returns numbered lines. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
+        description: "Read a UTF-8 text file inside an associated project or the global skill directories. Returns numbered lines. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -575,7 +575,7 @@ fn read_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return fail_read("", "read_file requires `path`.".to_string());
     };
-    let path = match resolve_path(ctx.projects, &raw) {
+    let path = match resolve_read_path(ctx.projects, &raw) {
         Ok(path) => path,
         Err(error) => return fail_read(&raw, error),
     };
@@ -844,13 +844,61 @@ fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
     let Some(first_root) = roots.first() else {
         return Err("No associated project directories.".to_string());
     };
-    let raw_path = Path::new(raw);
-    let joined = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
+    let joined = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
     } else {
-        first_root.join(raw_path)
+        first_root.join(raw)
     };
-    let normalized = normalize_lexical(&joined);
+    let target = resolve_target(&joined, raw)?;
+    ensure_inside(&roots, &target, raw, "associated project directories")?;
+    Ok(target)
+}
+
+fn resolve_read_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
+    resolve_read_path_with(projects, global_skills_root().as_deref(), raw)
+}
+
+fn resolve_read_path_with(
+    projects: &[String],
+    skills_root: Option<&Path>,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let project_roots = project_roots(projects);
+    let mut roots = project_roots.clone();
+    if let Some(skills) = skills_root
+        && !roots.iter().any(|root| root == skills)
+    {
+        roots.push(skills.to_path_buf());
+    }
+    if roots.is_empty() {
+        return Err("No associated project directories.".to_string());
+    }
+    let joined = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        let Some(first_root) = project_roots.first() else {
+            return Err("No associated project directories.".to_string());
+        };
+        first_root.join(raw)
+    };
+    let target = resolve_target(&joined, raw)?;
+    ensure_inside(
+        &roots,
+        &target,
+        raw,
+        "associated project directories or global skills",
+    )?;
+    Ok(target)
+}
+
+fn global_skills_root() -> Option<PathBuf> {
+    let path = home_dir()?.join(".agents").join("skills");
+    let canonical = fs::canonicalize(path).ok()?;
+    canonical.is_dir().then_some(canonical)
+}
+
+fn resolve_target(joined: &Path, raw: &str) -> Result<PathBuf, String> {
+    let normalized = normalize_lexical(joined);
     let mut probe = normalized.as_path();
     let mut suffix = Vec::new();
     while !probe.exists() {
@@ -869,12 +917,14 @@ fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
     for part in suffix.iter().rev() {
         target.push(part);
     }
-    if !roots.iter().any(|root| target.starts_with(root)) {
-        return Err(format!(
-            "Path `{raw}` is outside the associated project directories."
-        ));
-    }
     Ok(target)
+}
+
+fn ensure_inside(roots: &[PathBuf], target: &Path, raw: &str, allowed: &str) -> Result<(), String> {
+    if !roots.iter().any(|root| target.starts_with(root)) {
+        return Err(format!("Path `{raw}` is outside the {allowed}."));
+    }
+    Ok(())
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -1403,8 +1453,8 @@ fn truncate_output(output: &str) -> String {
 mod tests {
     use super::{
         Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, call_summary,
-        format_question, only_keep_changed, screen_text, shell_description, terminal,
-        terminal_config, terminal_dirs, workspace_note, workspace_note_for,
+        format_question, only_keep_changed, resolve_read_path_with, screen_text, shell_description,
+        terminal, terminal_config, terminal_dirs, workspace_note, workspace_note_for,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
@@ -1573,6 +1623,34 @@ mod tests {
             outcome.summary.contains("cancelled"),
             "summary: {}",
             outcome.summary
+        );
+    }
+
+    #[test]
+    fn reads_global_skill_files_without_projects() {
+        let skills = tempdir().expect("temp dir");
+        let skill_dir = skills.path().join("bsc");
+        fs::create_dir_all(&skill_dir).expect("skill dir");
+        let skill_file = skill_dir.join("SKILL.md");
+        fs::write(&skill_file, "# bsc\n").expect("write skill");
+        let root = fs::canonicalize(skills.path()).expect("canonical skills");
+        let raw = skill_file.display().to_string();
+        assert_eq!(
+            resolve_read_path_with(&[], Some(&root), &raw).expect("reads global skill"),
+            fs::canonicalize(&skill_file).expect("canonical skill")
+        );
+        assert!(
+            resolve_read_path_with(&[], Some(&root), "relative.md")
+                .expect_err("requires a project for relative paths")
+                .contains("No associated project")
+        );
+        let outside = tempdir().expect("outside dir");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "secret").expect("write outside");
+        assert!(
+            resolve_read_path_with(&[], Some(&root), &outside_file.display().to_string())
+                .expect_err("rejects outside files")
+                .contains("outside")
         );
     }
 
