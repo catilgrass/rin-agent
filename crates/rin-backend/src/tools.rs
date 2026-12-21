@@ -112,10 +112,13 @@ pub struct ToolContext<'a> {
 /// without writing anything into the session document.
 #[must_use]
 pub fn workspace_note(projects: &[String]) -> Option<String> {
+    workspace_note_for(projects, shell())
+}
+
+fn workspace_note_for(projects: &[String], shell: &Shell) -> Option<String> {
     if projects.is_empty() {
         return None;
     }
-    let shell = shell();
     let legacy_powershell = matches!(shell, Shell::PowerShell(path) if !is_pwsh(path));
     let mut note = format!(
         "Workspace context:\nOS: {}\nShell: {}\nAssociated project directories:\n",
@@ -131,7 +134,7 @@ pub fn workspace_note(projects: &[String]) -> Option<String> {
     );
     if legacy_powershell {
         note.push_str(
-            "\nWindows PowerShell 5.1 does not support `&&` or `||`; chain commands with `;` or use separate terminal calls.",
+            "\nWindows PowerShell 5.1 does not support `&&`, `||` or POSIX heredoc `<<`. Chain commands with `;`, use PowerShell here-strings or repeated options such as multiple `-m` flags.",
         );
     }
     Some(note)
@@ -1401,7 +1404,7 @@ mod tests {
     use super::{
         Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, call_summary,
         format_question, only_keep_changed, screen_text, shell_description, terminal,
-        terminal_config, terminal_dirs, workspace_note,
+        terminal_config, terminal_dirs, workspace_note, workspace_note_for,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
@@ -1630,6 +1633,22 @@ mod tests {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
         );
         assert!(shell_description(&legacy).contains("Windows PowerShell 5.1"));
+    }
+
+    #[test]
+    fn notes_legacy_powershell_limits() {
+        let projects = ["D:\\rin".to_string()];
+        let legacy = Shell::PowerShell(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+        );
+        let note = workspace_note_for(&projects, &legacy).expect("note");
+        assert!(note.contains("`&&`"));
+        assert!(note.contains("heredoc `<<`"));
+        assert!(note.contains("multiple `-m` flags"));
+        let modern = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
+        let note = workspace_note_for(&projects, &modern).expect("note");
+        assert!(note.contains("PowerShell 7+"));
+        assert!(!note.contains("heredoc"));
     }
 
     #[test]

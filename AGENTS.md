@@ -100,6 +100,7 @@ Runtime text (anything the program prints or draws) uses only the sentence punct
 - Never rebase, amend shared history, force-push, or use `git pull --rebase`.
 - Work on a branch off `main`: `wip/<name>` or `fix/<name>`.
 - Do not commit, push or run other history-changing git commands unless the user asks.
+- Before committing, read the complete diff or every changed file. Never summarize a change from file names, symbol lists or a truncated diff.
 
 ## Changelog
 

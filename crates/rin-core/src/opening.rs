@@ -1,4 +1,4 @@
-//! Opening context loading from global and project `AGENTS.md` files, skill indexes and MCP tools.
+//! Opening context loading from a built-in prompt, global and project `AGENTS.md` files, skill indexes and MCP tools.
 
 use std::fs;
 use std::io;
@@ -13,6 +13,9 @@ use crate::mcp;
 /// File name of a skill entry inside a skill folder.
 const SKILL_FILE: &str = "SKILL.md";
 
+/// Built-in system prompt added before loaded project instructions.
+const DEFAULT_PROMPT: &str = include_str!("../../../DEFAULT_PROMPT.md");
+
 /// Front matter keys read from a skill file.
 #[derive(Default, Deserialize)]
 struct SkillFrontMatter {
@@ -22,18 +25,22 @@ struct SkillFrontMatter {
     description: Option<String>,
 }
 
-/// Builds opening system elements from global files and associated projects.
+/// Builds opening system elements from the built-in prompt, global files and associated projects.
 ///
-/// Order follows the opening layout: global `AGENTS.md`, project `AGENTS.md`
-/// files, the global skill index, project skill indexes, then the tools of
-/// reachable MCP servers. SSH addresses are skipped. Missing or blank files and
-/// failed MCP connections produce no element.
+/// Order follows the opening layout: the built-in prompt, global `AGENTS.md`,
+/// project `AGENTS.md` files, the global skill index, project skill indexes,
+/// then the tools of reachable MCP servers. SSH addresses are skipped. Missing
+/// or blank files and failed MCP connections produce no element.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when an existing file or directory cannot be read.
 pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec<Element>> {
-    let mut elements = Vec::new();
+    let mut elements = vec![Element::new(
+        ElementKind::System,
+        None,
+        DEFAULT_PROMPT.trim().to_string(),
+    )];
     if let Some(home) = home
         && let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))?
     {
@@ -186,11 +193,21 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_opening, build_project_opening};
+    use super::{DEFAULT_PROMPT, build_opening, build_project_opening};
     use crate::document::ElementKind;
     use std::fs;
     use std::path::Path;
     use tempfile::tempdir;
+
+    #[test]
+    fn starts_with_the_builtin_prompt() {
+        let elements = build_opening(&[], None).expect("opening");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].kind, ElementKind::System);
+        assert_eq!(elements[0].round, None);
+        assert_eq!(elements[0].body, DEFAULT_PROMPT.trim());
+        assert!(!elements[0].body.contains("Rin"));
+    }
 
     fn write_skill(root: &Path, name: &str, description: &str) {
         let dir = root.join(".agents").join("skills").join(name);
@@ -214,11 +231,12 @@ mod tests {
 
         let elements =
             build_opening(&[project.display().to_string()], Some(&home)).expect("opening");
-        assert_eq!(elements.len(), 2);
+        assert_eq!(elements.len(), 3);
         assert_eq!(elements[0].kind, ElementKind::System);
         assert_eq!(elements[0].round, None);
-        assert_eq!(elements[0].body, "global rules");
-        assert_eq!(elements[1].body, "project rules");
+        assert_eq!(elements[0].body, DEFAULT_PROMPT.trim());
+        assert_eq!(elements[1].body, "global rules");
+        assert_eq!(elements[2].body, "project rules");
 
         let project_only = build_project_opening(&project).expect("project opening");
         assert_eq!(project_only.len(), 1);
@@ -239,13 +257,14 @@ mod tests {
 
         let elements =
             build_opening(&[project.display().to_string()], Some(&home)).expect("opening");
-        assert_eq!(elements.len(), 4);
+        assert_eq!(elements.len(), 5);
         assert_eq!(elements[0].kind, ElementKind::System);
         assert_eq!(elements[1].kind, ElementKind::System);
-        assert_eq!(elements[2].kind, ElementKind::Skills);
-        assert!(elements[2].body.contains("`beta`: Global beta skill"));
+        assert_eq!(elements[2].kind, ElementKind::System);
         assert_eq!(elements[3].kind, ElementKind::Skills);
-        assert!(elements[3].body.contains("`alpha`: Project alpha skill"));
+        assert!(elements[3].body.contains("`beta`: Global beta skill"));
+        assert_eq!(elements[4].kind, ElementKind::Skills);
+        assert!(elements[4].body.contains("`alpha`: Project alpha skill"));
     }
 
     #[test]
@@ -263,6 +282,7 @@ mod tests {
             None,
         )
         .expect("opening");
-        assert_eq!(elements, Vec::new());
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].body, DEFAULT_PROMPT.trim());
     }
 }
