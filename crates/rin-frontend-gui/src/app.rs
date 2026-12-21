@@ -6,15 +6,17 @@ use std::fs;
 use std::net::{IpAddr, TcpStream};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase,
-    Div, ElementId, Entity, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle,
-    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Svg, Window,
-    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, relative, rgb, svg,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
+    CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity, FocusHandle, Focusable as _,
+    FollowMode, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, KeystrokeEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathPromptOptions, Pixels, Render,
+    ScrollDelta, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, Svg, Window, WindowControlArea, canvas, div, ease_out_quint,
+    prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -73,6 +75,14 @@ const CONTEXT_INPUT_ITEM: usize = 3;
 const CONTEXT_OVERDRAW: f32 = 600.;
 /// Width of a text column resize handle in logical pixels.
 const RESIZE_HANDLE_WIDTH: f32 = 4.;
+/// Distance from a handle center, in logical pixels, within which the handle shows.
+const RESIZE_REVEAL_DISTANCE: f32 = 14.;
+/// How long a resize handle takes to fade in or out.
+const RESIZE_FADE: Duration = Duration::from_millis(150);
+/// How long a menu, popover or drawer takes to fade in when it opens.
+const SURFACE_FADE: Duration = Duration::from_millis(120);
+/// How far a popover travels up while it fades in, in logical pixels.
+const SURFACE_RISE: f32 = 4.;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -84,12 +94,61 @@ enum ResizeSide {
     Right,
 }
 
+impl ResizeSide {
+    /// Slot of this side in the per-side handle state.
+    const fn slot(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
+}
+
 /// Active text column resize drag.
 #[derive(Clone, Copy, Debug)]
 struct ResizeDrag {
     side: ResizeSide,
     start_x: f32,
     start_percent: f32,
+}
+
+/// Reveal state of one text column resize handle.
+#[derive(Clone, Copy, Debug)]
+struct HandleReveal {
+    /// Whether the pointer is close enough for the handle to show.
+    near: bool,
+    /// Whether the handle has shown before, which separates the first paint from a
+    /// fade out.
+    shown: bool,
+    /// Fade generation; a new value restarts the running fade.
+    epoch: u64,
+    /// When the running fade started.
+    since: Instant,
+    /// Opacity the running fade started from, so a reversed fade continues from what
+    /// is on screen instead of jumping to the other end.
+    from: f32,
+}
+
+impl Default for HandleReveal {
+    fn default() -> Self {
+        Self {
+            near: false,
+            shown: false,
+            epoch: 0,
+            since: Instant::now(),
+            from: 0.,
+        }
+    }
+}
+
+impl HandleReveal {
+    /// Opacity this handle shows at `now`, following the running fade.
+    fn opacity_at(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
+        let progress = (elapsed / RESIZE_FADE.as_secs_f32()).clamp(0., 1.);
+        let eased = ease_out_quint()(progress);
+        if self.near { eased } else { 1. - eased }
+    }
 }
 
 /// Which popover or drawer is open, if any.
@@ -524,6 +583,7 @@ pub struct RinView {
     zoom: f32,
     text_width_percent: f32,
     resize_drag: Option<ResizeDrag>,
+    handle_reveal: [HandleReveal; 2],
     window_width: f32,
     window_height: f32,
     window_drag: WindowDrag,
@@ -607,13 +667,7 @@ impl RinView {
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.on_window_bounds_changed(window);
         });
-        let (pinned_dirs, pinned_error) = match load_pinned_directories() {
-            Ok(entries) => (entries, None),
-            Err(error) => (
-                Vec::new(),
-                Some(format!("Cannot load pinned directories: {error}")),
-            ),
-        };
+        let (pinned_dirs, pinned_error) = pinned_directories_or_error();
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
         let context_list = context_list_for(&startup.session);
@@ -654,6 +708,7 @@ impl RinView {
             zoom,
             text_width_percent,
             resize_drag: None,
+            handle_reveal: [HandleReveal::default(); 2],
             window_width,
             window_height,
             window_drag: WindowDrag::default(),
@@ -3164,25 +3219,70 @@ impl RinView {
         }
     }
 
-    fn resize_drag_canvas(cx: &Context<'_, Self>) -> AnyElement {
+    /// Records which resize handle the pointer is close to and restarts the fade of
+    /// the sides whose state changed.
+    fn set_handle_near(&mut self, near: Option<ResizeSide>, cx: &mut Context<'_, Self>) {
+        // An open sheet or popover covers the column edges, so handles stay out of
+        // its way until it closes.
+        let near = if matches!(self.overlay, Overlay::None) {
+            near
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let mut changed = false;
+        for side in [ResizeSide::Left, ResizeSide::Right] {
+            let reveal = &mut self.handle_reveal[side.slot()];
+            let show = near == Some(side);
+            if reveal.near == show {
+                continue;
+            }
+            reveal.from = reveal.opacity_at(now);
+            reveal.near = show;
+            reveal.shown |= show;
+            reveal.since = now;
+            reveal.epoch += 1;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn resize_drag_canvas(cx: &Context<'_, Self>, inset: Pixels, zoom: f32) -> AnyElement {
         let view = cx.entity();
         let moves = view.clone();
+        let reach = Scale(zoom).px(RESIZE_REVEAL_DISTANCE);
         canvas(
             |_, _, _| {},
-            move |_, (), window, _| {
+            move |bounds, (), window, _| {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || moves.read(cx).resize_drag.is_none() {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let pointer_x = event.position.x.as_f32();
-                    let width = window.viewport_size().width.as_f32();
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        moves.update(cx, |this, cx| {
-                            this.on_resize_drag_move(pointer_x, width, cx);
-                        });
-                    } else {
-                        moves.update(cx, Self::end_resize_drag);
+                    if moves.read(cx).resize_drag.is_some() {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let pointer_x = event.position.x.as_f32();
+                            let width = window.viewport_size().width.as_f32();
+                            moves.update(cx, |this, cx| {
+                                this.on_resize_drag_move(pointer_x, width, cx);
+                            });
+                        } else {
+                            moves.update(cx, Self::end_resize_drag);
+                        }
+                        return;
                     }
+                    let near = if bounds.contains(&event.position) {
+                        near_handle(
+                            event.position.x - bounds.origin.x,
+                            bounds.size.width,
+                            inset,
+                            reach,
+                        )
+                    } else {
+                        None
+                    };
+                    moves.update(cx, |this, cx| this.set_handle_near(near, cx));
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture
@@ -3213,33 +3313,53 @@ impl RinView {
         let half = s.px(RESIZE_HANDLE_WIDTH / 2.);
         let offset = (inset - half).max(px(0.));
         let active = self.resize_drag.is_some_and(|drag| drag.side == side);
+        let reveal = self.handle_reveal[side.slot()];
+        let visible = active || reveal.near;
         let line_color = if active {
             tone(theme::ACCENT, 0.9)
         } else {
             tone(theme::FG, 0.2)
         };
-        let handle = div()
-            .id(id)
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(s.px(RESIZE_HANDLE_WIDTH))
-            .when(side == ResizeSide::Left, |this| this.left(offset))
-            .when(side == ResizeSide::Right, |this| this.right(offset))
-            .flex()
-            .items_center()
-            .justify_center()
-            .block_mouse_except_scroll()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(tone(theme::ACCENT, 0.07)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                    this.begin_resize_drag(side, event.position.x.as_f32(), cx);
-                }),
+        let handle = with_tooltip(
+            div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(s.px(RESIZE_HANDLE_WIDTH))
+                .when(side == ResizeSide::Left, |this| this.left(offset))
+                .when(side == ResizeSide::Right, |this| this.right(offset))
+                .flex()
+                .items_center()
+                .justify_center()
+                .block_mouse_except_scroll()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|style| style.bg(tone(theme::ACCENT, 0.07)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        this.begin_resize_drag(side, event.position.x.as_f32(), cx);
+                    }),
+                )
+                .child(div().w(s.px(2.)).h_full().rounded(s.px(1.)).bg(line_color)),
+            "Drag to resize the text column",
+        );
+        // A handle the pointer never approached stays out of the fade, so the first
+        // paint does not start both handles at full opacity.
+        if !reveal.shown && !visible {
+            return handle.opacity(0.).into_any_element();
+        }
+        let from = reveal.from;
+        handle
+            .with_animation(
+                (id, reveal.epoch),
+                Animation::new(RESIZE_FADE).with_easing(ease_out_quint()),
+                move |this, delta| {
+                    let target = if visible { 1. } else { 0. };
+                    this.opacity((target - from).mul_add(delta, from))
+                },
             )
-            .child(div().w(s.px(2.)).h_full().rounded(s.px(1.)).bg(line_color));
-        with_tooltip(handle, "Drag to resize the text column").into_any_element()
+            .into_any_element()
     }
 
     fn zoom_canvas(cx: &Context<'_, Self>) -> AnyElement {
@@ -3807,7 +3927,7 @@ impl RinView {
             .when_some(pinned, gpui::ParentElement::child)
             .child(left_handle)
             .child(right_handle)
-            .child(Self::resize_drag_canvas(cx))
+            .child(Self::resize_drag_canvas(cx, inset, self.zoom))
             .into_any_element()
     }
 
@@ -3880,6 +4000,11 @@ impl RinView {
                 .bg(rgb(theme::BG_RAISED))
                 .shadow_lg()
                 .children(items)
+                .with_animation(
+                    "slash-menu-enter",
+                    Animation::new(SURFACE_FADE).with_easing(ease_out_quint()),
+                    gpui::Styled::opacity,
+                )
                 .into_any_element(),
         )
     }
@@ -5398,6 +5523,7 @@ impl RinView {
 
     fn render_permissions_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
+        let top = s.px(40.);
         let items = PERMISSIONS.iter().enumerate().map(|(index, &permission)| {
             let (icon, color) = permission_icon(permission);
             let active = self.session.front.permission == permission;
@@ -5429,58 +5555,67 @@ impl RinView {
                 });
             with_tooltip(row, permission_tip(permission)).into_any_element()
         });
-        div()
-            .id("perm-pop")
-            .occlude()
-            .absolute()
-            .top(s.px(40.))
-            .right(s.px(8.))
-            .min_w(s.px(150.))
-            .p(s.px(4.))
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::BG_RAISED))
-            .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .rounded(s.px(6.))
-            .shadow_lg()
-            .children(items)
-            .into_any_element()
+        animate_popover(
+            "perm-pop-enter",
+            div()
+                .id("perm-pop")
+                .occlude()
+                .absolute()
+                .top(top)
+                .right(s.px(8.))
+                .min_w(s.px(150.))
+                .p(s.px(4.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::BG_RAISED))
+                .border_1()
+                .border_color(rgb(theme::LINE_STRONG))
+                .rounded(s.px(6.))
+                .shadow_lg()
+                .children(items),
+            top,
+            s.px(SURFACE_RISE),
+        )
     }
 
     fn render_usage_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let slices = self.usage_slices();
-        div()
-            .id("usage-pop")
-            .occlude()
-            .absolute()
-            .top(s.px(40.))
-            .right(s.px(8.))
-            .w(s.px(204.))
-            .pt(s.px(10.))
-            .px(s.px(10.))
-            .pb(s.px(8.))
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::BG_RAISED))
-            .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .rounded(s.px(6.))
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(10.))
-                    .child(Self::usage_donut(s, &slices))
-                    .child(Self::usage_legend(s, &mono, &slices)),
-            )
-            .child(self.usage_controls(s, cx))
-            .child(Self::usage_actions(s, &mono, &slices, cx))
-            .into_any_element()
+        let top = s.px(40.);
+        animate_popover(
+            "usage-pop-enter",
+            div()
+                .id("usage-pop")
+                .occlude()
+                .absolute()
+                .top(top)
+                .right(s.px(8.))
+                .w(s.px(204.))
+                .pt(s.px(10.))
+                .px(s.px(10.))
+                .pb(s.px(8.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::BG_RAISED))
+                .border_1()
+                .border_color(rgb(theme::LINE_STRONG))
+                .rounded(s.px(6.))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s.px(10.))
+                        .child(Self::usage_donut(s, &slices))
+                        .child(Self::usage_legend(s, &mono, &slices)),
+                )
+                .child(self.usage_controls(s, cx))
+                .child(Self::usage_actions(s, &mono, &slices, cx)),
+            top,
+            s.px(SURFACE_RISE),
+        )
     }
 
     fn usage_actions(
@@ -6451,7 +6586,15 @@ impl RinView {
             Some(footer) => frame.child(footer),
             None => frame,
         };
-        frame.into_any_element()
+        // The sheet fades in while sliding out of the left edge, so opening reads as a
+        // surface arriving instead of the layout snapping.
+        frame
+            .with_animation(
+                "sheet-left-enter",
+                Animation::new(SURFACE_FADE).with_easing(ease_out_quint()),
+                move |this, delta| this.opacity(delta).left(s.px(SURFACE_RISE) * (delta - 1.)),
+            )
+            .into_any_element()
     }
 
     fn small_icon_button(
@@ -6692,6 +6835,23 @@ fn drag_text_width(drag: ResizeDrag, pointer_x: f32, width: f32) -> f32 {
     (change * 2. / width)
         .mul_add(100., drag.start_percent)
         .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX)
+}
+
+/// Which resize handle a pointer at `relative_x` across the context column is close
+/// enough to.
+fn near_handle(
+    relative_x: Pixels,
+    width: Pixels,
+    inset: Pixels,
+    reach: Pixels,
+) -> Option<ResizeSide> {
+    if (relative_x - inset).abs() <= reach {
+        return Some(ResizeSide::Left);
+    }
+    if (relative_x - (width - inset)).abs() <= reach {
+        return Some(ResizeSide::Right);
+    }
+    None
 }
 
 const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
@@ -6967,12 +7127,40 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
     button.tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
 }
 
+/// Loads the pinned directories, turning a load failure into a header message.
+fn pinned_directories_or_error() -> (Vec<String>, Option<String>) {
+    match load_pinned_directories() {
+        Ok(entries) => (entries, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!("Cannot load pinned directories: {error}")),
+        ),
+    }
+}
+
+/// Wraps a popover that just opened in a short fade while it rises to its resting
+/// offset from `top`.
+fn animate_popover(
+    id: &'static str,
+    popover: Stateful<Div>,
+    top: Pixels,
+    travel: Pixels,
+) -> AnyElement {
+    popover
+        .with_animation(
+            id,
+            Animation::new(SURFACE_FADE).with_easing(ease_out_quint()),
+            move |this, delta| this.opacity(delta).top(top + travel * (1. - delta)),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         FoldState, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title,
-        compact_transcript, default_fold, drag_text_width, pinned_title_index, slash_candidates,
-        startup_session_path, streamed_result_body, zoom_after,
+        compact_transcript, default_fold, drag_text_width, near_handle, pinned_title_index,
+        slash_candidates, startup_session_path, streamed_result_body, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions};
@@ -7123,6 +7311,32 @@ mod tests {
         };
         assert!((drag_text_width(right, 850., 1000.) - 70.).abs() < 1e-3);
         assert!((drag_text_width(right, 0., 1000.) - 30.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reveals_a_handle_only_close_to_a_column_edge() {
+        let width = px(1000.);
+        let inset = px(200.);
+        let reach = px(14.);
+        assert_eq!(
+            near_handle(px(200.), width, inset, reach),
+            Some(ResizeSide::Left)
+        );
+        assert_eq!(
+            near_handle(px(186.), width, inset, reach),
+            Some(ResizeSide::Left)
+        );
+        assert_eq!(near_handle(px(185.), width, inset, reach), None);
+        assert_eq!(near_handle(px(500.), width, inset, reach), None);
+        assert_eq!(
+            near_handle(px(800.), width, inset, reach),
+            Some(ResizeSide::Right)
+        );
+        assert_eq!(
+            near_handle(px(813.), width, inset, reach),
+            Some(ResizeSide::Right)
+        );
+        assert_eq!(near_handle(px(815.), width, inset, reach), None);
     }
 
     #[test]

@@ -10,7 +10,8 @@ All notable changes to this project will be documented in this file.
 - Add edit_file for partial file edits
 - Add a scrollbar to the context timeline
 - Add slash commands for keep, skills and compact to the input
-- Add draggable side handles to resize the centered text column
+- Add draggable side handles to resize the centered text column, shown near the pointer
+- Fade the slash menu, popovers and sessions sheet in when they open
 
 ### Changed
 
