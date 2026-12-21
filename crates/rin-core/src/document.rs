@@ -1,0 +1,640 @@
+//! Session document model: front matter, input block and context elements.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// Fence line that opens and closes the YAML front matter.
+const FRONT_MATTER_FENCE: &str = "---";
+/// Opening line of the input queue fence.
+const INPUT_FENCE: &str = "```input";
+/// Closing line of a code fence.
+const CODE_FENCE: &str = "```";
+/// Prefix of an element marker comment.
+const MARKER_PREFIX: &str = "<!-- rin:";
+/// Suffix of an element marker comment.
+const MARKER_SUFFIX: &str = "-->";
+
+/// Access level for the built-in tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Permission {
+    /// Conversation only; no tools except asking the user.
+    Chat,
+    /// Read-only file access; no terminal.
+    ReadOnly,
+    /// Every operation asks for confirmation first.
+    AskAll,
+    /// File operations run inside associated directories; the terminal asks first.
+    #[default]
+    AskTerminal,
+    /// Every operation runs without asking.
+    Allow,
+}
+
+/// How far the model may edit the input queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputLock {
+    /// The model edits the queue freely.
+    Open,
+    /// The model only adds or removes `/keep` segments.
+    #[default]
+    HalfOpen,
+    /// The model asks before editing the queue.
+    Closed,
+}
+
+/// Fork origin recorded when a session is compressed or copied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkInfo {
+    /// Parent session name.
+    pub parent: String,
+    /// Round number in the parent session.
+    pub round: u32,
+}
+
+/// Session metadata stored in the YAML front matter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontMatter {
+    /// Short session description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    /// Associated project directories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Tool access level.
+    #[serde(default)]
+    pub permission: Permission,
+    /// Input queue lock level.
+    #[serde(default)]
+    pub input_lock: InputLock,
+    /// Fork origin, when this session was copied or compressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkInfo>,
+    /// Unknown front matter keys kept so hand edits survive a round trip.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml::Value>,
+}
+
+/// Kind of context element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementKind {
+    /// System prompt loaded from `AGENTS.md`.
+    System,
+    /// Skill index.
+    Skills,
+    /// User message from the input queue.
+    User,
+    /// Assistant reply.
+    Assistant,
+    /// Assistant reasoning kept in context.
+    Thinking,
+    /// Model tool call.
+    ToolCall,
+    /// Tool output.
+    ToolResult,
+    /// Blocking question from the agent.
+    Question,
+    /// User answer to a question.
+    Answer,
+}
+
+impl ElementKind {
+    /// Returns the marker spelling of the kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Skills => "skills",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Thinking => "thinking",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::Question => "question",
+            Self::Answer => "answer",
+        }
+    }
+
+    /// Parses a marker spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "skills" => Some(Self::Skills),
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            "thinking" => Some(Self::Thinking),
+            "tool_call" => Some(Self::ToolCall),
+            "tool_result" => Some(Self::ToolResult),
+            "question" => Some(Self::Question),
+            "answer" => Some(Self::Answer),
+            _ => None,
+        }
+    }
+}
+
+/// One context element in a session document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Element {
+    /// Element kind.
+    pub kind: ElementKind,
+    /// Round number of the message breakpoint, when the kind carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    /// Element body as Markdown.
+    pub body: String,
+}
+
+impl Element {
+    /// Builds an element from its parts.
+    #[must_use]
+    pub fn new(kind: ElementKind, round: Option<u32>, body: impl Into<String>) -> Self {
+        Self {
+            kind,
+            round,
+            body: body.into(),
+        }
+    }
+}
+
+/// Error returned when a session document cannot be read, parsed or written.
+#[derive(Debug)]
+pub enum DocumentError {
+    /// Reading or writing a session file failed.
+    Io(io::Error),
+    /// The front matter has no closing fence.
+    UnterminatedFrontMatter,
+    /// Front matter is not valid YAML for the session metadata.
+    FrontMatter(serde_yaml::Error),
+    /// The input fence has no closing line.
+    UnterminatedInputFence,
+    /// Non-blank text appears before the first element marker.
+    UnexpectedText {
+        /// One-based line number.
+        line: usize,
+        /// Line content.
+        text: String,
+    },
+    /// An element marker is malformed.
+    InvalidMarker {
+        /// One-based line number.
+        line: usize,
+        /// Line content.
+        text: String,
+    },
+    /// An element marker names an unknown kind.
+    UnknownKind {
+        /// One-based line number.
+        line: usize,
+        /// Kind name from the marker.
+        kind: String,
+    },
+    /// An element marker carries a round number that is not a `u32`.
+    InvalidRound {
+        /// One-based line number.
+        line: usize,
+        /// Round text from the marker.
+        value: String,
+    },
+}
+
+impl fmt::Display for DocumentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "session file error: {error}"),
+            Self::UnterminatedFrontMatter => {
+                write!(formatter, "front matter has no closing `---` line")
+            }
+            Self::FrontMatter(error) => write!(formatter, "invalid front matter: {error}"),
+            Self::UnterminatedInputFence => {
+                write!(formatter, "input fence has no closing ``` line")
+            }
+            Self::UnexpectedText { line, text } => {
+                write!(
+                    formatter,
+                    "line {line}: text before the first element marker: {text}"
+                )
+            }
+            Self::InvalidMarker { line, text } => {
+                write!(formatter, "line {line}: invalid element marker: {text}")
+            }
+            Self::UnknownKind { line, kind } => {
+                write!(formatter, "line {line}: unknown element kind `{kind}`")
+            }
+            Self::InvalidRound { line, value } => {
+                write!(formatter, "line {line}: invalid round number `{value}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::FrontMatter(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for DocumentError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// A complete session document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// Metadata from the YAML front matter.
+    pub front: FrontMatter,
+    /// Unsent input queue text from the `input` block.
+    pub input: String,
+    /// Context elements in document order.
+    pub elements: Vec<Element>,
+}
+
+impl Session {
+    /// Creates an empty session with the given metadata.
+    #[must_use]
+    pub const fn new(front: FrontMatter) -> Self {
+        Self {
+            front,
+            input: String::new(),
+            elements: Vec::new(),
+        }
+    }
+
+    /// Returns the next round number after the highest round in the document.
+    #[must_use]
+    pub fn next_round(&self) -> u32 {
+        self.elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Appends an element to the document.
+    pub fn push(&mut self, kind: ElementKind, round: Option<u32>, body: impl Into<String>) {
+        self.elements.push(Element::new(kind, round, body));
+    }
+
+    /// Parses a session document from its Markdown form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when front matter, the input fence or an
+    /// element marker is malformed.
+    pub fn parse(text: &str) -> Result<Self, DocumentError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut cursor = 0_usize;
+        let mut front = FrontMatter::default();
+
+        if lines
+            .first()
+            .is_some_and(|line| line.trim() == FRONT_MATTER_FENCE)
+        {
+            let end = lines
+                .iter()
+                .skip(1)
+                .position(|line| line.trim() == FRONT_MATTER_FENCE)
+                .map(|offset| offset + 1)
+                .ok_or(DocumentError::UnterminatedFrontMatter)?;
+            let yaml = lines[1..end].join("\n");
+            if !yaml.trim().is_empty() {
+                front = serde_yaml::from_str(&yaml).map_err(DocumentError::FrontMatter)?;
+            }
+            cursor = end + 1;
+        }
+
+        while cursor < lines.len() && lines[cursor].trim().is_empty() {
+            cursor += 1;
+        }
+
+        let mut input = String::new();
+        if cursor < lines.len() && lines[cursor].trim() == INPUT_FENCE {
+            let start = cursor + 1;
+            let end = lines
+                .iter()
+                .skip(start)
+                .position(|line| line.trim() == CODE_FENCE)
+                .map(|offset| start + offset)
+                .ok_or(DocumentError::UnterminatedInputFence)?;
+            input = lines[start..end].join("\n");
+            cursor = end + 1;
+        }
+
+        let mut elements = Vec::new();
+        let mut current: Option<(ElementKind, Option<u32>)> = None;
+        let mut body: Vec<&str> = Vec::new();
+
+        for (offset, line) in lines.iter().enumerate().skip(cursor) {
+            let line_number = offset + 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if current.is_some() {
+                    body.push(line);
+                }
+                continue;
+            }
+            if trimmed.starts_with(MARKER_PREFIX) {
+                flush_element(&mut current, &mut body, &mut elements);
+                current = Some(parse_marker(trimmed, line_number)?);
+                continue;
+            }
+            if current.is_none() {
+                return Err(DocumentError::UnexpectedText {
+                    line: line_number,
+                    text: trimmed.to_string(),
+                });
+            }
+            body.push(line);
+        }
+        flush_element(&mut current, &mut body, &mut elements);
+
+        Ok(Self {
+            front,
+            input,
+            elements,
+        })
+    }
+
+    /// Renders the document in its Markdown form.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the front matter cannot be serialized as YAML. The front
+    /// matter holds only strings, plain maps and YAML values, so serialization
+    /// does not fail.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(FRONT_MATTER_FENCE);
+        out.push('\n');
+        // UNWRAP: FrontMatter contains only strings, plain maps and serde_yaml values, which YAML serializes without error.
+        let yaml = serde_yaml::to_string(&self.front).expect("front matter serializes");
+        out.push_str(yaml.trim_end());
+        out.push('\n');
+        out.push_str(FRONT_MATTER_FENCE);
+        out.push_str("\n\n");
+        out.push_str(INPUT_FENCE);
+        out.push('\n');
+        if !self.input.is_empty() {
+            out.push_str(&self.input);
+            if !self.input.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(CODE_FENCE);
+        out.push('\n');
+        for element in &self.elements {
+            out.push('\n');
+            out.push_str(MARKER_PREFIX);
+            out.push_str(element.kind.as_str());
+            if let Some(round) = element.round {
+                out.push(' ');
+                out.push_str(&round.to_string());
+            }
+            out.push_str(" -->\n");
+            let body = element.body.trim_matches('\n');
+            if !body.is_empty() {
+                out.push('\n');
+                out.push_str(body);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Loads and parses a session file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when the file cannot be read or parsed.
+    pub fn load(path: &Path) -> Result<Self, DocumentError> {
+        let text = fs::read_to_string(path)?;
+        Self::parse(&text)
+    }
+
+    /// Renders and writes a session file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when the file cannot be written.
+    pub fn save(&self, path: &Path) -> Result<(), DocumentError> {
+        fs::write(path, self.render())?;
+        Ok(())
+    }
+}
+
+fn flush_element(
+    current: &mut Option<(ElementKind, Option<u32>)>,
+    body: &mut Vec<&str>,
+    elements: &mut Vec<Element>,
+) {
+    if let Some((kind, round)) = current.take() {
+        elements.push(Element::new(kind, round, trim_body(body)));
+    }
+    body.clear();
+}
+
+fn trim_body(lines: &[&str]) -> String {
+    let first = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(lines.len());
+    let last = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(first, |index| index + 1);
+    lines[first..last].join("\n")
+}
+
+fn parse_marker(
+    line: &str,
+    line_number: usize,
+) -> Result<(ElementKind, Option<u32>), DocumentError> {
+    let inner = line
+        .strip_prefix(MARKER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
+        .map(str::trim)
+        .ok_or_else(|| DocumentError::InvalidMarker {
+            line: line_number,
+            text: line.to_string(),
+        })?;
+    let mut parts = inner.split_whitespace();
+    let kind_name = parts.next().ok_or_else(|| DocumentError::InvalidMarker {
+        line: line_number,
+        text: line.to_string(),
+    })?;
+    let kind = ElementKind::parse(kind_name).ok_or_else(|| DocumentError::UnknownKind {
+        line: line_number,
+        kind: kind_name.to_string(),
+    })?;
+    let round = match parts.next() {
+        Some(value) => Some(
+            value
+                .parse::<u32>()
+                .map_err(|_| DocumentError::InvalidRound {
+                    line: line_number,
+                    value: value.to_string(),
+                })?,
+        ),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err(DocumentError::InvalidMarker {
+            line: line_number,
+            text: line.to_string(),
+        });
+    }
+    Ok((kind, round))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parses_and_renders_the_document_shape() {
+        let text = r"---
+desc: fix-parser
+projects:
+  - D:\rin
+permission: allow
+input_lock: closed
+fork:
+  parent: parent-session
+  round: 3
+---
+
+```input
+next message;;/keep target
+```
+
+<!-- rin:system -->
+
+You are Rin.
+
+<!-- rin:user 1 -->
+
+First message
+
+<!-- rin:assistant 2 -->
+
+Reply with `inside`.
+
+<!-- rin:thinking 2 -->
+
+Reasoning.
+
+<!-- rin:question 3 -->
+
+Which one?
+
+<!-- rin:answer 3 -->
+
+First one.
+";
+        let session = Session::parse(text).expect("parses");
+        assert_eq!(session.front.desc.as_deref(), Some("fix-parser"));
+        assert_eq!(session.front.projects, vec!["D:\\rin"]);
+        assert_eq!(session.front.permission, Permission::Allow);
+        assert_eq!(session.front.input_lock, InputLock::Closed);
+        assert_eq!(
+            session.front.fork,
+            Some(ForkInfo {
+                parent: "parent-session".to_string(),
+                round: 3
+            })
+        );
+        assert_eq!(session.input, "next message;;/keep target");
+        assert_eq!(session.elements.len(), 6);
+        assert_eq!(session.elements[0].kind, ElementKind::System);
+        assert_eq!(session.elements[0].round, None);
+        assert_eq!(session.elements[1].kind, ElementKind::User);
+        assert_eq!(session.elements[1].round, Some(1));
+        assert_eq!(session.elements[2].body, "Reply with `inside`.");
+        assert_eq!(session.elements[3].kind, ElementKind::Thinking);
+        assert_eq!(session.elements[4].kind, ElementKind::Question);
+        assert_eq!(session.elements[5].kind, ElementKind::Answer);
+        assert_eq!(session.next_round(), 4);
+
+        let rendered = session.render();
+        let reparsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(session, reparsed);
+    }
+
+    #[test]
+    fn defaults_apply_without_a_front_matter() {
+        let session =
+            Session::parse("```input\nhello\n```\n\n<!-- rin:user 1 -->\n\nHi\n").expect("parses");
+        assert_eq!(session.front.permission, Permission::AskTerminal);
+        assert_eq!(session.front.input_lock, InputLock::HalfOpen);
+        assert_eq!(
+            session.elements,
+            vec![Element::new(ElementKind::User, Some(1), "Hi")]
+        );
+    }
+
+    #[test]
+    fn keeps_unknown_front_matter_keys() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "custom".to_string(),
+            serde_yaml::Value::String("kept".to_string()),
+        );
+        let front = FrontMatter {
+            desc: Some("demo".to_string()),
+            extra,
+            ..FrontMatter::default()
+        };
+        let text = Session {
+            front: front.clone(),
+            input: String::new(),
+            elements: Vec::new(),
+        }
+        .render();
+        let parsed = Session::parse(&text).expect("parses");
+        assert_eq!(parsed.front, front);
+        assert!(parsed.render().contains("custom: kept"));
+    }
+
+    #[test]
+    fn rejects_unknown_element_kinds() {
+        let error = Session::parse("<!-- rin:mystery -->\n\nbody\n").expect_err("rejects");
+        assert!(matches!(error, DocumentError::UnknownKind { kind, .. } if kind == "mystery"));
+    }
+
+    #[test]
+    fn rejects_text_before_the_first_marker() {
+        let error =
+            Session::parse("loose text\n\n<!-- rin:user -->\n\nbody\n").expect_err("rejects");
+        assert!(matches!(
+            error,
+            DocumentError::UnexpectedText { line: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_rounds_and_markers() {
+        let error = Session::parse("<!-- rin:user nope -->\n\nbody\n").expect_err("rejects");
+        assert!(matches!(error, DocumentError::InvalidRound { .. }));
+
+        let error = Session::parse("<!-- rin:user 1 extra -->\n\nbody\n").expect_err("rejects");
+        assert!(matches!(error, DocumentError::InvalidMarker { .. }));
+    }
+}

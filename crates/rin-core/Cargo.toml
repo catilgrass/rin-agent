@@ -1,0 +1,13 @@
+[package]
+name = "rin-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -31,10 +31,9 @@ fn main() {
     // is watched instead of the directory because watching a directory would scan every icon.
     println!("cargo:rerun-if-changed=../../{DEST}/.git/HEAD");
 
-    let manifest_dir = PathBuf::from(
-        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo"),
-    );
-    // The crate lives at crates/rin-gui, so the workspace root is two ancestors up.
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo"));
+    // The crate lives at crates/<crate>, so the workspace root is two ancestors up.
     let workspace = manifest_dir
         .ancestors()
         .nth(2)

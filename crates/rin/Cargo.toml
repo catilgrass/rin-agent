@@ -1,0 +1,12 @@
+[package]
+name = "rin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+arg-picker = { workspace = true }
+rin-backend = { workspace = true }
+rin-core = { workspace = true }
+rin-frontend-gui = { workspace = true }
+rin-frontend-tui = { workspace = true }

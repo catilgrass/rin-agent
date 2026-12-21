@@ -1,0 +1,7 @@
+[package]
+name = "rin-frontend-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]

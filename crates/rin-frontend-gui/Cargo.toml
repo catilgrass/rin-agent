@@ -1,5 +1,5 @@
 [package]
-name = "rin-gui"
+name = "rin-frontend-gui"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

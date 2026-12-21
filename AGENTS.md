@@ -3,14 +3,18 @@
 Act as a professional Rin developer.
 
 - `Rin` (repository `rin`): minimal, white-box AI agent harness in Rust + GPUI for Windows and Linux. The window is the model's live context document, editable in place, not a chat list. Startup target: under five seconds.
-- `crates/rin-gui`: GPUI frontend and the primary interface.
+- `crates/rin`: the binary entry; parses the command line and starts the backend and the selected frontend.
+- `crates/rin-frontend-gui`: GPUI frontend and the primary interface.
+- `crates/rin-frontend-tui`: TUI frontend.
 - `crates/rin-backend`: backend service. Frontend and backend communicate over loopback TCP with compact binary framing.
+- `crates/rin-core`: shared session document, queue rules, request building and wire protocol.
 - No workspace concept: a session is a Markdown context tree; projects are associated directories inside a session.
 
 ## Language
 
 Answer in the user's language, never the other.
 
+- The application is pure English and has no i18n; all runtime text is English.
 - All code, comments, docs, commit messages, prompts and injected context text are English.
 
 ## Comments and docs
@@ -76,13 +80,15 @@ Runtime text (anything the program prints or draws) uses only the sentence punct
 - CLI argument parsing uses `arg-picker`; never add `clap`.
 - GUI uses GPUI and `gpui-component`. Keep versions and features in the root `Cargo.toml` under `[workspace.dependencies]`.
 - New crates go in `[workspace] members`; workspace members inherit `version.workspace = true` and `edition.workspace = true`.
-- `THIRD_PARTY/` is fetched by build scripts, not committed or edited by hand. `crates/rin-gui/build.rs` pins Phosphor icons and exposes `RIN_PHOSPHOR_ICONS_DIR`.
+- `THIRD_PARTY/` is fetched by build scripts, not committed or edited by hand. `crates/rin-frontend-gui/build.rs` pins Phosphor icons and exposes `RIN_PHOSPHOR_ICONS_DIR`.
 
 ## Layering
 
-- `crates/rin-gui/`: GPUI frontend.
+- `crates/rin/`: CLI entry; depends on the frontends, the backend and `rin-core`, and only calls into them.
+- `crates/rin-frontend-gui/`: GPUI frontend.
+- `crates/rin-frontend-tui/`: TUI frontend.
 - `crates/rin-backend/`: backend service.
-- Shared types and protocol rules live in a workspace crate declared in `members`; the frontend and backend crates do not import each other.
+- Shared types and protocol rules live in `crates/rin-core`; the frontend and backend crates do not import each other.
 - Never edit generated files or fetched files in `THIRD_PARTY/`.
 - `__*` paths are local drafts (specs, prototype, scratch) and stay ignored.
 - `docs/` holds documentation and the changelog at `docs/changelog.md`; `docs/.tmp/` holds changelog scratch and stays ignored.
