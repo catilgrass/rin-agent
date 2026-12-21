@@ -3020,33 +3020,35 @@ impl RinView {
         };
         let target = DeleteTarget::Element(index);
         let tip = SharedString::from(format!("{label}: {}. Click to fold.", fold.name()));
-        let gutter = vec![
-            Self::gutter_icon(s, ("gutter", index), icon, tip)
-                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.cycle_fold(index, cx);
-                }))
-                .into_any_element(),
-            Self::edit_gutter_button(
-                s,
-                view_id("edit", index, 0),
-                row_id.clone(),
-                EditTarget::Element(index),
-                editing,
-                self.live.is_none(),
-                cx,
-            ),
-            Self::delete_gutter_button(
-                s,
-                view_id("delete", index, 0),
-                row_id.clone(),
-                target,
-                self.delete_confirm == Some(target),
-                self.live.is_none(),
-                cx,
-            ),
-        ];
+        let gutter = Self::gutter_icon(s, ("gutter", index), icon, tip)
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.cycle_fold(index, cx);
+            }))
+            .into_any_element();
+        let actions = if self.live.is_none() {
+            vec![
+                Self::edit_action_button(
+                    s,
+                    view_id("edit", index, 0),
+                    row_id.clone(),
+                    EditTarget::Element(index),
+                    editing,
+                    cx,
+                ),
+                Self::delete_action_button(
+                    s,
+                    view_id("delete", index, 0),
+                    row_id.clone(),
+                    target,
+                    self.delete_confirm == Some(target),
+                    cx,
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
         let popup = (self.delete_confirm == Some(target)).then(|| Self::delete_popup(s, cx));
-        Self::element_row(s, row_id, gutter, body, None, popup)
+        Self::element_row(s, row_id, gutter, actions, body, None, popup)
     }
 
     fn element_body(
@@ -3352,18 +3354,14 @@ impl RinView {
             .into_any_element()
     }
 
-    fn delete_gutter_button(
+    fn delete_action_button(
         s: Scale,
         id: SharedString,
         group: SharedString,
         target: DeleteTarget,
         active: bool,
-        can_delete: bool,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        if !can_delete {
-            return div().into_any_element();
-        }
         let color: Hsla = if active {
             rgb(theme::RED).into()
         } else {
@@ -3412,7 +3410,8 @@ impl RinView {
         div()
             .occlude()
             .absolute()
-            .left(s.px(32.))
+            // Sit just left of the row actions so the delete button stays visible.
+            .right(s.px(54.))
             .top(s.px(4.))
             .flex()
             .flex_row()
@@ -3429,18 +3428,14 @@ impl RinView {
             .into_any_element()
     }
 
-    fn edit_gutter_button(
+    fn edit_action_button(
         s: Scale,
         id: SharedString,
         group: SharedString,
         target: EditTarget,
         active: bool,
-        can_edit: bool,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        if !can_edit {
-            return div().into_any_element();
-        }
         let color: Hsla = if active {
             rgb(theme::ACCENT).into()
         } else {
@@ -3857,6 +3852,22 @@ impl RinView {
         } else {
             icons::caret_down()
         };
+        let text = |value: &str, color: u32| {
+            div()
+                .font_family(mono.clone())
+                .text_size(s.px(12.))
+                .text_color(rgb(color))
+                .child(value.to_owned())
+        };
+        let primary = if is_call {
+            text(primary, theme::FG).flex_none()
+        } else {
+            text(primary, theme::FG)
+                .flex_shrink_1()
+                .flex_grow_0()
+                .min_w_0()
+                .truncate()
+        };
         div()
             .id(id)
             .flex()
@@ -3870,29 +3881,14 @@ impl RinView {
                 this.cycle_fold(index, cx);
             }))
             .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(mono.clone())
-                    .text_size(s.px(12.))
-                    .text_color(rgb(theme::FG))
-                    .child(primary.to_owned()),
-            )
+            .child(primary)
             .when(!detail.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono.clone())
-                        .text_size(s.px(12.))
-                        .text_color(rgb(if is_call {
-                            theme::FG_DIM
-                        } else {
-                            theme::FG_FAINT
-                        }))
-                        .child(detail.to_owned()),
-                )
+                let detail = if is_call {
+                    text(detail, theme::FG_DIM).flex_1().min_w_0().truncate()
+                } else {
+                    text(detail, theme::FG_FAINT).flex_none()
+                };
+                row.child(detail)
             })
             .into_any_element()
     }
@@ -4284,7 +4280,8 @@ impl RinView {
     fn element_row(
         s: Scale,
         group: SharedString,
-        gutter: Vec<AnyElement>,
+        gutter: AnyElement,
+        actions: Vec<AnyElement>,
         body: AnyElement,
         opacity: Option<f32>,
         popup: Option<AnyElement>,
@@ -4309,15 +4306,26 @@ impl RinView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .w(s.px(28.))
                     .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(s.px(28.))
                     .pt(s.px(3.))
-                    .gap(s.px(3.))
-                    .children(gutter),
+                    .child(gutter),
             )
             .child(div().flex().flex_col().flex_1().min_w_0().child(body))
+            .when(!actions.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s.px(2.))
+                        .flex_none()
+                        .pt(s.px(1.))
+                        .children(actions),
+                )
+            })
             .when_some(popup, gpui::ParentElement::child)
             .into_any_element()
     }
