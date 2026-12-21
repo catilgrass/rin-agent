@@ -28,7 +28,8 @@ pub struct ChatMessage {
 ///
 /// Empty bodies are skipped. Element order is preserved. Assistant bodies are
 /// cut at the first `;;` reply breakpoint so the hidden tail stays out of the
-/// next request.
+/// next request. Live tool traces are skipped because the backend supplies the
+/// active turn's tool results directly and previous turns keep no tool history.
 #[must_use]
 pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
@@ -47,11 +48,11 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
         }
         let role = match element.kind {
             ElementKind::System | ElementKind::Skills | ElementKind::Mcp => ChatRole::System,
-            ElementKind::User | ElementKind::Answer | ElementKind::ToolResult => ChatRole::User,
-            ElementKind::Assistant
-            | ElementKind::Thinking
-            | ElementKind::ToolCall
-            | ElementKind::Question => ChatRole::Assistant,
+            ElementKind::User | ElementKind::Answer => ChatRole::User,
+            ElementKind::Assistant | ElementKind::Thinking | ElementKind::Question => {
+                ChatRole::Assistant
+            }
+            ElementKind::ToolCall | ElementKind::ToolResult => continue,
         };
         messages.push(ChatMessage {
             role,
@@ -78,6 +79,20 @@ mod tests {
         let messages = build_chat_messages(&session);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].text, "Sent to the model");
+    }
+
+    #[test]
+    fn skips_tool_traces() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "Hi");
+        session.push(ElementKind::ToolCall, Some(1), "read_file\n{}");
+        session.push(ElementKind::ToolResult, Some(1), "read, 1 line\nbody");
+        session.push(ElementKind::Assistant, Some(1), "Done");
+
+        let messages = build_chat_messages(&session);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "Hi");
+        assert_eq!(messages[1].text, "Done");
     }
 
     #[test]

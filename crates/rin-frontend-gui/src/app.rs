@@ -1752,6 +1752,7 @@ impl RinView {
         if let Err(error) = write_message(&mut stream, &stop) {
             eprintln!("rin: cannot send stop: {error}");
         }
+        self.discard_tool_traces();
         self.save_current_session(cx);
         if self.stick {
             self.context_list.scroll_to_end();
@@ -2009,7 +2010,11 @@ impl RinView {
                             event,
                             InputEvent::Change | InputEvent::Focus | InputEvent::Blur
                         ) {
-                            this.refresh_context_item(index);
+                            let element = this
+                                .pending_question
+                                .as_ref()
+                                .map_or(index, |pending| pending.element);
+                            this.refresh_context_item(element);
                             cx.notify();
                         }
                     });
@@ -2078,6 +2083,7 @@ impl RinView {
         self.live = None;
         self.clear_pending_confirm();
         self.resume = false;
+        self.discard_tool_traces();
         self.save_current_session(cx);
         if self.stick {
             self.context_list.scroll_to_end();
@@ -2147,6 +2153,7 @@ impl RinView {
             self.live = None;
             self.clear_pending_confirm();
             self.resume = false;
+            self.discard_tool_traces();
             self.save_current_session(cx);
             self.show_error(message, cx);
         }
@@ -2614,7 +2621,10 @@ impl RinView {
         }
     }
 
-    fn set_session(&mut self, session: Session) {
+    fn set_session(&mut self, mut session: Session) {
+        session
+            .elements
+            .retain(|element| !element.kind.is_tool_trace());
         self.session = session;
         self.usage.borrow_mut().reset(&self.session);
         self.context_list
@@ -2660,6 +2670,59 @@ impl RinView {
         let removed = self.session.elements.remove(index);
         self.usage.borrow_mut().remove(index);
         Some(removed)
+    }
+
+    fn discard_tool_traces(&mut self) {
+        if !self
+            .session
+            .elements
+            .iter()
+            .any(|element| element.kind.is_tool_trace())
+        {
+            return;
+        }
+        let mut mapping = Vec::with_capacity(self.session.elements.len());
+        let mut kept = 0_usize;
+        for element in &self.session.elements {
+            if element.kind.is_tool_trace() {
+                mapping.push(None);
+            } else {
+                mapping.push(Some(kept));
+                kept += 1;
+            }
+        }
+        if let Some(pending) = self.pending_question.as_mut()
+            && let Some(Some(index)) = mapping.get(pending.element)
+        {
+            pending.element = *index;
+        }
+        let folds = std::mem::take(&mut self.folds);
+        self.folds = folds
+            .into_iter()
+            .filter_map(|(index, state)| {
+                mapping
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|new_index| (new_index, state))
+            })
+            .collect();
+        let selected = std::mem::take(&mut self.selected_options);
+        self.selected_options = selected
+            .into_iter()
+            .filter_map(|(element, question, option)| {
+                mapping
+                    .get(element)
+                    .copied()
+                    .flatten()
+                    .map(|new_element| (new_element, question, option))
+            })
+            .collect();
+        for index in (0..self.session.elements.len()).rev() {
+            if self.session.elements[index].kind.is_tool_trace() {
+                let _removed = self.remove_context_element(index);
+            }
+        }
     }
 
     fn replace_context_body(&mut self, index: usize, body: String) {
@@ -5794,11 +5857,13 @@ fn compact_transcript(session: &Session) -> String {
             ElementKind::User => "User",
             ElementKind::Assistant => "Assistant",
             ElementKind::Thinking => "Thinking",
-            ElementKind::ToolCall => "Tool call",
-            ElementKind::ToolResult => "Tool result",
             ElementKind::Question => "Agent question",
             ElementKind::Answer => "User answer",
-            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => continue,
+            ElementKind::ToolCall
+            | ElementKind::ToolResult
+            | ElementKind::System
+            | ElementKind::Skills
+            | ElementKind::Mcp => continue,
         };
         let body = if element.kind == ElementKind::Assistant {
             element
@@ -6093,6 +6158,20 @@ mod tests {
         assert!(transcript.contains("Done"));
         assert!(!transcript.contains("DSML"), "transcript: {transcript}");
         assert!(!transcript.contains("pwd"), "transcript: {transcript}");
+    }
+
+    #[test]
+    fn omits_tool_traces_from_compaction_transcript() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "hello");
+        session.push(ElementKind::ToolCall, Some(1), "read_file\n{}");
+        session.push(ElementKind::ToolResult, Some(1), "read, 2 lines\nbody");
+        session.push(ElementKind::Assistant, Some(1), "Done");
+        let transcript = compact_transcript(&session);
+        assert!(transcript.contains("hello"));
+        assert!(transcript.contains("Done"));
+        assert!(!transcript.contains("read_file"));
+        assert!(!transcript.contains("body"));
     }
 
     #[test]

@@ -96,9 +96,9 @@ pub enum ElementKind {
     Assistant,
     /// Assistant reasoning kept in context.
     Thinking,
-    /// Model tool call.
+    /// Model tool call, kept only while its turn is live.
     ToolCall,
-    /// Tool output.
+    /// Tool output, kept only while its turn is live.
     ToolResult,
     /// Blocking question from the agent.
     Question,
@@ -122,6 +122,12 @@ impl ElementKind {
             Self::Question => "question",
             Self::Answer => "answer",
         }
+    }
+
+    /// Whether this kind is a live tool trace that never enters saved context.
+    #[must_use]
+    pub const fn is_tool_trace(self) -> bool {
+        matches!(self, Self::ToolCall | Self::ToolResult)
     }
 
     /// Parses a marker spelling.
@@ -373,7 +379,7 @@ impl Session {
         })
     }
 
-    /// Renders the document in its Markdown form.
+    /// Renders the document in its Markdown form, omitting live tool traces.
     ///
     /// # Panics
     ///
@@ -402,6 +408,9 @@ impl Session {
         out.push_str(CODE_FENCE);
         out.push('\n');
         for element in &self.elements {
+            if element.kind.is_tool_trace() {
+                continue;
+            }
             out.push('\n');
             out.push_str(MARKER_PREFIX);
             out.push_str(element.kind.as_str());
@@ -580,6 +589,24 @@ First one.
         let rendered = session.render();
         let reparsed = Session::parse(&rendered).expect("round trips");
         assert_eq!(session, reparsed);
+    }
+
+    #[test]
+    fn omits_tool_traces_from_rendered_documents() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "Hi");
+        session.push(ElementKind::ToolCall, Some(1), "read_file\n{}");
+        session.push(ElementKind::ToolResult, Some(1), "read, 1 line\nbody");
+        session.push(ElementKind::Assistant, Some(1), "Done");
+
+        let rendered = session.render();
+        assert!(!rendered.contains("tool_call"));
+        assert!(!rendered.contains("tool_result"));
+        assert!(!rendered.contains("body"));
+
+        let parsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(parsed.elements.len(), 2);
+        assert_eq!(parsed.elements[1].kind, ElementKind::Assistant);
     }
 
     #[test]

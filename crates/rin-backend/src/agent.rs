@@ -14,6 +14,10 @@ use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
 const MAX_STREAM_ROUNDS: usize = 64;
+/// Longest combined tool output kept in one turn's provider history.
+const TURN_TOOL_OUTPUT_BUDGET: usize = 32 * 1024;
+/// Marker replacing tool output elided from older rounds.
+const ELIDED_TOOL_OUTPUT: &str = "[tool output omitted]";
 /// User message sent when the provider stops at its length limit.
 const CONTINUE_PROMPT: &str = "Continue exactly where you stopped. Do not repeat earlier content.";
 
@@ -246,6 +250,7 @@ pub fn run(
                 return Ok(RunOutcome::Stopped);
             }
         }
+        trim_tool_outputs(&mut messages, TURN_TOOL_OUTPUT_BUDGET);
     }
     Err(format!("stream exceeded {MAX_STREAM_ROUNDS} rounds"))
 }
@@ -313,6 +318,29 @@ fn stream_round(
     Ok((outcome, calls, assistant_text))
 }
 
+fn trim_tool_outputs(messages: &mut [ProviderMessage], budget: usize) {
+    let mut remaining = budget;
+    for message in messages.iter_mut().rev() {
+        if message.tool_call_id.is_none() {
+            continue;
+        }
+        let Some(content) = message.content.as_mut() else {
+            continue;
+        };
+        if content.ends_with(ELIDED_TOOL_OUTPUT) {
+            remaining = remaining.saturating_sub(content.len());
+            continue;
+        }
+        if content.len() <= remaining {
+            remaining -= content.len();
+            continue;
+        }
+        let summary = content.lines().next().unwrap_or_default().trim();
+        *content = format!("{summary}\n{ELIDED_TOOL_OUTPUT}");
+        remaining = remaining.saturating_sub(content.len());
+    }
+}
+
 fn collect_calls(calls: BTreeMap<usize, ProviderToolCall>, round: usize) -> Vec<ProviderToolCall> {
     calls
         .into_values()
@@ -354,5 +382,43 @@ fn execute_call(
                 output: error,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ELIDED_TOOL_OUTPUT, TURN_TOOL_OUTPUT_BUDGET, trim_tool_outputs};
+    use crate::provider::ProviderMessage;
+
+    #[test]
+    fn keeps_recent_tool_outputs_and_elides_older_ones() {
+        let mut messages = vec![
+            ProviderMessage::user("question"),
+            ProviderMessage::tool("call_1", "read a, 1 line\nfirst output"),
+            ProviderMessage::tool("call_2", "read b, 1 line\nsecond output"),
+            ProviderMessage::assistant("answer"),
+        ];
+        let budget = 32;
+        trim_tool_outputs(&mut messages, budget);
+
+        let first = messages[1].content.as_deref().unwrap_or_default();
+        let second = messages[2].content.as_deref().unwrap_or_default();
+        assert_eq!(second, "read b, 1 line\nsecond output");
+        assert_eq!(first, format!("read a, 1 line\n{ELIDED_TOOL_OUTPUT}"));
+        assert_eq!(messages[0].content.as_deref(), Some("question"));
+        assert_eq!(messages[3].content.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn keeps_tool_outputs_that_fit_the_budget() {
+        let mut messages = vec![ProviderMessage::tool(
+            "call_1",
+            "read a, 1 line\nfirst output",
+        )];
+        trim_tool_outputs(&mut messages, TURN_TOOL_OUTPUT_BUDGET);
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some("read a, 1 line\nfirst output")
+        );
     }
 }
