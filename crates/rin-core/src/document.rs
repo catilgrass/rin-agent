@@ -1,6 +1,7 @@
 //! Session document model: front matter, input block and context elements.
 
 use crate::attachments::Attachment;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,6 +23,8 @@ const MARKER_SUFFIX: &str = "-->";
 const ATTACHMENT_PREFIX: &str = "<!-- rin-attachment ";
 /// Prefix of a file fingerprint comment inside an element body.
 const FILE_PREFIX: &str = "<!-- rin-file ";
+/// Most lines one metadata comment may span when a wrapper broke it.
+const MAX_COMMENT_LINES: usize = 8;
 
 /// Access level for the built-in tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -419,9 +422,16 @@ impl Session {
     /// Returns [`DocumentError`] when front matter, the input fence or an
     /// element marker is malformed.
     pub fn parse(text: &str) -> Result<Self, DocumentError> {
+        Self::parse_document(text).map(|(session, _)| session)
+    }
+
+    /// Parses a document and reports whether a wrapped metadata comment was
+    /// joined back into one line.
+    fn parse_document(text: &str) -> Result<(Self, bool), DocumentError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines: Vec<&str> = text.lines().collect();
         let mut cursor = 0_usize;
+        let mut repaired = false;
         let mut front = FrontMatter::default();
 
         if lines
@@ -462,13 +472,16 @@ impl Session {
         let mut current: Option<CurrentElement> = None;
         let mut body: Vec<&str> = Vec::new();
 
-        for (offset, line) in lines.iter().enumerate().skip(cursor) {
+        let mut offset = cursor;
+        while offset < lines.len() {
+            let line = lines[offset];
             let line_number = offset + 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 if current.is_some() {
                     body.push(line);
                 }
+                offset += 1;
                 continue;
             }
             if trimmed.starts_with(MARKER_PREFIX) {
@@ -480,6 +493,7 @@ impl Session {
                     attachments: Vec::new(),
                     file: None,
                 });
+                offset += 1;
                 continue;
             }
             let Some(element) = current.as_mut() else {
@@ -488,25 +502,29 @@ impl Session {
                     text: trimmed.to_string(),
                 });
             };
-            if trimmed.starts_with(ATTACHMENT_PREFIX) {
-                element
-                    .attachments
-                    .push(parse_attachment(trimmed, line_number)?);
-                continue;
-            }
-            if trimmed.starts_with(FILE_PREFIX) {
-                element.file = Some(parse_file_stamp(trimmed, line_number)?);
+            if let Some(parsed) = parse_meta_comment(&lines, offset, trimmed) {
+                let (comment, next, wrapped) = parsed?;
+                match comment {
+                    MetaComment::Attachment(attachment) => element.attachments.push(attachment),
+                    MetaComment::File(stamp) => element.file = Some(stamp),
+                }
+                repaired |= wrapped;
+                offset = next;
                 continue;
             }
             body.push(line);
+            offset += 1;
         }
         flush_element(&mut current, &mut body, &mut elements);
 
-        Ok(Self {
-            front,
-            input,
-            elements,
-        })
+        Ok((
+            Self {
+                front,
+                input,
+                elements,
+            },
+            repaired,
+        ))
     }
 
     /// Renders the document in its Markdown form.
@@ -555,18 +573,12 @@ impl Session {
             for attachment in &element.attachments {
                 // UNWRAP: Attachment holds only strings and a fieldless enum, which JSON serializes without error.
                 let meta = serde_json::to_string(attachment).expect("attachment serializes");
-                out.push('\n');
-                out.push_str(ATTACHMENT_PREFIX);
-                out.push_str(&meta);
-                out.push_str(" -->\n");
+                push_meta_comment(&mut out, ATTACHMENT_PREFIX, &meta);
             }
             if let Some(file) = &element.file {
                 // UNWRAP: FileStamp holds only strings, which JSON serializes without error.
                 let meta = serde_json::to_string(file).expect("file stamp serializes");
-                out.push('\n');
-                out.push_str(FILE_PREFIX);
-                out.push_str(&meta);
-                out.push_str(" -->\n");
+                push_meta_comment(&mut out, FILE_PREFIX, &meta);
             }
         }
         out
@@ -579,7 +591,19 @@ impl Session {
     /// Returns [`DocumentError`] when the file cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, DocumentError> {
         let text = fs::read_to_string(path)?;
-        Self::parse(&text)
+        let (session, repaired) = Self::parse_document(&text)?;
+        if repaired {
+            // Rewriting the canonical single-line comments fixes the file and
+            // leaves element bodies byte-identical, so provider prompt
+            // prefixes and their cache hits stay the same.
+            if let Err(error) = fs::write(path, session.render()) {
+                eprintln!(
+                    "rin: cannot rewrite repaired session `{}`: {error}",
+                    path.display()
+                );
+            }
+        }
+        Ok(session)
     }
 
     /// Renders and writes a session file.
@@ -615,34 +639,118 @@ fn flush_element(
     body.clear();
 }
 
-fn parse_file_stamp(line: &str, line_number: usize) -> Result<FileStamp, DocumentError> {
-    let inner = line
-        .strip_prefix(FILE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
-        .map(str::trim)
-        .ok_or_else(|| DocumentError::InvalidFile {
-            line: line_number,
-            text: line.to_string(),
-        })?;
-    serde_json::from_str(inner).map_err(|_| DocumentError::InvalidFile {
-        line: line_number,
-        text: line.to_string(),
-    })
+/// Appends one metadata comment line, flattening any line break in the
+/// payload so the comment always closes on the same line.
+fn push_meta_comment(out: &mut String, prefix: &str, meta: &str) {
+    out.push('\n');
+    out.push_str(prefix);
+    for ch in meta.chars() {
+        if matches!(ch, '\r' | '\n') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push_str(" -->\n");
 }
 
-fn parse_attachment(line: &str, line_number: usize) -> Result<Attachment, DocumentError> {
-    let inner = line
-        .strip_prefix(ATTACHMENT_PREFIX)
-        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
-        .map(str::trim)
-        .ok_or_else(|| DocumentError::InvalidAttachment {
+/// Reads one metadata comment starting at `lines[start]`, which begins with
+/// `prefix`, and joins continuation lines until the comment closes with `-->`.
+///
+/// Returns the payload and the index after the comment.
+fn read_meta_comment(lines: &[&str], start: usize, prefix: &str) -> Option<(String, usize)> {
+    let first = lines.get(start)?.trim().strip_prefix(prefix)?;
+    let mut text = first.to_string();
+    let mut index = start + 1;
+    loop {
+        if let Some(inner) = text.trim_end().strip_suffix(MARKER_SUFFIX) {
+            return Some((inner.to_string(), index));
+        }
+        if index - start >= MAX_COMMENT_LINES {
+            return None;
+        }
+        let next = lines.get(index)?;
+        text.push('\n');
+        text.push_str(next.trim());
+        index += 1;
+    }
+}
+
+/// Parses a metadata payload that may have been wrapped across lines.
+///
+/// A break inside a JSON string most likely replaced the space a word wrap
+/// broke at, so newlines become spaces first; joining without them is the
+/// fallback for a break inside a token. A wrong guess only records a stale
+/// fingerprint, which forces a re-read instead of allowing a stale write.
+fn parse_comment_json<T: DeserializeOwned>(inner: &str) -> Option<T> {
+    if let Ok(value) = serde_json::from_str(inner) {
+        return Some(value);
+    }
+    let spaced: String = inner
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\r' => ' ',
+            _ => ch,
+        })
+        .collect();
+    if let Ok(value) = serde_json::from_str(&spaced) {
+        return Some(value);
+    }
+    let joined: String = inner
+        .chars()
+        .filter(|ch| !matches!(ch, '\n' | '\r'))
+        .collect();
+    serde_json::from_str(&joined).ok()
+}
+
+/// One metadata comment read from an element body.
+enum MetaComment {
+    Attachment(Attachment),
+    File(FileStamp),
+}
+
+/// Parses a metadata comment starting at `offset` when `trimmed` opens one.
+///
+/// Returns the comment, the index after it and whether it spanned lines.
+fn parse_meta_comment(
+    lines: &[&str],
+    offset: usize,
+    trimmed: &str,
+) -> Option<Result<(MetaComment, usize, bool), DocumentError>> {
+    let line_number = offset + 1;
+    let (is_file, prefix) = if trimmed.starts_with(ATTACHMENT_PREFIX) {
+        (false, ATTACHMENT_PREFIX)
+    } else if trimmed.starts_with(FILE_PREFIX) {
+        (true, FILE_PREFIX)
+    } else {
+        return None;
+    };
+    let invalid = if is_file {
+        DocumentError::InvalidFile {
             line: line_number,
-            text: line.to_string(),
-        })?;
-    serde_json::from_str(inner).map_err(|_| DocumentError::InvalidAttachment {
-        line: line_number,
-        text: line.to_string(),
-    })
+            text: trimmed.to_string(),
+        }
+    } else {
+        DocumentError::InvalidAttachment {
+            line: line_number,
+            text: trimmed.to_string(),
+        }
+    };
+    let Some((inner, next)) = read_meta_comment(lines, offset, prefix) else {
+        return Some(Err(invalid));
+    };
+    let wrapped = next > offset + 1;
+    if is_file {
+        let Some(stamp) = parse_comment_json::<FileStamp>(&inner) else {
+            return Some(Err(invalid));
+        };
+        Some(Ok((MetaComment::File(stamp), next, wrapped)))
+    } else {
+        let Some(attachment) = parse_comment_json::<Attachment>(&inner) else {
+            return Some(Err(invalid));
+        };
+        Some(Ok((MetaComment::Attachment(attachment), next, wrapped)))
+    }
 }
 
 fn trim_body(lines: &[&str]) -> String {
@@ -875,6 +983,115 @@ First one.
         assert_eq!(stamps.len(), 2);
         assert!(stamps.contains(&second));
         assert!(stamps.contains(&other));
+    }
+
+    #[test]
+    fn keeps_comments_on_one_line_when_paths_contain_line_breaks() {
+        let stamp = FileStamp {
+            path: "D:\\odd\nname\r\u{000c}.txt".to_string(),
+            hash: "abc".to_string(),
+        };
+        let mut session = Session::default();
+        session
+            .elements
+            .push(Element::new(ElementKind::ToolResult, Some(1), "read").with_file(stamp.clone()));
+        let rendered = session.render();
+        let line = rendered
+            .lines()
+            .find(|line| line.starts_with("<!-- rin-file "))
+            .expect("comment line");
+        assert!(line.ends_with("-->"), "{line}");
+        let reparsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(reparsed.elements[0].file, Some(stamp));
+    }
+
+    #[test]
+    fn reads_wrapped_metadata_comments() {
+        let canonical = r#"<!-- rin:tool_result 1 -->
+
+read
+
+<!-- rin-file {"path":"D:\\rin\\a.txt","hash":"abc"} -->
+"#;
+        let expected = Session::parse(canonical).expect("parses canonical");
+
+        let tail_wrapped = canonical.replace("} -->", "} \n-->");
+        let repaired = Session::parse(&tail_wrapped).expect("parses wrapped comment");
+        assert_eq!(repaired, expected);
+        assert_eq!(repaired.render(), expected.render());
+
+        let token_wrapped = canonical.replace(r#""abc""#, "\"a\nbc\"");
+        let token = Session::parse(&token_wrapped).expect("parses token wrap");
+        assert_eq!(
+            token.elements[0]
+                .file
+                .as_ref()
+                .map(|stamp| stamp.hash.as_str()),
+            Some("a bc")
+        );
+        assert_eq!(token.elements[0].body, "read");
+        assert_eq!(Session::parse(&token.render()).expect("round trips"), token);
+
+        let mut session = Session::default();
+        session.elements.push(
+            Element::new(ElementKind::User, Some(1), "Hi").with_attachments(vec![Attachment {
+                kind: AttachmentKind::File,
+                name: "a.txt".to_string(),
+                path: "D:\\a.txt".to_string(),
+                media_type: None,
+            }]),
+        );
+        let rendered = session.render();
+        let wrapped = rendered
+            .lines()
+            .map(|line| {
+                if line.starts_with("<!-- rin-attachment ") {
+                    line.strip_suffix(" -->")
+                        .map_or_else(|| line.to_string(), |head| format!("{head} \n-->"))
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = Session::parse(&wrapped).expect("parses wrapped attachment");
+        assert_eq!(
+            parsed.elements[0].attachments,
+            session.elements[0].attachments
+        );
+        assert_eq!(parsed.elements[0].body, "Hi");
+    }
+
+    #[test]
+    fn rejects_unclosed_metadata_comments() {
+        let text = "<!-- rin:tool_result 1 -->\n\nread\n\n<!-- rin-file {\"path\":\"a\"}\n\nmore\n";
+        let error = Session::parse(text).expect_err("rejects");
+        assert!(matches!(error, DocumentError::InvalidFile { line: 5, .. }));
+    }
+
+    #[test]
+    fn repairs_wrapped_comments_when_loading_a_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.md");
+        let canonical = Session {
+            elements: vec![
+                Element::new(ElementKind::ToolResult, Some(1), "read").with_file(FileStamp {
+                    path: "D:\\a.txt".to_string(),
+                    hash: "abc".to_string(),
+                }),
+            ],
+            ..Session::default()
+        }
+        .render();
+        let wrapped = canonical.replace("} -->", "} \n-->");
+        std::fs::write(&path, &wrapped).expect("writes session");
+        let session = Session::load(&path).expect("loads repaired session");
+        assert_eq!(session.elements[0].body, "read");
+        assert_eq!(session.render(), canonical);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads repaired"),
+            canonical
+        );
     }
 
     #[test]
