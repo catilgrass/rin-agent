@@ -1,11 +1,14 @@
 //! Context usage estimation for the top bar ring and its popover.
 
-use rin_core::{Element, ElementKind, Session};
+use rin_core::{
+    Element, ElementKind, McpBinding, Permission, Session, canonical_tool_arguments, tooling,
+    truncate_tool_result, visible_assistant_text,
+};
 
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageKind {
-    /// System prompts and MCP tool listings.
+    /// System prompts and the request-only workspace note.
     System,
     /// Skill index.
     Skills,
@@ -15,7 +18,7 @@ pub enum UsageKind {
     Assistant,
     /// Thinking elements.
     Thinking,
-    /// Tool calls and results.
+    /// Tool calls, results, MCP listings and request-only tool definitions.
     Tools,
 }
 
@@ -67,10 +70,40 @@ pub struct UsageSlice {
     pub percent: u8,
 }
 
+/// Token estimates for request-only additions outside the session elements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTail {
+    /// Workspace context note tokens.
+    pub system: u64,
+    /// Tool definition tokens.
+    pub tools: u64,
+}
+
+/// Estimates request-only token additions for a session.
+#[must_use]
+pub fn tail_usage(permission: Permission, projects: &[String], mcp: &[McpBinding]) -> UsageTail {
+    let system = tooling::workspace_note(projects).map_or(0, |note| text_tokens(&note));
+    let specs = tooling::definitions(permission, mcp);
+    let mut ascii = 0_u64;
+    let mut other = 0_u64;
+    for spec in &specs {
+        add_counts(&mut ascii, &mut other, &spec.name);
+        add_counts(&mut ascii, &mut other, &spec.description);
+        add_counts(&mut ascii, &mut other, &spec.parameters.to_string());
+        // Wire wrappers around each tool definition add a small fixed amount.
+        ascii = ascii.saturating_add(24);
+    }
+    UsageTail {
+        system,
+        tools: tokens_from_counts(ascii, other),
+    }
+}
+
 /// Incrementally maintained token estimate for the session elements.
 #[derive(Debug, Default)]
 pub struct UsageCache {
     entries: Vec<UsageEntry>,
+    tail: UsageTail,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +111,8 @@ struct UsageEntry {
     kind: UsageKind,
     ascii: u64,
     other: u64,
+    assistant: bool,
+    hidden: bool,
 }
 
 impl UsageCache {
@@ -85,13 +120,21 @@ impl UsageCache {
     #[must_use]
     pub fn new(session: &Session) -> Self {
         let entries = session.elements.iter().map(entry_for).collect();
-        Self { entries }
+        Self {
+            entries,
+            tail: UsageTail::default(),
+        }
     }
 
     /// Rebuilds the cache from a session.
     pub fn reset(&mut self, session: &Session) {
         self.entries.clear();
         self.entries.extend(session.elements.iter().map(entry_for));
+    }
+
+    /// Replaces the request-only token additions.
+    pub const fn set_tail(&mut self, tail: UsageTail) {
+        self.tail = tail;
     }
 
     /// Inserts a new element at an index.
@@ -119,6 +162,19 @@ impl UsageCache {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
+        if entry.hidden {
+            return;
+        }
+        let text = if entry.assistant {
+            if let Some((visible, _)) = text.split_once(";;") {
+                entry.hidden = true;
+                visible
+            } else {
+                text
+            }
+        } else {
+            text
+        };
         let (ascii, other) = count_text(text);
         entry.ascii = entry.ascii.saturating_add(ascii);
         entry.other = entry.other.saturating_add(other);
@@ -128,6 +184,8 @@ impl UsageCache {
     #[must_use]
     pub fn slices(&self, window_tokens: u64) -> [UsageSlice; 6] {
         let mut tokens = [0_u64; 6];
+        tokens[usage_index(UsageKind::System)] = self.tail.system;
+        tokens[usage_index(UsageKind::Tools)] = self.tail.tools;
         for entry in &self.entries {
             let index = usage_index(entry.kind);
             tokens[index] =
@@ -145,22 +203,43 @@ impl UsageCache {
 }
 
 fn entry_for(element: &Element) -> UsageEntry {
-    let (ascii, other) = count_text(&element.body);
+    let assistant = element.kind == ElementKind::Assistant;
+    let hidden = assistant && element.body.contains(";;");
+    let text = match element.kind {
+        ElementKind::Assistant => visible_assistant_text(&element.body).to_string(),
+        ElementKind::ToolCall => tool_call_text(&element.body),
+        ElementKind::ToolResult => truncate_tool_result(element.body.trim()),
+        _ => element.body.trim().to_string(),
+    };
+    let (ascii, other) = count_text(&text);
     UsageEntry {
         kind: kind_for(element.kind),
         ascii,
         other,
+        assistant,
+        hidden,
+    }
+}
+
+fn tool_call_text(body: &str) -> String {
+    let (summary, arguments) = body.split_once('\n').unwrap_or((body, ""));
+    let name = summary.split_whitespace().next().unwrap_or_default();
+    let arguments = canonical_tool_arguments(arguments);
+    if arguments.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}\n{arguments}")
     }
 }
 
 const fn kind_for(kind: ElementKind) -> UsageKind {
     match kind {
-        ElementKind::System | ElementKind::Mcp => UsageKind::System,
+        ElementKind::System => UsageKind::System,
         ElementKind::Skills => UsageKind::Skills,
         ElementKind::User | ElementKind::Answer => UsageKind::User,
         ElementKind::Assistant | ElementKind::Question => UsageKind::Assistant,
         ElementKind::Thinking => UsageKind::Thinking,
-        ElementKind::ToolCall | ElementKind::ToolResult => UsageKind::Tools,
+        ElementKind::Mcp | ElementKind::ToolCall | ElementKind::ToolResult => UsageKind::Tools,
     }
 }
 
@@ -179,6 +258,17 @@ fn count_text(text: &str) -> (u64, u64) {
     let ascii = u64::try_from(text.bytes().filter(u8::is_ascii).count()).unwrap_or(u64::MAX);
     let other = u64::try_from(text.chars().filter(|ch| !ch.is_ascii()).count()).unwrap_or(u64::MAX);
     (ascii, other)
+}
+
+fn add_counts(ascii: &mut u64, other: &mut u64, text: &str) {
+    let (text_ascii, text_other) = count_text(text);
+    *ascii = (*ascii).saturating_add(text_ascii);
+    *other = (*other).saturating_add(text_other);
+}
+
+fn text_tokens(text: &str) -> u64 {
+    let (ascii, other) = count_text(text);
+    tokens_from_counts(ascii, other)
 }
 
 const fn tokens_from_counts(ascii: u64, other: u64) -> u64 {
@@ -202,7 +292,8 @@ fn window_percent(tokens: u64, window_tokens: u64) -> u8 {
 }
 
 /// Explanation of the request-only additions shown after the context stream.
-pub const TAIL_NOTE: &str = "Tail additions: tool definitions (read, edit, search, terminal, question); reply format rules.";
+pub const TAIL_NOTE: &str =
+    "Tail additions: workspace context note; tool definitions for the available tools.";
 
 /// A demo image attachment pinned after one element body.
 pub struct ImageNote {
@@ -220,8 +311,10 @@ pub const IMAGE: ImageNote = ImageNote {
 
 #[cfg(test)]
 mod tests {
-    use super::{UsageCache, UsageKind, UsageSlice, usage_percent};
-    use rin_core::{Element, ElementKind, Session};
+    use super::{
+        UsageCache, UsageKind, UsageSlice, UsageTail, tail_usage, usage_index, usage_percent,
+    };
+    use rin_core::{Element, ElementKind, Permission, Session};
 
     #[test]
     fn computes_usage_percent_from_total_tokens() {
@@ -283,5 +376,56 @@ mod tests {
             rebuilt.slices(1_000_000).map(|slice| slice.tokens),
             cache.slices(1_000_000).map(|slice| slice.tokens)
         );
+    }
+
+    #[test]
+    fn excludes_hidden_reply_tails_and_classifies_mcp_as_tools() {
+        let mut session = Session::default();
+        session.push(ElementKind::Mcp, None, "12345678");
+        session.push(
+            ElementKind::Assistant,
+            Some(1),
+            "visible;;hidden hidden hidden",
+        );
+        session.push(
+            ElementKind::ToolCall,
+            Some(1),
+            "read_file path\n{\"path\":\"a\"}",
+        );
+        let slices = UsageCache::new(&session).slices(1_000_000);
+        assert_eq!(slices[3].tokens, 2);
+        assert_eq!(slices[0].tokens, 0);
+        assert!(slices[5].tokens > 2);
+    }
+
+    #[test]
+    fn ignores_appended_text_after_a_reply_breakpoint() {
+        let mut session = Session::default();
+        session.push(ElementKind::Assistant, Some(1), "before");
+        let mut cache = UsageCache::new(&session);
+        cache.append(0, " after;;tail");
+        assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
+        cache.append(0, " more hidden");
+        assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
+    }
+
+    #[test]
+    fn includes_request_only_tail_tokens_in_usage_slices() {
+        let mut cache = UsageCache::new(&Session::default());
+        cache.set_tail(UsageTail {
+            system: 11,
+            tools: 23,
+        });
+        let slices = cache.slices(1_000_000);
+        assert_eq!(slices[usage_index(UsageKind::System)].tokens, 11);
+        assert_eq!(slices[usage_index(UsageKind::Tools)].tokens, 23);
+        assert_eq!(usage_percent(&slices, 100), 34);
+
+        let chat = tail_usage(Permission::Chat, &[], &[]);
+        let terminal = tail_usage(Permission::AskTerminal, &[], &[]);
+        assert!(chat.tools > 0);
+        assert!(terminal.tools > chat.tools);
+        let project = tail_usage(Permission::Chat, &["D:\\rin".to_string()], &[]);
+        assert!(project.system > 0);
     }
 }

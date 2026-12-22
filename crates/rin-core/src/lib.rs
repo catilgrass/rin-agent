@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod queue;
 pub mod request;
 pub mod sessions;
+pub mod tooling;
 pub mod ui_state;
 pub mod window;
 
@@ -42,8 +43,8 @@ pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
     DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode,
-    PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
-    ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+    PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, RoundEvent, ServerError, Stop,
+    ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
 pub use request::{
@@ -54,6 +55,7 @@ pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,
     new_session_path, rename_session,
 };
+pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
     TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT,
     WINDOW_MIN_WIDTH, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN, load_ui_state, save_ui_state,

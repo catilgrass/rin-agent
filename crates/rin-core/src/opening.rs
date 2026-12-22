@@ -66,18 +66,26 @@ pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec
     if let Some(home) = home
         && let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))?
     {
-        elements.push(Element::new(ElementKind::System, None, body));
+        elements.push(Element::new(
+            ElementKind::System,
+            None,
+            agents_body(&body, None),
+        ));
     }
     for project in projects {
         if is_ssh_directory(project) {
             continue;
         }
         if let Some(body) = read_optional(&Path::new(project).join("AGENTS.md"))? {
-            elements.push(Element::new(ElementKind::System, None, body));
+            elements.push(Element::new(
+                ElementKind::System,
+                None,
+                agents_body(&body, Some(Path::new(project))),
+            ));
         }
     }
     if let Some(home) = home
-        && let Some(index) = skill_index(&home.join(".agents").join("skills"))?
+        && let Some(index) = skill_index(&home.join(".agents").join("skills"), true)?
     {
         elements.push(Element::new(ElementKind::Skills, None, index));
     }
@@ -85,7 +93,8 @@ pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec
         if is_ssh_directory(project) {
             continue;
         }
-        if let Some(index) = skill_index(&Path::new(project).join(".agents").join("skills"))? {
+        if let Some(index) = skill_index(&Path::new(project).join(".agents").join("skills"), false)?
+        {
             elements.push(Element::new(ElementKind::Skills, None, index));
         }
     }
@@ -111,9 +120,13 @@ pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec
 pub fn build_project_opening(project_root: &Path) -> io::Result<Vec<Element>> {
     let mut elements = Vec::new();
     if let Some(body) = read_optional(&project_root.join("AGENTS.md"))? {
-        elements.push(Element::new(ElementKind::System, None, body));
+        elements.push(Element::new(
+            ElementKind::System,
+            None,
+            agents_body(&body, Some(project_root)),
+        ));
     }
-    if let Some(index) = skill_index(&project_root.join(".agents").join("skills"))? {
+    if let Some(index) = skill_index(&project_root.join(".agents").join("skills"), false)? {
         elements.push(Element::new(ElementKind::Skills, None, index));
     }
     Ok(elements)
@@ -144,7 +157,23 @@ pub fn list_skills(projects: &[String], home: Option<&Path>) -> io::Result<Vec<S
     Ok(skills)
 }
 
-fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
+fn agents_body(body: &str, project: Option<&Path>) -> String {
+    project.map_or_else(
+        || {
+            format!(
+                "{body}\n\nThese are global `AGENTS.md` rules. Follow them in every directory."
+            )
+        },
+        |project| {
+            format!(
+                "{body}\n\nThese are `AGENTS.md` rules for `{}`. Follow them within that directory.",
+                project.display()
+            )
+        },
+    )
+}
+
+fn skill_index(skills_dir: &Path, global: bool) -> io::Result<Option<String>> {
     let skills = read_skills(skills_dir)?;
     if skills.is_empty() {
         return Ok(None);
@@ -165,7 +194,16 @@ fn skill_index(skills_dir: &Path) -> io::Result<Option<String>> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(Some(body))
+    let scope = if global {
+        "and are available in every directory"
+    } else {
+        "and are available in that project"
+    };
+    let origin = if global { "global" } else { "project" };
+    Ok(Some(format!(
+        "{body}\n\nThese skills come from the {origin} skills directory `{}` {scope}.",
+        skills_dir.display()
+    )))
 }
 
 fn read_skills(skills_dir: &Path) -> io::Result<Vec<Skill>> {
@@ -297,12 +335,32 @@ mod tests {
         assert_eq!(elements[0].kind, ElementKind::System);
         assert_eq!(elements[0].round, None);
         assert_eq!(elements[0].body, DEFAULT_PROMPT.trim());
-        assert_eq!(elements[1].body, "global rules");
-        assert_eq!(elements[2].body, "project rules");
+        assert!(elements[1].body.starts_with("global rules"));
+        assert!(
+            elements[1]
+                .body
+                .contains("global `AGENTS.md` rules. Follow them in every directory.")
+        );
+        assert!(elements[2].body.starts_with("project rules"));
+        assert!(
+            elements[2]
+                .body
+                .contains(&format!("`AGENTS.md` rules for `{}`", project.display()))
+        );
+        assert!(
+            elements[2]
+                .body
+                .contains("Follow them within that directory.")
+        );
 
         let project_only = build_project_opening(&project).expect("project opening");
         assert_eq!(project_only.len(), 1);
-        assert_eq!(project_only[0].body, "project rules");
+        assert!(project_only[0].body.starts_with("project rules"));
+        assert!(
+            project_only[0]
+                .body
+                .contains("Follow them within that directory.")
+        );
     }
 
     #[test]
@@ -325,8 +383,20 @@ mod tests {
         assert_eq!(elements[2].kind, ElementKind::System);
         assert_eq!(elements[3].kind, ElementKind::Skills);
         assert!(elements[3].body.contains("`beta`: Global beta skill"));
+        assert!(elements[3].body.contains("global skills directory"));
+        assert!(
+            elements[3]
+                .body
+                .contains(&home.join(".agents").join("skills").display().to_string())
+        );
         assert_eq!(elements[4].kind, ElementKind::Skills);
         assert!(elements[4].body.contains("`alpha`: Project alpha skill"));
+        assert!(elements[4].body.contains("project skills directory"));
+        assert!(
+            elements[4]
+                .body
+                .contains(&project.join(".agents").join("skills").display().to_string())
+        );
     }
 
     #[test]

@@ -117,16 +117,7 @@ impl ProviderMessage {
     }
 }
 
-/// Tool definition sent to the provider.
-#[derive(Debug, Clone, Serialize)]
-pub struct ToolSpec {
-    /// Tool name.
-    pub name: String,
-    /// Tool description for the model.
-    pub description: String,
-    /// JSON schema of the tool arguments.
-    pub parameters: Value,
-}
+pub use rin_core::tooling::ToolSpec;
 
 /// One streamed piece from the provider.
 pub enum StreamEvent {

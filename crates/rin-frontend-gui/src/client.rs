@@ -36,6 +36,8 @@ pub enum BackendEvent {
     ToolOutput { stream_id: u32, text: String },
     /// Blocking question element.
     Question { stream_id: u32, body: String },
+    /// Model round boundary.
+    Round { stream_id: u32 },
     /// Input queue replacement.
     Queue { stream_id: u32, content: String },
     /// Blocking confirmation request.
@@ -177,6 +179,9 @@ pub fn spawn_reader(
                     },
                     false,
                 ),
+                Ok(Some(Message::Round(round))) if round.stream_id == stream_id => {
+                    (BackendEvent::Round { stream_id }, false)
+                }
                 Ok(Some(Message::Queue(queue))) if queue.stream_id == stream_id => (
                     BackendEvent::Queue {
                         stream_id,

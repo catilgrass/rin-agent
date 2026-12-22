@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
     ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, canonical_tool_arguments,
     home_dir, mcp, tool_result_body, visible_assistant_text,
@@ -16,7 +17,7 @@ use crate::provider::{self, Outcome, ProviderMessage, ProviderToolCall, StreamEv
 use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
-const MAX_STREAM_ROUNDS: usize = 64;
+const MAX_STREAM_ROUNDS: u32 = 64;
 /// User message sent when the provider stops at its length limit.
 const CONTINUE_PROMPT: &str = "Continue exactly where you stopped. Do not repeat earlier content.";
 
@@ -196,7 +197,7 @@ pub fn run(
         .map(|message| message.tool_calls.len())
         .sum::<usize>();
     let bindings = mcp::bindings(&request.projects, home_dir().as_deref());
-    let specs = tools::definitions(request.permission, &bindings);
+    let specs = definitions(request.permission, &bindings);
     let mut queue = request.queue.clone();
     let mut ctx = ToolContext {
         projects: &request.projects,
@@ -205,10 +206,11 @@ pub fn run(
         mcp: &bindings,
         queue: &mut queue,
     };
-    for _ in 0..MAX_STREAM_ROUNDS {
+    for round_index in 0..MAX_STREAM_ROUNDS {
         if control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
+        emitter.round(round_index)?;
         let RoundResult {
             outcome,
             calls,
@@ -313,7 +315,7 @@ fn with_workspace_note(
     mut messages: Vec<ProviderMessage>,
     projects: &[String],
 ) -> Vec<ProviderMessage> {
-    if let Some(note) = tools::workspace_note(projects) {
+    if let Some(note) = workspace_note(projects) {
         // Request-time context belongs at the start so every turn shares the
         // same prefix; appending it after history moves it each turn and
         // breaks provider prefix caching.

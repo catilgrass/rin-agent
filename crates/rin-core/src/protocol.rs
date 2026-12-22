@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -54,6 +54,8 @@ pub enum Opcode {
     Complete = 14,
     /// Server rendered tool output snapshot.
     ToolOutput = 15,
+    /// Server model round boundary.
+    Round = 16,
 }
 
 impl Opcode {
@@ -83,6 +85,7 @@ impl Opcode {
             13 => Some(Self::Reindex),
             14 => Some(Self::Complete),
             15 => Some(Self::ToolOutput),
+            16 => Some(Self::Round),
             _ => None,
         }
     }
@@ -237,6 +240,15 @@ pub struct QuestionEvent {
     pub body: String,
 }
 
+/// Signals the start of one model round in a streamed agent reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Zero-based model round index within the stream.
+    pub index: u32,
+}
+
 /// Input queue replacement sent by the backend after a queue tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEvent {
@@ -319,6 +331,8 @@ pub enum Message {
     ToolOutput(ToolOutputEvent),
     /// Server blocking question element.
     Question(QuestionEvent),
+    /// Server model round boundary.
+    Round(RoundEvent),
     /// Server input queue replacement.
     Queue(QueueEvent),
     /// Server blocking confirmation request.
@@ -395,6 +409,7 @@ impl Message {
             Self::ToolResult(_) => Opcode::ToolResult,
             Self::ToolOutput(_) => Opcode::ToolOutput,
             Self::Question(_) => Opcode::Question,
+            Self::Round(_) => Opcode::Round,
             Self::Queue(_) => Opcode::Queue,
             Self::Confirm(_) => Opcode::Confirm,
             Self::ConfirmReply(_) => Opcode::ConfirmReply,
@@ -422,6 +437,7 @@ impl Message {
             Self::ToolResult(payload) => encode_payload(Opcode::ToolResult, payload),
             Self::ToolOutput(payload) => encode_payload(Opcode::ToolOutput, payload),
             Self::Question(payload) => encode_payload(Opcode::Question, payload),
+            Self::Round(payload) => encode_payload(Opcode::Round, payload),
             Self::Queue(payload) => encode_payload(Opcode::Queue, payload),
             Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
             Self::ConfirmReply(payload) => encode_payload(Opcode::ConfirmReply, payload),
@@ -477,6 +493,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::ToolResult => Message::ToolResult(decode_payload(payload)?),
         Opcode::ToolOutput => Message::ToolOutput(decode_payload(payload)?),
         Opcode::Question => Message::Question(decode_payload(payload)?),
+        Opcode::Round => Message::Round(decode_payload(payload)?),
         Opcode::Queue => Message::Queue(decode_payload(payload)?),
         Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
         Opcode::ConfirmReply => Message::ConfirmReply(decode_payload(payload)?),
@@ -548,7 +565,7 @@ mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
         FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
-        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, ServerError, Stop,
+        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent, ServerError, Stop,
         ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::document::{InputLock, Permission};
@@ -629,6 +646,10 @@ mod tests {
         round_trip(&Message::Question(QuestionEvent {
             stream_id: 7,
             body: "Question 1: Pick one".to_string(),
+        }));
+        round_trip(&Message::Round(RoundEvent {
+            stream_id: 7,
+            index: 2,
         }));
         round_trip(&Message::Queue(QueueEvent {
             stream_id: 7,

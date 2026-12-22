@@ -360,6 +360,7 @@ struct StartupSession {
 struct LiveStream {
     id: u32,
     round: u32,
+    round_pending: bool,
     stop_stream: TcpStream,
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
@@ -519,6 +520,11 @@ impl Scale {
     fn px(self, value: f32) -> Pixels {
         px(value * self.0)
     }
+}
+
+fn usage_tail_for(session: &Session) -> sample::UsageTail {
+    let bindings = rin_core::mcp::bindings(&session.front.projects, home_dir().as_deref());
+    sample::tail_usage(session.front.permission, &session.front.projects, &bindings)
 }
 
 fn startup_session(last_session: Option<&Path>) -> StartupSession {
@@ -817,7 +823,8 @@ impl RinView {
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
         let context_list = context_list_for(&startup.session);
-        let usage = sample::UsageCache::new(&startup.session);
+        let mut usage = sample::UsageCache::new(&startup.session);
+        usage.set_tail(usage_tail_for(&startup.session));
         // The first frame measures Markdown after the initial scroll request, so one follow-up
         // pass keeps the bottom pinned once the real content height is known.
         cx.on_next_frame(window, |this, _window, cx| {
@@ -1095,6 +1102,11 @@ impl RinView {
     fn refresh_skills(&mut self) {
         self.slash.skills = load_skills(&self.session.front.projects);
         self.slash.selected = 0;
+    }
+
+    fn refresh_usage_tail(&self) {
+        let tail = usage_tail_for(&self.session);
+        self.usage.borrow_mut().set_tail(tail);
     }
 
     fn on_jump_click(
@@ -1921,6 +1933,7 @@ impl RinView {
 
     fn on_select_permission(&mut self, permission: Permission, cx: &mut Context<'_, Self>) {
         self.session.front.permission = permission;
+        self.refresh_usage_tail();
         self.save_current_session(cx);
         self.overlay = Overlay::None;
         cx.notify();
@@ -2042,6 +2055,7 @@ impl RinView {
             self.session.front.projects.push(path.to_string());
             self.refresh_skills();
             self.insert_project_opening(path, cx);
+            self.refresh_usage_tail();
             self.save_current_session(cx);
             self.request_reindex();
         }
@@ -2122,6 +2136,7 @@ impl RinView {
         }
         self.folds.clear();
         self.selected_options.clear();
+        self.refresh_usage_tail();
         self.save_current_session(cx);
         self.request_reindex();
         cx.notify();
@@ -2844,6 +2859,7 @@ impl RinView {
         self.live = Some(LiveStream {
             id: stream_id,
             round,
+            round_pending: false,
             stop_stream: stream,
             thinking_index: None,
             assistant_index: None,
@@ -3002,6 +3018,7 @@ impl RinView {
             BackendEvent::Question { stream_id, body } => {
                 self.on_live_question(stream_id, body, window, cx);
             }
+            BackendEvent::Round { stream_id } => self.on_live_round(stream_id),
             BackendEvent::Queue { stream_id, content } => {
                 self.on_live_queue(stream_id, &content, window, cx);
             }
@@ -3045,6 +3062,29 @@ impl RinView {
         self.finish_live_update(cx);
     }
 
+    fn on_live_round(&mut self, stream_id: u32) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.round_pending = true;
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result = None;
+        }
+    }
+
+    fn live_round(&mut self) -> Option<u32> {
+        if self.live.as_ref()?.round_pending {
+            let round = self.session.next_round();
+            if let Some(live) = self.live.as_mut() {
+                live.round = round;
+                live.round_pending = false;
+            }
+        }
+        self.live.as_ref().map(|live| live.round)
+    }
+
     fn on_live_tool_call(
         &mut self,
         stream_id: u32,
@@ -3056,7 +3096,7 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        let round = self.live.as_ref().map(|live| live.round);
+        let round = self.live_round();
         let summary = summary.trim();
         let head = if summary.is_empty() {
             name.to_string()
@@ -3084,7 +3124,7 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) || text.is_empty() {
             return;
         }
-        let round = self.live.as_ref().map(|live| live.round);
+        let round = self.live_round();
         let existing = self
             .live
             .as_ref()
@@ -3138,7 +3178,6 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        let round = self.live.as_ref().map(|live| live.round);
         let body = tool_result_body(summary, output);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
@@ -3150,6 +3189,7 @@ impl RinView {
             self.finish_live_update(cx);
             return;
         }
+        let round = self.live_round();
         let index = self.append_context_element(ElementKind::ToolResult, round, body);
         if name == "terminal" || !ok {
             self.folds.insert(index, FoldState::Expanded);
@@ -3167,7 +3207,14 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        let round = self.live.as_ref().map(|live| live.round);
+        let round = self.session.next_round();
+        if let Some(live) = self.live.as_mut() {
+            live.round = round;
+            live.round_pending = false;
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result = None;
+        }
         let parsed = content::parse_questions(&body);
         let index = self.session.elements.len();
         let mut others = Vec::new();
@@ -3199,7 +3246,7 @@ impl RinView {
                 subscriptions.push(subscription);
             }
         }
-        self.append_context_element(ElementKind::Question, round, body);
+        self.append_context_element(ElementKind::Question, Some(round), body);
         self.folds.insert(index, FoldState::Expanded);
         self.pending_question = Some(PendingQuestion {
             element: index,
@@ -3207,11 +3254,6 @@ impl RinView {
             _subscriptions: subscriptions,
         });
         self.selected_options.clear();
-        if let Some(live) = self.live.as_mut() {
-            live.thinking_index = None;
-            live.assistant_index = None;
-            live.streamed_result = None;
-        }
         self.finish_live_update(cx);
     }
 
@@ -3289,15 +3331,17 @@ impl RinView {
     }
 
     fn ensure_live_element(&mut self, kind: DeltaKind) -> Option<usize> {
-        let live = self.live.as_ref()?;
-        let existing = match kind {
-            DeltaKind::Thinking => live.thinking_index,
-            DeltaKind::Text => live.assistant_index,
+        let existing = {
+            let live = self.live.as_ref()?;
+            match kind {
+                DeltaKind::Thinking => live.thinking_index,
+                DeltaKind::Text => live.assistant_index,
+            }
         };
         if let Some(index) = existing {
             return Some(index);
         }
-        let round = live.round;
+        let round = self.live_round()?;
         let element_kind = match kind {
             DeltaKind::Thinking => ElementKind::Thinking,
             DeltaKind::Text => ElementKind::Assistant,
@@ -3474,6 +3518,7 @@ impl RinView {
             | BackendEvent::ToolResult { .. }
             | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
+            | BackendEvent::Round { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
         }
@@ -3634,6 +3679,7 @@ impl RinView {
             | BackendEvent::ToolResult { .. }
             | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
+            | BackendEvent::Round { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
         }
@@ -3836,6 +3882,7 @@ impl RinView {
         self.refresh_skills();
         self.slash.dismissed = false;
         self.usage.borrow_mut().reset(&self.session);
+        self.refresh_usage_tail();
         self.context_list
             .reset(self.session.elements.len() + CONTEXT_TRAILING_ITEMS);
         self.context_list.set_follow_mode(FollowMode::Tail);

@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use rin_core::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done, FinishReason,
-    FrameError, Message, PROTOCOL_VERSION, QuestionEvent, QueueEvent, ServerError, Stop,
-    ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+    FrameError, Message, PROTOCOL_VERSION, QuestionEvent, QueueEvent, RoundEvent, ServerError,
+    Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
 use crate::agent::{self, RunOutcome, StreamControl};
 use crate::index;
-use crate::tools::{self, Decision, Emitter};
+use crate::tools::{Decision, Emitter};
 
 /// Timeout for the handshake and for writing to a client that stops reading.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,7 +29,7 @@ enum Handshake {
 }
 
 pub fn serve(config: &ServerConfig) -> io::Result<()> {
-    tools::init_shell();
+    rin_core::tooling::init_shell();
     let token = if config.token_auth {
         Some(rin_core::load_or_create_token().map_err(io::Error::other)?)
     } else {
@@ -318,6 +318,13 @@ impl Emitter for StreamSink {
         self.send(&Message::Question(QuestionEvent {
             stream_id: self.stream_id,
             body: body.to_string(),
+        }))
+    }
+
+    fn round(&mut self, index: u32) -> Result<(), String> {
+        self.send(&Message::Round(RoundEvent {
+            stream_id: self.stream_id,
+            index,
         }))
     }
 

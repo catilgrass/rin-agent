@@ -1,14 +1,12 @@
 //! Built-in tool definitions and execution for the agent loop.
 
 use std::collections::HashMap;
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{VoidListener, WindowSize};
@@ -19,12 +17,12 @@ use alacritty_terminal::tty::{
     self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
 };
 use alacritty_terminal::vte::ansi::Processor;
+use rin_core::tooling::{Shell, shell};
 use rin_core::{DeltaKind, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::agent::StreamControl;
 use crate::index;
-use crate::provider::ToolSpec;
 
 /// Longest file slice returned by one read.
 const MAX_READ_LINES: usize = 200;
@@ -63,6 +61,8 @@ pub enum Decision {
 pub trait Emitter {
     /// Sends a text or thinking delta.
     fn delta(&mut self, kind: DeltaKind, text: &str) -> Result<(), String>;
+    /// Announces the start of one model round.
+    fn round(&mut self, index: u32) -> Result<(), String>;
     /// Sends a tool call element.
     fn tool_call(&mut self, name: &str, summary: &str, arguments: &str) -> Result<(), String>;
     /// Sends a tool result element.
@@ -105,239 +105,6 @@ pub struct ToolContext<'a> {
     pub mcp: &'a [McpBinding],
     /// Mutable input queue snapshot.
     pub queue: &'a mut String,
-}
-
-/// Builds the request-only workspace context appended to chat requests.
-///
-/// The note tells the model which project directories and shell a session uses
-/// without writing anything into the session document.
-#[must_use]
-pub fn workspace_note(projects: &[String]) -> Option<String> {
-    workspace_note_for(projects, shell())
-}
-
-fn workspace_note_for(projects: &[String], shell: &Shell) -> Option<String> {
-    if projects.is_empty() {
-        return None;
-    }
-    let legacy_powershell = matches!(shell, Shell::PowerShell(path) if !is_pwsh(path));
-    let mut note = format!(
-        "Workspace context:\nOS: {}\nShell: {}\nAssociated project directories:\n",
-        env::consts::OS,
-        shell_description(shell)
-    );
-    for project in projects {
-        writeln!(note, "- {project}").unwrap_or(());
-    }
-    note.push_str(
-        "Relative file paths resolve against the first project directory.\n\
-         Terminal working directory: `cwd` accepts one directory path or an array of paths to run the command once in each. With one project, `cwd` may be omitted and the command runs in that directory. With several projects, `cwd` is required and must be inside an associated project directory.",
-    );
-    if legacy_powershell {
-        note.push_str(
-            "\nWindows PowerShell 5.1 does not support `&&`, `||` or POSIX heredoc `<<`. Chain commands with `;`, use PowerShell here-strings or repeated options such as multiple `-m` flags.",
-        );
-    }
-    Some(note)
-}
-
-/// Returns the tool definitions exposed under a permission level.
-#[must_use]
-pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> {
-    let mut specs = Vec::new();
-    if !matches!(permission, Permission::Chat) {
-        specs.push(read_spec());
-        specs.push(search_spec());
-        specs.push(queue_read_spec());
-        specs.push(queue_write_spec());
-        if !matches!(permission, Permission::ReadOnly) {
-            specs.push(write_spec());
-            specs.push(edit_spec());
-            specs.push(terminal_spec());
-        }
-    }
-    specs.push(question_spec());
-    if matches!(
-        permission,
-        Permission::AskAll | Permission::AskTerminal | Permission::Allow
-    ) {
-        for binding in mcp {
-            let description = if binding.tool.description.trim().is_empty() {
-                format!(
-                    "MCP tool `{}` from server `{}`.",
-                    binding.tool.name, binding.server.name
-                )
-            } else {
-                format!(
-                    "{} (MCP server `{}`)",
-                    binding.tool.description.trim(),
-                    binding.server.name
-                )
-            };
-            specs.push(ToolSpec {
-                name: binding.name.clone(),
-                description,
-                parameters: binding.tool.input_schema.clone(),
-            });
-        }
-    }
-    specs
-}
-
-fn read_spec() -> ToolSpec {
-    ToolSpec {
-        name: "read_file".to_string(),
-        description: "Read a UTF-8 text file inside an associated project or the global skill directories. Returns numbered lines; strip the `N: ` prefix when copying text into edit_file. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path or path relative to the first associated project."},
-                "start_line": {"type": "integer", "description": "One-based first line."},
-                "end_line": {"type": "integer", "description": "One-based last line."}
-            },
-            "required": ["path"]
-        }),
-    }
-}
-
-fn write_spec() -> ToolSpec {
-    ToolSpec {
-        name: "write_file".to_string(),
-        description: "Create or overwrite a UTF-8 text file inside an associated project. Use edit_file for partial changes to an existing file."
-            .to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path or path relative to the first associated project."},
-                "content": {"type": "string", "description": "Full file content."}
-            },
-            "required": ["path", "content"]
-        }),
-    }
-}
-
-fn edit_spec() -> ToolSpec {
-    ToolSpec {
-        name: "edit_file".to_string(),
-        description: "Edit an existing UTF-8 text file inside an associated project by replacing text fragments. Read the file first. Each edit finds old_text and replaces it with new_text; edits apply sequentially and the file is written only when every edit succeeds. Prefer minimal old_text that matches exactly once; include more context when it is not unique. When no exact match exists, a whitespace-tolerant line match is tried."
-            .to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path or path relative to the first associated project."},
-                "edits": {
-                    "type": "array",
-                    "description": "List of edit operations to apply sequentially.",
-                    "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "old_text": {"type": "string", "description": "Text to find in the file. Include enough surrounding context to match exactly once."},
-                            "new_text": {"type": "string", "description": "Replacement text."}
-                        },
-                        "required": ["old_text", "new_text"]
-                    }
-                }
-            },
-            "required": ["path", "edits"]
-        }),
-    }
-}
-
-fn search_spec() -> ToolSpec {
-    ToolSpec {
-        name: "search".to_string(),
-        description: "Search indexed files in associated projects by path and content. Searches smaller directories first and stops at a result limit and timeout.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Case-insensitive substring to search for."},
-                "max_results": {"type": "integer", "description": "Result cap, 1 to 100. Default 20."}
-            },
-            "required": ["query"]
-        }),
-    }
-}
-
-fn terminal_spec() -> ToolSpec {
-    ToolSpec {
-        name: "terminal".to_string(),
-        description: "Run one blocking shell command with the detected shell. No background tasks. Returns exit code and combined output. With one associated project, the command runs in that project directory. With several projects, `cwd` is required and accepts one directory path or an array of paths to run the command once in each directory.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Command line to run."},
-                "cwd": {
-                    "description": "Working directory path inside an associated project. A single string or an array of strings; an array runs the command once in each directory in order. Required when several projects are associated.",
-                    "anyOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}, "minItems": 1}
-                    ]
-                }
-            },
-            "required": ["command"]
-        }),
-    }
-}
-
-fn queue_read_spec() -> ToolSpec {
-    ToolSpec {
-        name: "queue_read".to_string(),
-        description:
-            "Read the current user input queue text, including ;; breakpoints and /keep segments."
-                .to_string(),
-        parameters: json!({"type": "object", "properties": {}}),
-    }
-}
-
-fn queue_write_spec() -> ToolSpec {
-    ToolSpec {
-        name: "queue_write".to_string(),
-        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to /keep segments, or requires confirmation.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "content": {"type": "string", "description": "Complete replacement queue text."}
-            },
-            "required": ["content"]
-        }),
-    }
-}
-
-fn question_spec() -> ToolSpec {
-    ToolSpec {
-        name: "question".to_string(),
-        description: "Ask the user a blocking question and pause. Supports option lists, recommended options, multiple selection and a free-text Other answer. Put each question in the questions array.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "questions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "title": {"type": "string"},
-                            "multiple": {"type": "boolean"},
-                            "other": {"type": "boolean"},
-                            "options": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "label": {"type": "string"},
-                                        "recommended": {"type": "boolean"}
-                                    },
-                                    "required": ["label"]
-                                }
-                            }
-                        },
-                        "required": ["title"]
-                    }
-                }
-            },
-            "required": ["questions"]
-        }),
-    }
 }
 
 /// Formats question tool arguments into the line-based question body.
@@ -1268,82 +1035,6 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-enum Shell {
-    PowerShell(String),
-    // Windows builds never construct the POSIX variant; Linux builds do.
-    #[cfg_attr(windows, allow(dead_code))]
-    Posix(String),
-}
-
-fn shell_description(shell: &Shell) -> String {
-    match shell {
-        Shell::PowerShell(path) => {
-            if is_pwsh(path) {
-                format!("PowerShell 7+ (pwsh, {path})")
-            } else {
-                format!("Windows PowerShell 5.1 ({path})")
-            }
-        }
-        Shell::Posix(path) => format!("POSIX shell ({path})"),
-    }
-}
-
-fn is_pwsh(path: &str) -> bool {
-    Path::new(path)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("pwsh"))
-}
-
-fn shell() -> &'static Shell {
-    static SHELL: OnceLock<Shell> = OnceLock::new();
-    SHELL.get_or_init(detect_shell)
-}
-
-/// Initializes the detected shell at backend startup.
-pub fn init_shell() {
-    let _ = shell();
-}
-
-fn detect_shell() -> Shell {
-    #[cfg(windows)]
-    {
-        for name in ["pwsh", "powershell"] {
-            if let Some(path) = find_executable(name) {
-                return Shell::PowerShell(path);
-            }
-        }
-        Shell::PowerShell("powershell".to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        for name in ["zsh", "bash", "sh"] {
-            if let Some(path) = find_executable(name) {
-                return Shell::Posix(path);
-            }
-        }
-        Shell::Posix("sh".to_string())
-    }
-}
-
-fn find_executable(name: &str) -> Option<String> {
-    let path = env::var_os("PATH")?;
-    for directory in env::split_paths(&path) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Some(candidate.display().to_string());
-        }
-        #[cfg(windows)]
-        {
-            let candidate = directory.join(format!("{name}.exe"));
-            if candidate.is_file() {
-                return Some(candidate.display().to_string());
-            }
-        }
-    }
-    None
-}
-
 struct ScreenSize {
     columns: usize,
     screen_lines: usize,
@@ -1779,10 +1470,9 @@ fn truncate_output(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Emitter, ScreenSize, Shell, TERMINAL_COLUMNS, TERMINAL_ROWS, ToolContext,
-        ToolOutcome, call_summary, edit_file, format_question, only_keep_changed,
-        resolve_read_path_with, screen_text, shell_description, terminal, terminal_config,
-        terminal_dirs, workspace_note, workspace_note_for,
+        Decision, Emitter, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS, ToolContext, ToolOutcome,
+        call_summary, edit_file, format_question, only_keep_changed, resolve_read_path_with,
+        screen_text, terminal, terminal_config, terminal_dirs,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
@@ -1803,6 +1493,10 @@ mod tests {
 
     impl Emitter for RecordingEmitter {
         fn delta(&mut self, _kind: DeltaKind, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn round(&mut self, _index: u32) -> Result<(), String> {
             Ok(())
         }
 
@@ -2022,40 +1716,6 @@ mod tests {
         let dirs = terminal_dirs(&one, &json!({ "command": "ls", "cwd": "sub" }))
             .expect("relative subdirectory");
         assert_eq!(dirs[0], fs::canonicalize(&sub).expect("canonical subdir"));
-    }
-
-    #[test]
-    fn describes_workspace_context() {
-        let note = workspace_note(&["D:\\rin".to_string()]).expect("note");
-        assert!(note.contains("D:\\rin"));
-        assert!(note.contains("`cwd`"));
-        assert_eq!(workspace_note(&[]), None);
-    }
-
-    #[test]
-    fn distinguishes_powershell_5_and_pwsh() {
-        let pwsh = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
-        assert!(shell_description(&pwsh).contains("PowerShell 7+"));
-        let legacy = Shell::PowerShell(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
-        );
-        assert!(shell_description(&legacy).contains("Windows PowerShell 5.1"));
-    }
-
-    #[test]
-    fn notes_legacy_powershell_limits() {
-        let projects = ["D:\\rin".to_string()];
-        let legacy = Shell::PowerShell(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
-        );
-        let note = workspace_note_for(&projects, &legacy).expect("note");
-        assert!(note.contains("`&&`"));
-        assert!(note.contains("heredoc `<<`"));
-        assert!(note.contains("multiple `-m` flags"));
-        let modern = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
-        let note = workspace_note_for(&projects, &modern).expect("note");
-        assert!(note.contains("PowerShell 7+"));
-        assert!(!note.contains("heredoc"));
     }
 
     #[test]

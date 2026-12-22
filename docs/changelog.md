@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Append injected `AGENTS.md` and skill indexes with the scope and directory they come from
 - Move the input lock to an icon in the input box corner
 - Draw window controls in the top bar and add --window-style
 - Grow the input box with its text and style it like a User element
@@ -26,6 +27,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Give each model round and question turn its own incrementing context round number
+- Count the workspace context, tool definitions and MCP tools in context usage, and exclude hidden reply tails
 - Strip leaked DSML tool markup from replies and compaction
 - Keep tool calls and results in context with long outputs truncated
 - Pass reasoning_content back to thinking-mode providers
