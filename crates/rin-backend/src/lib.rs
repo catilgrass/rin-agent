@@ -6,6 +6,7 @@
 #![deny(clippy::nursery)]
 
 mod agent;
+mod anthropic;
 mod config;
 mod index;
 mod provider;

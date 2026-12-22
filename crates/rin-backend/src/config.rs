@@ -1,4 +1,4 @@
-//! Provider settings loaded from `config.yaml` in the Rin config directory.
+//! Provider settings loaded from `models.json` with legacy `config.yaml` fallback.
 
 use std::env;
 use std::fs;
@@ -6,15 +6,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rin_core::config_dir;
+use rin_core::models::{
+    self, ModelProtocol, ReasoningEffort, ResolvedModel, chat_completions_url, messages_url,
+};
 use serde::Deserialize;
 
 const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
-const DEEPSEEK_MODEL: &str = "deepseek-flash";
+const DEEPSEEK_MODEL: &str = "deepseek-v4-flash";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_KEY_ENV: &str = "DEEPSEEK_API_KEY";
 const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 
-/// Model provider protocol spoken by the backend.
+/// Legacy provider protocol read from `config.yaml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 pub enum Provider {
     /// `DeepSeek` chat completions.
@@ -26,7 +29,7 @@ pub enum Provider {
     OpenAiCompatible,
 }
 
-/// Settings read from the optional YAML config file.
+/// Legacy settings read from the optional YAML config file.
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
     #[serde(default)]
@@ -42,48 +45,113 @@ struct FileConfig {
 /// Resolved settings for one chat request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderConfig {
-    /// Selected provider protocol.
-    pub provider: Provider,
+    /// Wire protocol used to talk to the provider.
+    pub protocol: ModelProtocol,
+    /// Provider route identifier.
+    pub provider_id: String,
     /// Model name sent in the request body.
     pub model: String,
-    /// Full chat completions endpoint.
+    /// Full chat endpoint.
     pub url: String,
     /// Bearer token, omitted from requests when absent.
     pub api_key: Option<String>,
+    /// Reasoning effort sent with the request.
+    pub reasoning_effort: ReasoningEffort,
 }
 
-/// Loads the provider config, falling back to defaults and environment keys.
+/// Loads provider settings with optional provider, model and effort overrides.
 ///
 /// The file is read for every request so edits apply to the next play.
 ///
 /// # Errors
 ///
-/// Returns an error message when the file cannot be read or parsed, when
-/// `openai-compatible` has no model or when the `DeepSeek` key is missing.
-pub fn load() -> Result<ProviderConfig, String> {
-    let path = config_path();
-    let file = match &path {
-        Some(path) => read_config_file(path)?,
-        None => FileConfig::default(),
-    };
-    resolve(file, path.as_deref())
+/// Returns an error message when the model or legacy config cannot be read or
+/// parsed, the selection is unknown or a required API key is missing.
+pub fn load_for(
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<ProviderConfig, String> {
+    let config = models::load_models_config()?;
+    let explicit = provider.is_some() || model.is_some();
+    if explicit || config.selected.is_some() {
+        let resolved = models::resolve_request(&config, provider, model, effort)?;
+        let legacy_key = (resolved.provider == "deepseek")
+            .then(legacy_api_key)
+            .flatten();
+        return from_resolved(resolved, legacy_key);
+    }
+    if let Some(file) = read_legacy_file()? {
+        resolve_legacy(file, effort)
+    } else {
+        let resolved = models::resolve_request(&config, None, None, effort)?;
+        from_resolved(resolved, legacy_api_key())
+    }
 }
 
 fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("config.yaml"))
 }
 
-fn read_config_file(path: &Path) -> Result<FileConfig, String> {
-    match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(FileConfig::default()),
+fn read_legacy_file() -> Result<Option<FileConfig>, String> {
+    let Some(path) = config_path() else {
+        return Ok(None);
+    };
+    match fs::read_to_string(&path) {
+        Ok(text) if text.trim().is_empty() => Ok(None),
         Ok(text) => serde_yaml::from_str(&text)
-            .map_err(|error| format!("invalid config at {}: {error}", label(path))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(FileConfig::default()),
-        Err(error) => Err(format!("cannot read config at {}: {error}", label(path))),
+            .map(Some)
+            .map_err(|error| format!("invalid config at {}: {error}", label(&path))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read config at {}: {error}", label(&path))),
     }
 }
 
-fn resolve(file: FileConfig, path: Option<&Path>) -> Result<ProviderConfig, String> {
+fn legacy_api_key() -> Option<String> {
+    read_legacy_file()
+        .ok()
+        .flatten()
+        .and_then(|file| non_empty(file.api_key))
+}
+
+fn from_resolved(
+    resolved: ResolvedModel,
+    legacy_key: Option<String>,
+) -> Result<ProviderConfig, String> {
+    let api_key = resolved.api_key.or(legacy_key);
+    if resolved.builtin && api_key.is_none() {
+        let env_name = resolved.api_key_env.unwrap_or("");
+        let hint = if resolved.provider == "deepseek" {
+            format!(
+                "set the API key in the Models page, `api_key` in {}, or `{env_name}`",
+                path_label(config_path().as_deref())
+            )
+        } else {
+            format!("set the API key in the Models page or the `{env_name}` environment variable")
+        };
+        return Err(format!(
+            "missing {} API key: {hint}",
+            resolved.provider_name
+        ));
+    }
+    let url = match resolved.protocol {
+        ModelProtocol::OpenAiCompatible => chat_completions_url(&resolved.base_url),
+        ModelProtocol::AnthropicCompatible => messages_url(&resolved.base_url),
+    };
+    Ok(ProviderConfig {
+        protocol: resolved.protocol,
+        provider_id: resolved.provider,
+        model: resolved.model,
+        url,
+        api_key,
+        reasoning_effort: resolved.effort,
+    })
+}
+
+fn resolve_legacy(
+    file: FileConfig,
+    effort: Option<ReasoningEffort>,
+) -> Result<ProviderConfig, String> {
     let provider = file.provider.unwrap_or_default();
     let model = match non_empty(file.model) {
         Some(model) => model,
@@ -92,7 +160,7 @@ fn resolve(file: FileConfig, path: Option<&Path>) -> Result<ProviderConfig, Stri
             Provider::OpenAiCompatible => {
                 return Err(format!(
                     "missing `model` for `openai-compatible` in {}",
-                    path_label(path)
+                    path_label(config_path().as_deref())
                 ));
             }
         },
@@ -106,14 +174,20 @@ fn resolve(file: FileConfig, path: Option<&Path>) -> Result<ProviderConfig, Stri
     if provider == Provider::DeepSeek && api_key.is_none() {
         return Err(format!(
             "missing DeepSeek API key: set `api_key` in {} or `{DEEPSEEK_KEY_ENV}`",
-            path_label(path)
+            path_label(config_path().as_deref())
         ));
     }
+    let provider_id = match provider {
+        Provider::DeepSeek => "deepseek",
+        Provider::OpenAiCompatible => "openai-compatible",
+    };
     Ok(ProviderConfig {
-        provider,
+        protocol: ModelProtocol::OpenAiCompatible,
+        provider_id: provider_id.to_string(),
         model,
         url: chat_completions_url(&base),
         api_key,
+        reasoning_effort: effort.unwrap_or_default(),
     })
 }
 
@@ -131,15 +205,6 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn chat_completions_url(base: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/chat/completions")
-    }
-}
-
 fn label(path: &Path) -> String {
     format!("`{}`", path.display())
 }
@@ -154,8 +219,8 @@ fn path_label(path: Option<&Path>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileConfig, Provider, chat_completions_url, resolve};
-    use std::path::Path;
+    use super::{FileConfig, Provider, resolve_legacy};
+    use rin_core::models::{ModelProtocol, ReasoningEffort};
 
     fn deepseek_file(api_key: &str) -> FileConfig {
         FileConfig {
@@ -168,11 +233,13 @@ mod tests {
 
     #[test]
     fn resolves_deepseek_defaults() {
-        let config = resolve(deepseek_file("key"), None).expect("resolves");
-        assert_eq!(config.provider, Provider::DeepSeek);
-        assert_eq!(config.model, "deepseek-flash");
+        let config = resolve_legacy(deepseek_file("key"), None).expect("resolves");
+        assert_eq!(config.protocol, ModelProtocol::OpenAiCompatible);
+        assert_eq!(config.provider_id, "deepseek");
+        assert_eq!(config.model, "deepseek-v4-flash");
         assert_eq!(config.url, "https://api.deepseek.com/chat/completions");
         assert_eq!(config.api_key.as_deref(), Some("key"));
+        assert_eq!(config.reasoning_effort, ReasoningEffort::High);
     }
 
     #[test]
@@ -183,10 +250,12 @@ mod tests {
             base_url: Some("http://localhost:8000/v1/".to_string()),
             api_key: None,
         };
-        let config = resolve(file, None).expect("resolves");
-        assert_eq!(config.provider, Provider::OpenAiCompatible);
+        let config = resolve_legacy(file, Some(ReasoningEffort::Low)).expect("resolves");
+        assert_eq!(config.protocol, ModelProtocol::OpenAiCompatible);
+        assert_eq!(config.provider_id, "openai-compatible");
         assert_eq!(config.model, "local-model");
         assert_eq!(config.url, "http://localhost:8000/v1/chat/completions");
+        assert_eq!(config.reasoning_effort, ReasoningEffort::Low);
     }
 
     #[test]
@@ -197,22 +266,8 @@ mod tests {
             base_url: None,
             api_key: None,
         };
-        let error = resolve(file, Some(Path::new("/tmp/config.yaml"))).expect_err("rejects");
-        assert_eq!(
-            error,
-            "missing `model` for `openai-compatible` in `/tmp/config.yaml`"
-        );
-    }
-
-    #[test]
-    fn keeps_full_chat_completions_urls() {
-        assert_eq!(
-            chat_completions_url("https://example.test/v1/chat/completions"),
-            "https://example.test/v1/chat/completions"
-        );
-        assert_eq!(
-            chat_completions_url("https://example.test/v1///"),
-            "https://example.test/v1/chat/completions"
-        );
+        let error = resolve_legacy(file, None).expect_err("rejects");
+        assert!(error.contains("missing `model` for `openai-compatible`"));
+        assert!(error.contains("config.yaml"));
     }
 }

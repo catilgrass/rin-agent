@@ -71,3 +71,48 @@ icon_set!("fill";
     play_fill => "play-fill",
     stop_fill => "stop-fill",
 );
+
+macro_rules! provider_icon_set {
+    ($($name:ident => $file:literal),* $(,)?) => {
+        $(
+            fn $name() -> Svg {
+                svg().data(include_bytes!(concat!(
+                    env!("RIN_PROVIDER_ICONS_DIR"),
+                    "/",
+                    $file
+                )))
+            }
+        )*
+    };
+}
+
+provider_icon_set!(
+    deepseek_provider => "deepseek.svg",
+    openai_provider => "openai.svg",
+    anthropic_provider => "anthropic.svg",
+    stepfun_provider => "stepfun.svg",
+    kimi_provider => "kimi.svg",
+    glm_provider => "glm.svg",
+    mimo_provider => "mimo.svg",
+    minimax_provider => "minimax.svg",
+    hunyuan_provider => "hunyuan.svg",
+    gemini_provider => "gemini.svg",
+);
+
+/// Returns the provider brand icon for a compiled catalog icon key.
+#[must_use]
+pub fn provider(name: &str) -> Option<Svg> {
+    match name {
+        "deepseek" => Some(deepseek_provider()),
+        "openai" => Some(openai_provider()),
+        "anthropic" => Some(anthropic_provider()),
+        "stepfun" => Some(stepfun_provider()),
+        "kimi" => Some(kimi_provider()),
+        "glm" => Some(glm_provider()),
+        "mimo" => Some(mimo_provider()),
+        "minimax" => Some(minimax_provider()),
+        "hunyuan" => Some(hunyuan_provider()),
+        "gemini" => Some(gemini_provider()),
+        _ => None,
+    }
+}

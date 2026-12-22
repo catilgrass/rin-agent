@@ -5,16 +5,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use rin_core::models::{ModelProtocol, ReasoningEffort};
 use rin_core::{DsmlEvent, DsmlFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{self, Provider, ProviderConfig};
+use crate::config::{self, ProviderConfig};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for connecting to a provider endpoint.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest silence tolerated while waiting for response headers or the next stream chunk.
 /// The `reqwest` default of 30 seconds cuts off reasoning models that pause before output.
-const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Base index for DSML recovered calls so they never merge with native tool call deltas.
 const DSML_TOOL_INDEX_BASE: usize = 1_000_000;
 const ERROR_SNIPPET_CHARS: usize = 300;
@@ -168,23 +170,27 @@ pub enum Outcome {
 pub fn stream_completion(
     messages: &[ProviderMessage],
     tools: &[ToolSpec],
+    provider: Option<&str>,
     model: Option<&str>,
+    effort: Option<ReasoningEffort>,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let config = config::load()?;
-    stream_completion_with_config(messages, tools, model, &config, cancel, emit)
+    let config = config::load_for(provider, model, effort)?;
+    stream_completion_with_config(messages, tools, &config, cancel, emit)
 }
 
 fn stream_completion_with_config(
     messages: &[ProviderMessage],
     tools: &[ToolSpec],
-    model: Option<&str>,
     config: &ProviderConfig,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let body = build_body(messages, tools, model, config);
+    if config.protocol == ModelProtocol::AnthropicCompatible {
+        return crate::anthropic::stream_messages(messages, tools, config, cancel, emit);
+    }
+    let body = build_body(messages, tools, config);
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(STREAM_TIMEOUT)
@@ -209,22 +215,19 @@ fn stream_completion_with_config(
 fn build_body<'a>(
     messages: &'a [ProviderMessage],
     tools: &'a [ToolSpec],
-    model: Option<&str>,
     config: &ProviderConfig,
 ) -> RequestBody<'a> {
-    let model = model
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map_or_else(|| config.model.clone(), str::to_string);
+    let requires_reasoning = config.provider_id == "deepseek";
     let messages = messages
         .iter()
         .map(|message| {
             // Thinking mode requires every assistant message to carry
             // `reasoning_content` whenever tools are declared; keep an empty
             // string for older elements that have no thinking block.
-            let reasoning_content = message.reasoning_content.as_deref().or_else(|| {
-                (config.provider == Provider::DeepSeek && message.role == "assistant").then_some("")
-            });
+            let reasoning_content = message
+                .reasoning_content
+                .as_deref()
+                .or_else(|| (requires_reasoning && message.role == "assistant").then_some(""));
             WireMessage {
                 role: message.role,
                 content: message.content.as_deref(),
@@ -259,9 +262,10 @@ fn build_body<'a>(
             .collect()
     });
     RequestBody {
-        model,
+        model: config.model.clone(),
         messages,
         stream: true,
+        reasoning_effort: config.reasoning_effort.openai_value(),
         tools,
     }
 }
@@ -344,7 +348,8 @@ fn read_stream(
     }
 }
 
-fn emit_dsml(
+/// Emits DSML-filter events as provider stream events.
+pub fn emit_dsml(
     events: Vec<DsmlEvent>,
     thinking: bool,
     dsml_calls: &mut usize,
@@ -371,13 +376,15 @@ fn emit_dsml(
     Ok(())
 }
 
-fn sse_data(line: &str) -> Option<&str> {
+/// Returns the payload of one server-sent event data line.
+pub fn sse_data(line: &str) -> Option<&str> {
     let data = line.strip_prefix("data:")?;
     let payload = data.trim();
     (!payload.is_empty()).then_some(payload)
 }
 
-fn http_error(status: StatusCode, body: &str) -> String {
+/// Formats a provider HTTP failure with its error message when present.
+pub fn http_error(status: StatusCode, body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
         && let Some(message) = value
             .pointer("/error/message")
@@ -398,6 +405,8 @@ struct RequestBody<'a> {
     model: String,
     messages: Vec<WireMessage<'a>>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireTool<'a>>>,
 }
@@ -502,13 +511,25 @@ mod tests {
         Outcome, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec, http_error, read_stream,
         sse_data, stream_completion_with_config,
     };
-    use crate::config::{Provider, ProviderConfig};
+    use crate::config::ProviderConfig;
     use reqwest::StatusCode;
+    use rin_core::models::{ModelProtocol, ReasoningEffort};
     use serde_json::json;
     use std::io::{Cursor, Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
     use std::thread;
+
+    fn openai_config(url: &str, provider_id: &str) -> ProviderConfig {
+        ProviderConfig {
+            protocol: ModelProtocol::OpenAiCompatible,
+            provider_id: provider_id.to_string(),
+            model: "test-model".to_string(),
+            url: url.to_string(),
+            api_key: None,
+            reasoning_effort: ReasoningEffort::High,
+        }
+    }
 
     fn label(event: StreamEvent) -> String {
         match event {
@@ -718,10 +739,8 @@ mod tests {
         );
         let (url, server) = mock_http_server(body);
         let config = ProviderConfig {
-            provider: Provider::OpenAiCompatible,
-            model: "test-model".to_string(),
-            url,
             api_key: Some("secret".to_string()),
+            ..openai_config(&url, "openai-compatible")
         };
         let messages = vec![ProviderMessage::user("hello")];
         let tools = vec![ToolSpec {
@@ -731,18 +750,12 @@ mod tests {
         }];
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
-        let outcome = stream_completion_with_config(
-            &messages,
-            &tools,
-            None,
-            &config,
-            &cancel,
-            &mut |event| {
+        let outcome =
+            stream_completion_with_config(&messages, &tools, &config, &cancel, &mut |event| {
                 events.push(label(event));
                 Ok(())
-            },
-        )
-        .expect("streams");
+            })
+            .expect("streams");
         assert!(matches!(outcome, Outcome::Done));
         assert_eq!(events, vec!["thinking:plan", "text:Hi"]);
         let request_text = server.join().expect("joins mock server");
@@ -768,13 +781,8 @@ mod tests {
             ),
             ProviderMessage::tool("call_1", "file body"),
         ];
-        let config = ProviderConfig {
-            provider: Provider::OpenAiCompatible,
-            model: "test-model".to_string(),
-            url: "http://example.test".to_string(),
-            api_key: None,
-        };
-        let body = super::build_body(&messages, &[], None, &config);
+        let config = openai_config("http://example.test", "openai-compatible");
+        let body = super::build_body(&messages, &[], &config);
         let value = serde_json::to_value(&body).expect("serializes body");
         assert_eq!(value["messages"][0]["role"], "assistant");
         assert_eq!(value["messages"][0]["tool_calls"][0]["id"], "call_1");
@@ -789,26 +797,32 @@ mod tests {
             ProviderMessage::assistant("plain"),
             ProviderMessage::user("next"),
         ];
-        let deepseek = ProviderConfig {
-            provider: Provider::DeepSeek,
-            model: "deepseek-flash".to_string(),
-            url: "http://example.test".to_string(),
-            api_key: None,
-        };
-        let body = serde_json::to_value(super::build_body(&messages, &[], None, &deepseek))
+        let deepseek = openai_config("http://example.test", "deepseek");
+        let body = serde_json::to_value(super::build_body(&messages, &[], &deepseek))
             .expect("serializes body");
         assert_eq!(body["messages"][0]["reasoning_content"], "plan");
         assert_eq!(body["messages"][1]["reasoning_content"], "");
         assert!(body["messages"][2].get("reasoning_content").is_none());
 
-        let compatible = ProviderConfig {
-            provider: Provider::OpenAiCompatible,
-            ..deepseek
-        };
-        let body = serde_json::to_value(super::build_body(&messages, &[], None, &compatible))
+        let compatible = openai_config("http://example.test", "openai-compatible");
+        let body = serde_json::to_value(super::build_body(&messages, &[], &compatible))
             .expect("serializes body");
         assert_eq!(body["messages"][0]["reasoning_content"], "plan");
         assert!(body["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn sends_reasoning_effort_for_openai_compatible() {
+        let mut config = openai_config("http://example.test", "openai-compatible");
+        config.reasoning_effort = ReasoningEffort::Max;
+        let body =
+            serde_json::to_value(super::build_body(&[], &[], &config)).expect("serializes body");
+        assert_eq!(body["reasoning_effort"], "max");
+
+        config.reasoning_effort = ReasoningEffort::Off;
+        let body =
+            serde_json::to_value(super::build_body(&[], &[], &config)).expect("serializes body");
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]

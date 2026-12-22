@@ -10,6 +10,7 @@ pub mod directories;
 pub mod document;
 pub mod dsml;
 pub mod mcp;
+pub mod models;
 pub mod opening;
 pub mod paths;
 pub mod protocol;
@@ -30,6 +31,12 @@ pub use document::{
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{McpBinding, McpServer, McpTool};
+pub use models::{
+    BuiltInConfig, CustomModel, CustomProvider, ModelEntry, ModelProtocol, ModelSelection,
+    ModelsConfig, ReasoningEffort, ResolvedModel, builtin_provider, builtin_providers,
+    current_selection, default_selection, find_model, load_models_config, resolve_request,
+    resolve_selection, save_models_config,
+};
 pub use opening::{Skill, build_opening, build_project_opening, list_skills};
 pub use paths::{config_dir, home_dir, sessions_dir};
 pub use protocol::{

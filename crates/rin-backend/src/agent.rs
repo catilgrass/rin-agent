@@ -164,7 +164,9 @@ pub fn complete(
         provider::stream_completion(
             &messages,
             &[],
+            request.provider.as_deref(),
             request.model.as_deref(),
+            request.reasoning_effort,
             control.cancel_token(),
             &mut on_event,
         )?
@@ -215,7 +217,9 @@ pub fn run(
         } = stream_round(
             &messages,
             &specs,
+            request.provider.as_deref(),
             request.model.as_deref(),
+            request.reasoning_effort,
             control,
             emitter,
         )?;
@@ -328,7 +332,9 @@ struct RoundResult {
 fn stream_round(
     messages: &[ProviderMessage],
     specs: &[ToolSpec],
+    provider: Option<&str>,
     model: Option<&str>,
+    effort: Option<rin_core::models::ReasoningEffort>,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<RoundResult, String> {
@@ -373,7 +379,9 @@ fn stream_round(
         provider::stream_completion(
             messages,
             specs,
+            provider,
             model,
+            effort,
             control.cancel_token(),
             &mut on_event,
         )?

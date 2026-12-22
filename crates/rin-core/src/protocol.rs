@@ -1,6 +1,7 @@
 //! Loopback wire protocol: LEB128-length frames with an opcode and postcard payload.
 
 use crate::document::{InputLock, Permission};
+use crate::models::ReasoningEffort;
 use crate::request::ChatMessage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -112,6 +113,12 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Optional model override.
     pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Tool access level for this session.
     #[serde(default)]
     pub permission: Permission,
@@ -279,6 +286,12 @@ pub struct CompleteRequest {
     pub messages: Vec<ChatMessage>,
     /// Optional model override.
     pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// One protocol message.
@@ -535,8 +548,8 @@ mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
         FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
-        QuestionEvent, QueueEvent, ReindexRequest, ServerError, Stop, ToolCallEvent,
-        ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, ServerError, Stop,
+        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::document::{InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole, ChatToolCall};
@@ -570,6 +583,8 @@ mod tests {
                 tool_call_id: None,
             }],
             model: Some("model".to_string()),
+            provider: Some("deepseek".to_string()),
+            reasoning_effort: Some(ReasoningEffort::High),
             permission: Permission::AskTerminal,
             input_lock: InputLock::HalfOpen,
             projects: vec!["D:\\rin".to_string()],
@@ -643,6 +658,8 @@ mod tests {
                 tool_call_id: None,
             }],
             model: None,
+            provider: None,
+            reasoning_effort: None,
         }));
     }
 
@@ -671,6 +688,8 @@ mod tests {
                 },
             ],
             model: None,
+            provider: None,
+            reasoning_effort: None,
             permission: Permission::AskTerminal,
             input_lock: InputLock::HalfOpen,
             projects: Vec::new(),

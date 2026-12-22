@@ -2,11 +2,6 @@
 
 use rin_core::{Element, ElementKind, Session};
 
-/// Token budget assumed for one context window.
-///
-/// `DeepSeek` models accept one million tokens of context.
-pub const CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
-
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageKind {
@@ -129,9 +124,9 @@ impl UsageCache {
         entry.other = entry.other.saturating_add(other);
     }
 
-    /// Computes the usage breakdown from the cached counts.
+    /// Computes the usage breakdown from the cached counts for a context window.
     #[must_use]
-    pub fn slices(&self) -> [UsageSlice; 6] {
+    pub fn slices(&self, window_tokens: u64) -> [UsageSlice; 6] {
         let mut tokens = [0_u64; 6];
         for entry in &self.entries {
             let index = usage_index(entry.kind);
@@ -143,7 +138,7 @@ impl UsageCache {
             UsageSlice {
                 kind,
                 tokens: count,
-                percent: window_percent(count),
+                percent: window_percent(count, window_tokens),
             }
         })
     }
@@ -192,19 +187,17 @@ const fn tokens_from_counts(ascii: u64, other: u64) -> u64 {
 
 /// Total estimated context usage in percent, capped at 100.
 #[must_use]
-pub fn usage_percent(slices: &[UsageSlice]) -> u8 {
+pub fn usage_percent(slices: &[UsageSlice], window_tokens: u64) -> u8 {
     let total = slices
         .iter()
         .map(|slice| slice.tokens)
         .fold(0_u64, u64::saturating_add);
-    window_percent(total)
+    window_percent(total, window_tokens)
 }
 
-fn window_percent(tokens: u64) -> u8 {
-    let percent = tokens
-        .saturating_mul(100)
-        .saturating_add(CONTEXT_WINDOW_TOKENS / 2)
-        / CONTEXT_WINDOW_TOKENS;
+fn window_percent(tokens: u64, window_tokens: u64) -> u8 {
+    let window_tokens = window_tokens.max(1);
+    let percent = tokens.saturating_mul(100).saturating_add(window_tokens / 2) / window_tokens;
     u8::try_from(percent.min(100)).unwrap_or(100)
 }
 
@@ -227,12 +220,11 @@ pub const IMAGE: ImageNote = ImageNote {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTEXT_WINDOW_TOKENS, UsageCache, UsageKind, UsageSlice, usage_percent};
+    use super::{UsageCache, UsageKind, UsageSlice, usage_percent};
     use rin_core::{Element, ElementKind, Session};
 
     #[test]
     fn computes_usage_percent_from_total_tokens() {
-        assert_eq!(CONTEXT_WINDOW_TOKENS, 1_000_000);
         let slices = [
             UsageSlice {
                 kind: UsageKind::System,
@@ -245,13 +237,15 @@ mod tests {
                 percent: 32,
             },
         ];
-        assert_eq!(usage_percent(&slices), 62);
+        assert_eq!(usage_percent(&slices, 1_000_000), 62);
+        assert_eq!(usage_percent(&slices, 1_048_576), 59);
         let tiny = [UsageSlice {
             kind: UsageKind::User,
             tokens: 5_000,
             percent: 1,
         }];
-        assert_eq!(usage_percent(&tiny), 1);
+        assert_eq!(usage_percent(&tiny, 1_000_000), 1);
+        assert_eq!(usage_percent(&tiny, 0), 100);
     }
 
     #[test]
@@ -259,35 +253,35 @@ mod tests {
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "hello");
         let mut cache = UsageCache::new(&session);
-        assert_eq!(cache.slices()[2].tokens, 2);
+        assert_eq!(cache.slices(1_000_000)[2].tokens, 2);
 
         session.elements[0].body.push_str(" world");
         cache.append(0, " world");
-        assert_eq!(cache.slices()[2].tokens, 3);
+        assert_eq!(cache.slices(1_000_000)[2].tokens, 3);
 
         let tool = Element::new(ElementKind::ToolResult, Some(1), "12345678");
         session.elements.push(tool.clone());
         cache.insert(1, &tool);
-        assert_eq!(cache.slices()[5].tokens, 2);
+        assert_eq!(cache.slices(1_000_000)[5].tokens, 2);
 
         let replaced = Element::new(ElementKind::ToolResult, Some(1), "1234");
         session.elements[1] = replaced.clone();
         cache.replace(1, &replaced);
-        assert_eq!(cache.slices()[5].tokens, 1);
+        assert_eq!(cache.slices(1_000_000)[5].tokens, 1);
 
         cache.remove(1);
         session.elements.remove(1);
-        assert_eq!(cache.slices()[5].tokens, 0);
+        assert_eq!(cache.slices(1_000_000)[5].tokens, 0);
 
         let mut rebuilt = UsageCache::new(&session);
         assert_eq!(
-            rebuilt.slices().map(|slice| slice.tokens),
-            cache.slices().map(|slice| slice.tokens)
+            rebuilt.slices(1_000_000).map(|slice| slice.tokens),
+            cache.slices(1_000_000).map(|slice| slice.tokens)
         );
         rebuilt.reset(&session);
         assert_eq!(
-            rebuilt.slices().map(|slice| slice.tokens),
-            cache.slices().map(|slice| slice.tokens)
+            rebuilt.slices(1_000_000).map(|slice| slice.tokens),
+            cache.slices(1_000_000).map(|slice| slice.tokens)
         );
     }
 }

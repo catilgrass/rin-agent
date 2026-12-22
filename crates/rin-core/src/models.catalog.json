@@ -1,0 +1,334 @@
+{
+  "providers": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "icon": "deepseek",
+      "models": [
+        {
+          "id": "deepseek-v4-flash",
+          "name": "DeepSeek V4.1 Flash",
+          "context_window": 1048576
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "name": "DeepSeek V4 Pro",
+          "context_window": 1048576
+        }
+      ]
+    },
+    {
+      "id": "stepfun-cn",
+      "name": "StepFun (China)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.stepfun.com/v1",
+      "api_key_env": "STEP_API_KEY",
+      "icon": "stepfun",
+      "models": [
+        {
+          "id": "step-5",
+          "name": "Step 5",
+          "context_window": 0
+        },
+        {
+          "id": "step-3.7-flash",
+          "name": "Step 3.7 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "stepfun",
+      "name": "StepFun (International)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.stepfun.ai/v1",
+      "api_key_env": "STEP_API_KEY",
+      "icon": "stepfun",
+      "models": [
+        {
+          "id": "step-5",
+          "name": "Step 5",
+          "context_window": 0
+        },
+        {
+          "id": "step-3.7-flash",
+          "name": "Step 3.7 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "moonshotai-cn",
+      "name": "Kimi (China)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.moonshot.cn/v1",
+      "api_key_env": "MOONSHOT_API_KEY",
+      "icon": "kimi",
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k2.7-code",
+          "name": "Kimi K2.7 Code",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k2.6",
+          "name": "Kimi K2.6",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "moonshotai",
+      "name": "Kimi (International)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.moonshot.ai/v1",
+      "api_key_env": "MOONSHOT_API_KEY",
+      "icon": "kimi",
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k2.7-code",
+          "name": "Kimi K2.7 Code",
+          "context_window": 0
+        },
+        {
+          "id": "kimi-k2.6",
+          "name": "Kimi K2.6",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "zai-cn",
+      "name": "GLM (China)",
+      "protocol": "openai-compatible",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key_env": "ZAI_CN_API_KEY",
+      "icon": "glm",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "context_window": 0
+        },
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "zai",
+      "name": "GLM (International)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.z.ai/api/paas/v4",
+      "api_key_env": "ZAI_API_KEY",
+      "icon": "glm",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "name": "GLM-5.4",
+          "context_window": 0
+        },
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "xiaomi",
+      "name": "MiMo (Xiaomi)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.xiaomimimo.com/v1",
+      "api_key_env": "XIAOMI_API_KEY",
+      "icon": "mimo",
+      "models": [
+        {
+          "id": "mimo-v2-flash",
+          "name": "MiMo V2 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "minimax-cn",
+      "name": "MiniMax (China)",
+      "protocol": "anthropic-compatible",
+      "base_url": "https://api.minimaxi.com/anthropic",
+      "api_key_env": "MINIMAX_CN_API_KEY",
+      "icon": "minimax",
+      "models": [
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax M4",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M4-Highspeed",
+          "name": "MiniMax M4 Highspeed",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M3",
+          "name": "MiniMax M3",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M3.1-Flash",
+          "name": "MiniMax M3.1 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax (International)",
+      "protocol": "anthropic-compatible",
+      "base_url": "https://api.minimax.io/anthropic",
+      "api_key_env": "MINIMAX_API_KEY",
+      "icon": "minimax",
+      "models": [
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax M4",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M4-Highspeed",
+          "name": "MiniMax M4 Highspeed",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M3",
+          "name": "MiniMax M3",
+          "context_window": 0
+        },
+        {
+          "id": "MiniMax-M3.1-Flash",
+          "name": "MiniMax M3.1 Flash",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "hunyuan",
+      "name": "Hunyuan (Tencent)",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.hunyuan.cloud.tencent.com/v1",
+      "api_key_env": "HUNYUAN_API_KEY",
+      "icon": "hunyuan",
+      "models": [
+        {
+          "id": "hunyuan-t1-latest",
+          "name": "Hunyuan T1",
+          "context_window": 0
+        },
+        {
+          "id": "hunyuan-turbos-latest",
+          "name": "Hunyuan TurboS",
+          "context_window": 0
+        }
+      ]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "protocol": "openai-compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "icon": "openai",
+      "models": [
+        {
+          "id": "gpt-5.5",
+          "name": "GPT-5.5",
+          "context_window": 400000
+        },
+        {
+          "id": "gpt-5.4-mini",
+          "name": "GPT-5.4 Mini",
+          "context_window": 400000
+        }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "protocol": "anthropic-compatible",
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "icon": "anthropic",
+      "models": [
+        {
+          "id": "claude-fable-5-1",
+          "name": "Claude Fable 5.1",
+          "context_window": 1000000
+        },
+        {
+          "id": "claude-opus-4-7",
+          "name": "Claude Opus 4.7",
+          "context_window": 1000000
+        },
+        {
+          "id": "claude-haiku-4-5",
+          "name": "Claude Haiku 4.5",
+          "context_window": 200000
+        }
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Gemini",
+      "protocol": "openai-compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "icon": "gemini",
+      "models": [
+        {
+          "id": "gemini-4-carbon",
+          "name": "Gemini 4 Carbon",
+          "context_window": 1000000
+        },
+        {
+          "id": "gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "context_window": 1000000
+        },
+        {
+          "id": "gemini-helium",
+          "name": "Gemini Helium",
+          "context_window": 1000000
+        },
+        {
+          "id": "gemini-3.8-flash",
+          "name": "Gemini 3.8 Flash",
+          "context_window": 1000000
+        }
+      ]
+    }
+  ]
+}
