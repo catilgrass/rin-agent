@@ -34,7 +34,7 @@ All notable changes to this project will be documented in this file.
 - Stop `read_file` output at the context size with a `start_line` hint that continues the file
 - Keep the end of long terminal output within the context size instead of cutting it at the head
 - Retry failed requests automatically three times, show the retry count in the error bar, add retries from a button there, and keep the retry phase in the playing state
-- Collapse terminal output by default and show its start time with a red pause button in the tool header; pausing marks the task cancelled by the user
+- Collapse terminal output by default and show its elapsed time with a red pause button in the tool header; pausing marks the task cancelled by the user
 
 ### Fixed
 

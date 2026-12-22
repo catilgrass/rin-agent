@@ -393,8 +393,8 @@ struct StreamedResult {
     index: usize,
     summary: String,
     output: String,
-    /// Local start time shown in the terminal header, formatted HH:MM:SS.
-    started: String,
+    /// Start instant used to show the elapsed run time in the terminal header.
+    started: Instant,
 }
 
 /// Retry cycle for a request that ended with an error.
@@ -3473,11 +3473,49 @@ impl RinView {
                     index: result_index,
                     summary: running,
                     output: String::new(),
-                    started: local_clock(),
+                    started: Instant::now(),
                 });
             }
+            self.start_terminal_clock(result_index, cx);
         }
         self.finish_live_update(cx);
+    }
+
+    /// Repaints the terminal header once per second while its result is live.
+    fn start_terminal_clock(&self, index: usize, cx: &Context<'_, Self>) {
+        let Some((stream_id, started)) = self.live.as_ref().and_then(|live| {
+            live.streamed_result
+                .as_ref()
+                .map(|result| (live.id, result.started))
+        }) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                let elapsed = started.elapsed();
+                let delay = Duration::from_secs(elapsed.as_secs() + 1).saturating_sub(elapsed);
+                cx.background_executor().timer(delay).await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        let live = view.live.as_ref().is_some_and(|live| {
+                            live.id == stream_id
+                                && live
+                                    .streamed_result
+                                    .as_ref()
+                                    .is_some_and(|result| result.index == index)
+                        });
+                        if live {
+                            cx.notify();
+                        }
+                        live
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_live_tool_output(&mut self, stream_id: u32, text: &str, cx: &mut Context<'_, Self>) {
@@ -3506,9 +3544,10 @@ impl RinView {
                     index,
                     summary,
                     output: String::new(),
-                    started: local_clock(),
+                    started: Instant::now(),
                 });
             }
+            self.start_terminal_clock(index, cx);
             index
         };
         let body = {
@@ -7304,7 +7343,7 @@ impl RinView {
                             .font_family(mono.clone())
                             .text_size(s.px(11.))
                             .text_color(tone(theme::FG, 0.55))
-                            .child(result.started.clone()),
+                            .child(format_elapsed(result.started.elapsed())),
                     )
                     .child(
                         with_tooltip(
@@ -9360,44 +9399,16 @@ fn span_highlight(span: &AnsiSpan, base: Hsla) -> Option<HighlightStyle> {
     })
 }
 
-/// Local wall-clock time formatted as `HH:MM:SS`.
-fn local_clock() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        let mut time = windows_sys::Win32::Foundation::SYSTEMTIME {
-            wYear: 0,
-            wMonth: 0,
-            wDayOfWeek: 0,
-            wDay: 0,
-            wHour: 0,
-            wMinute: 0,
-            wSecond: 0,
-            wMilliseconds: 0,
-        };
-        // SAFETY: GetLocalTime writes into the stack value borrowed for the call.
-        unsafe {
-            windows_sys::Win32::System::SystemInformation::GetLocalTime(&raw mut time);
-        }
-        format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: time accepts a null pointer and returns the current time.
-        let now = unsafe { libc::time(std::ptr::null_mut()) };
-        // SAFETY: an all-zero tm is a valid plain-data initial value.
-        let mut local: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r writes into the owned tm and reads the time value.
-        if unsafe { libc::localtime_r(&raw const now, &mut local) }.is_null() {
-            return String::from("--:--:--");
-        }
-        format!(
-            "{:02}:{:02}:{:02}",
-            local.tm_hour, local.tm_min, local.tm_sec
-        )
-    }
-    #[cfg(not(any(target_os = "windows", unix)))]
-    {
-        String::from("--:--:--")
+/// Formats an elapsed duration as `M:SS`, or `H:MM:SS` from one hour.
+fn format_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let seconds = total % 60;
+    let minutes = (total / 60) % 60;
+    let hours = total / 3600;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
     }
 }
 
@@ -9885,7 +9896,7 @@ mod tests {
         AUTO_RETRIES, FoldState, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
         ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, clean_title,
         clipboard_paths, compact_transcript, default_fold, drag_text_width, error_display,
-        local_clock, near_handle, pinned_title_index, preview_fills_area, slash_candidates,
+        format_elapsed, near_handle, pinned_title_index, preview_fills_area, slash_candidates,
         startup_session_path, zoom_after,
     };
     use crate::theme;
@@ -9893,6 +9904,7 @@ mod tests {
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
     use std::fs;
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[test]
@@ -10026,11 +10038,11 @@ mod tests {
     }
 
     #[test]
-    fn formats_the_local_clock() {
-        let clock = local_clock();
-        assert_eq!(clock.len(), 8, "{clock}");
-        assert_eq!(clock.chars().nth(2), Some(':'));
-        assert_eq!(clock.chars().nth(5), Some(':'));
+    fn formats_elapsed_time() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0:00");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "1:05");
+        assert_eq!(format_elapsed(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "1:01:01");
     }
 
     #[test]
