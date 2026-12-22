@@ -1,0 +1,271 @@
+name: CI
+
+"on":
+  push:
+    branches: ["**"]
+    tags: ["*"]
+  pull_request:
+    branches: [main]
+
+# A tag publishes a release and only a tag does.
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Every artifact is named for the workspace version. Fail before the platform
+  # builds if the manifest declares no three-part version or a tag names
+  # another version.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - name: Use the tree's own line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Read and verify the version
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+
+          if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Cargo.toml declares no three-part version"
+            exit 1
+          fi
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$version" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match the declared version ${version}"
+              exit 1
+            fi
+          fi
+
+          echo "version=$version" >> "${GITHUB_OUTPUT}"
+          printf 'version=%s\n' "$version"
+
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Use the tree's own line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+  package-windows:
+    name: Package (windows)
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Use the tree's own line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build the release program
+        run: cargo build --release --locked -p rin
+
+      - name: Build the Windows package
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE
+          $dist = Join-Path $root 'dist'
+          $stage = Join-Path $env:RUNNER_TEMP 'rin-windows'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath (Join-Path $root 'target\release\rin.exe') -Destination (Join-Path $stage 'rin.exe')
+          Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $stage
+          Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $stage
+          $output = Join-Path $dist "rin-$env:VERSION-windows-x86_64.zip"
+          if (Test-Path -LiteralPath $output) { Remove-Item -Force -LiteralPath $output }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $output
+          if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
+            throw "the Windows package was not written to $output"
+          }
+          Get-Item -LiteralPath $output | Select-Object Name, Length
+
+      - name: Upload the Windows package
+        uses: actions/upload-artifact@v7
+        with:
+          name: rin-windows-package
+          path: dist/*
+          if-no-files-found: error
+
+  package-linux:
+    name: Package (linux)
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Use the tree's own line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build the release program
+        run: cargo build --release --locked -p rin
+
+      - name: Build the Linux package
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          mkdir -p dist
+          cp target/release/rin "$stage/rin"
+          cp README.md LICENSE "$stage/"
+          chmod 0755 "$stage/rin"
+          chmod 0644 "$stage/README.md" "$stage/LICENSE"
+          # An archive keeps the executable bit, which a bare download drops.
+          tar -C "$stage" -czf "dist/rin-${VERSION}-linux-x86_64.tar.gz" rin README.md LICENSE
+          tar -tzf "dist/rin-${VERSION}-linux-x86_64.tar.gz"
+          ls -lh dist
+
+      - name: Upload the Linux package
+        uses: actions/upload-artifact@v7
+        with:
+          name: rin-linux-package
+          path: dist/*
+          if-no-files-found: error
+
+  # A tag is released only after the checks and every package succeeded. The
+  # release body is the version's section of docs/changelog.md, plus the tag's
+  # date, commit hash, and authors.
+  release:
+    name: Release
+    needs:
+      [
+        version,
+        check,
+        package-windows,
+        package-linux,
+      ]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Use the tree's own line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download the package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: rin-*-package
+          merge-multiple: true
+
+      - name: Verify the release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          declared=(
+            "rin-${VERSION}-windows-x86_64.zip"
+            "rin-${VERSION}-linux-x86_64.tar.gz"
+          )
+          for asset in "${declared[@]}"; do
+            if [ ! -s "dist/${asset}" ]; then
+              echo "::error::missing release asset dist/${asset}"
+              exit 1
+            fi
+          done
+          ls -lh dist
+
+      - name: Write the release body
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          commit="$(git rev-parse "${tag}^{commit}")"
+          short="$(git rev-parse --short=7 "${tag}^{commit}")"
+          date="$(git log -1 --format=%cd --date=format:%Y-%m-%d "${tag}")"
+
+          previous="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+          range="${tag}"
+          if [ -n "$previous" ]; then
+            range="${previous}..${tag}"
+          fi
+          co="$(git log "$range" --format=%an | sort -u | paste -sd ', ' -)"
+
+          fragment="$(awk -v heading="## [${version}]" '
+            index($0, heading) == 1 { printing = 1 }
+            printing && /^## / && index($0, heading) != 1 { exit }
+            printing { print }
+          ' docs/changelog.md)"
+
+          if [ -z "$fragment" ]; then
+            echo "::error::docs/changelog.md has no section for ${version}"
+            exit 1
+          fi
+
+          {
+            echo "Release ${tag} - (${date}-${short})"
+            echo
+            printf '%s\n' "$fragment"
+            echo
+            echo "Co: ${co}"
+          } > release.md
+          cat release.md
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Release ${{ github.ref_name }}
+          body_path: release.md
+          files: dist/*
+          make_latest: true
+          draft: false
+          prerelease: false
