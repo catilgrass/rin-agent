@@ -5518,38 +5518,33 @@ impl RinView {
 
     fn render_assistant_config(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let header = div()
+        let body = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(8.))
             .w_full()
-            .child(
-                icons::caret_right()
-                    .size(s.px(9.))
-                    .text_color(tone(theme::FG, 0.45)),
-            )
-            .child(
-                div()
-                    .text_size(s.px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tone(theme::FG, 0.6))
-                    .child("Assistant"),
-            );
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(s.px(4.))
-            .w_full()
-            .child(header)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(s.px(4.))
-                    .pl(s.px(14.))
-                    .child(self.render_assistant_model_row(s, cx)),
-            );
+                    .flex_row()
+                    .items_center()
+                    .flex_none()
+                    .gap(s.px(5.))
+                    .child(
+                        icons::caret_right()
+                            .size(s.px(9.))
+                            .text_color(tone(theme::FG, 0.45)),
+                    )
+                    .child(
+                        div()
+                            .text_size(s.px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tone(theme::FG, 0.6))
+                            .child("Assistant"),
+                    ),
+            )
+            .child(self.render_assistant_model_row(s, cx));
         let gutter = div()
             .flex()
             .flex_none()
