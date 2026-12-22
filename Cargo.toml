@@ -39,3 +39,14 @@ serde_yaml = "0.9"
 sha2 = "0.11"
 tempfile = "3"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false
+overflow-checks = false
+debug = false
+rpath = false
