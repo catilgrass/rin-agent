@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -568,9 +568,19 @@ mod tests {
         QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent, ServerError, Stop,
         ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
+    use crate::attachments::{Attachment, AttachmentKind};
     use crate::document::{InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole, ChatToolCall};
     use std::io::Cursor;
+
+    fn sample_attachment() -> Attachment {
+        Attachment {
+            kind: AttachmentKind::File,
+            name: "notes.txt".to_string(),
+            path: "/cas/ab/hash.txt".to_string(),
+            media_type: None,
+        }
+    }
 
     fn round_trip(message: &Message) {
         let mut bytes = Vec::new();
@@ -598,6 +608,7 @@ mod tests {
                 reasoning_content: Some("Plan".to_string()),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             model: Some("model".to_string()),
             provider: Some("deepseek".to_string()),
@@ -677,6 +688,7 @@ mod tests {
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: vec![sample_attachment()],
             }],
             model: None,
             provider: None,
@@ -699,6 +711,7 @@ mod tests {
                         arguments: "{}".to_string(),
                     }],
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::Tool,
@@ -706,6 +719,7 @@ mod tests {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some("call_1".to_string()),
+                    attachments: Vec::new(),
                 },
             ],
             model: None,

@@ -4934,6 +4934,7 @@ name = "rin-backend"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
  "libc",
  "notify 6.1.1",
  "reqwest",
@@ -4955,6 +4956,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tempfile",
 ]
 

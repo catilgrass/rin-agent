@@ -1,9 +1,13 @@
 //! Context usage estimation for the top bar ring and its popover.
 
 use rin_core::{
-    Element, ElementKind, McpBinding, Permission, Session, canonical_tool_arguments, tooling,
-    truncate_tool_result, visible_assistant_text,
+    Element, ElementKind, McpBinding, Permission, Session, attachment_note,
+    canonical_tool_arguments, tooling, truncate_tool_result, visible_assistant_text,
 };
+
+/// Flat token estimate for one image attachment until provider-specific tile
+/// counts are available.
+const IMAGE_TOKEN_ESTIMATE: u64 = 1_000;
 
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +215,24 @@ fn entry_for(element: &Element) -> UsageEntry {
         ElementKind::ToolResult => truncate_tool_result(element.body.trim()),
         _ => element.body.trim().to_string(),
     };
-    let (ascii, other) = count_text(&text);
+    let (mut ascii, mut other) = count_text(&text);
+    if !element.attachments.is_empty() {
+        add_counts(
+            &mut ascii,
+            &mut other,
+            &attachment_note(&element.attachments),
+        );
+        let images = element
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.is_image())
+            .count();
+        other = other.saturating_add(
+            u64::try_from(images)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(IMAGE_TOKEN_ESTIMATE),
+        );
+    }
     UsageEntry {
         kind: kind_for(element.kind),
         ascii,
@@ -294,20 +315,6 @@ fn window_percent(tokens: u64, window_tokens: u64) -> u8 {
 /// Explanation of the request-only additions shown after the context stream.
 pub const TAIL_NOTE: &str =
     "Tail additions: workspace context note; tool definitions for the available tools.";
-
-/// A demo image attachment pinned after one element body.
-pub struct ImageNote {
-    pub element: usize,
-    pub name: &'static str,
-    pub dims: &'static str,
-}
-
-/// The image attachment rendered after the first user element.
-pub const IMAGE: ImageNote = ImageNote {
-    element: 2,
-    name: "span-panic.png",
-    dims: "1440×900",
-};
 
 #[cfg(test)]
 mod tests {
@@ -407,6 +414,32 @@ mod tests {
         assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
         cache.append(0, " more hidden");
         assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
+    }
+
+    #[test]
+    fn counts_attachment_paths_and_images_in_usage() {
+        use rin_core::{Attachment, AttachmentKind};
+
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "hi");
+        let plain = UsageCache::new(&session).slices(1_000_000)[2].tokens;
+        session.elements[0].attachments = vec![
+            Attachment {
+                kind: AttachmentKind::Image,
+                name: "shot.png".to_string(),
+                path: "/cas/ab/hash.png".to_string(),
+                media_type: Some("image/png".to_string()),
+            },
+            Attachment {
+                kind: AttachmentKind::File,
+                name: "notes.txt".to_string(),
+                path: "/cas/cd/hash.txt".to_string(),
+                media_type: None,
+            },
+        ];
+        let with_attachments = UsageCache::new(&session).slices(1_000_000)[2].tokens;
+        assert!(plain >= 1);
+        assert!(with_attachments >= plain + 1_000);
     }
 
     #[test]

@@ -79,12 +79,23 @@ fn build_body(messages: &[ProviderMessage], tools: &[ToolSpec], config: &Provide
                 }
             }
             "user" => {
-                let text = message.content.as_deref().unwrap_or_default();
-                push_blocks(
-                    &mut wire_messages,
-                    "user",
-                    vec![json!({"type": "text", "text": text})],
-                );
+                let mut blocks: Vec<Value> = Vec::new();
+                if let Some(text) = message.content.as_deref().filter(|text| !text.is_empty()) {
+                    blocks.push(json!({"type": "text", "text": text}));
+                } else if message.images.is_empty() {
+                    blocks.push(json!({"type": "text", "text": ""}));
+                }
+                for image in &message.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        },
+                    }));
+                }
+                push_blocks(&mut wire_messages, "user", blocks);
             }
             "assistant" => {
                 let mut blocks: Vec<Value> = Vec::new();
@@ -376,7 +387,9 @@ fn block_index(chunk: &Value) -> usize {
 mod tests {
     use super::{build_body, read_stream, stream_messages};
     use crate::config::ProviderConfig;
-    use crate::provider::{Outcome, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec};
+    use crate::provider::{
+        Outcome, ProviderImage, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec,
+    };
     use rin_core::models::{ModelProtocol, ReasoningEffort};
     use serde_json::json;
     use std::io::{Cursor, Read as _, Write as _};
@@ -455,6 +468,26 @@ mod tests {
         let body = build_body(&[], &[], &off);
         assert!(body.get("thinking").is_none());
         assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn builds_user_image_blocks() {
+        let messages = vec![ProviderMessage::user_with_images(
+            "look",
+            vec![ProviderImage {
+                media_type: "image/png".to_string(),
+                data: "AAAA".to_string(),
+            }],
+        )];
+        let body = build_body(&messages, &[], &config());
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(body["messages"][0]["content"][1]["source"]["data"], "AAAA");
     }
 
     #[test]

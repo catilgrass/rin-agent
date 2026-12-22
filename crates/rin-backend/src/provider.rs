@@ -8,7 +8,7 @@ use reqwest::StatusCode;
 use rin_core::models::{ModelProtocol, ReasoningEffort};
 use rin_core::{DsmlEvent, DsmlFilter};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::{self, ProviderConfig};
 
@@ -32,6 +32,15 @@ pub struct ProviderToolCall {
     pub arguments: String,
 }
 
+/// One image attached to a provider message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderImage {
+    /// Image media type, such as `image/png`.
+    pub media_type: String,
+    /// Base64-encoded image bytes.
+    pub data: String,
+}
+
 /// One message in provider chat history.
 #[derive(Debug, Clone)]
 pub struct ProviderMessage {
@@ -45,6 +54,8 @@ pub struct ProviderMessage {
     pub tool_calls: Vec<ProviderToolCall>,
     /// Tool call identifier for tool result messages.
     pub tool_call_id: Option<String>,
+    /// Images carried by a user message.
+    pub images: Vec<ProviderImage>,
 }
 
 impl ProviderMessage {
@@ -58,6 +69,14 @@ impl ProviderMessage {
     #[must_use]
     pub fn user(text: &str) -> Self {
         Self::text("user", text)
+    }
+
+    /// Builds a user message with images for vision models.
+    #[must_use]
+    pub fn user_with_images(text: &str, images: Vec<ProviderImage>) -> Self {
+        let mut message = Self::text("user", text);
+        message.images = images;
+        message
     }
 
     /// Builds an assistant text message.
@@ -91,6 +110,7 @@ impl ProviderMessage {
                 .map(str::to_string),
             tool_calls,
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -103,6 +123,7 @@ impl ProviderMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            images: Vec::new(),
         }
     }
 
@@ -113,6 +134,7 @@ impl ProviderMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 }
@@ -221,7 +243,7 @@ fn build_body<'a>(
                 .or_else(|| (requires_reasoning && message.role == "assistant").then_some(""));
             WireMessage {
                 role: message.role,
-                content: message.content.as_deref(),
+                content: wire_content(message),
                 reasoning_content,
                 tool_calls: message
                     .tool_calls
@@ -259,6 +281,28 @@ fn build_body<'a>(
         reasoning_effort: config.reasoning_effort.openai_value(),
         tools,
     }
+}
+
+fn wire_content(message: &ProviderMessage) -> Option<Value> {
+    if message.images.is_empty() {
+        return message
+            .content
+            .as_ref()
+            .map(|text| Value::String(text.clone()));
+    }
+    let mut parts = Vec::with_capacity(message.images.len() + 1);
+    if let Some(text) = message.content.as_deref().filter(|text| !text.is_empty()) {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    for image in &message.images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{};base64,{}", image.media_type, image.data),
+            },
+        }));
+    }
+    Some(Value::Array(parts))
 }
 
 fn read_stream(
@@ -406,7 +450,7 @@ struct RequestBody<'a> {
 struct WireMessage<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<&'a str>,
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -499,8 +543,8 @@ struct WireFunctionDelta {
 #[cfg(test)]
 mod tests {
     use super::{
-        Outcome, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec, http_error, read_stream,
-        sse_data, stream_completion_with_config,
+        Outcome, ProviderImage, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec,
+        http_error, read_stream, sse_data, stream_completion_with_config,
     };
     use crate::config::ProviderConfig;
     use reqwest::StatusCode;
@@ -756,6 +800,32 @@ mod tests {
         assert!(lowered.contains("\"stream\":true"));
         assert!(lowered.contains("\"tools\""));
         assert!(lowered.contains("read_file"));
+    }
+
+    #[test]
+    fn serializes_user_images_as_content_parts() {
+        let config = openai_config("http://example.test", "openai-compatible");
+        let messages = vec![ProviderMessage::user_with_images(
+            "look",
+            vec![ProviderImage {
+                media_type: "image/png".to_string(),
+                data: "AAAA".to_string(),
+            }],
+        )];
+        let body = serde_json::to_value(super::build_body(&messages, &[], &config))
+            .expect("serializes body");
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(body["messages"][0]["content"][0]["text"], "look");
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let text_only = vec![ProviderMessage::user("look")];
+        let body = serde_json::to_value(super::build_body(&text_only, &[], &config))
+            .expect("serializes body");
+        assert_eq!(body["messages"][0]["content"], "look");
     }
 
     #[test]

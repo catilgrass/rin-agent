@@ -27,6 +27,15 @@ pub fn sessions_dir() -> Option<PathBuf> {
     home_dir().as_deref().map(sessions_root)
 }
 
+/// Returns the directory holding content-addressed copies of small attachments.
+///
+/// Uses `<home>/.rin/cas` on Windows and `<home>/.local/share/rin/cas`
+/// elsewhere.
+#[must_use]
+pub fn cas_dir() -> Option<PathBuf> {
+    home_dir().as_deref().map(cas_root)
+}
+
 #[cfg(windows)]
 pub(crate) fn config_root(home: &Path) -> PathBuf {
     home.join(".rin")
@@ -50,9 +59,19 @@ fn sessions_root(home: &Path) -> PathBuf {
         .join("sessions")
 }
 
+#[cfg(windows)]
+fn cas_root(home: &Path) -> PathBuf {
+    config_root(home).join("cas")
+}
+
+#[cfg(not(windows))]
+fn cas_root(home: &Path) -> PathBuf {
+    home.join(".local").join("share").join("rin").join("cas")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{config_root, sessions_root};
+    use super::{cas_root, config_root, sessions_root};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -83,6 +102,25 @@ mod tests {
                 .join("share")
                 .join("rin")
                 .join("sessions")
+        );
+    }
+
+    #[test]
+    fn uses_the_platform_cas_root() {
+        let home = Path::new("home");
+        #[cfg(windows)]
+        assert_eq!(
+            cas_root(home),
+            PathBuf::from("home").join(".rin").join("cas")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            cas_root(home),
+            PathBuf::from("home")
+                .join(".local")
+                .join("share")
+                .join("rin")
+                .join("cas")
         );
     }
 }

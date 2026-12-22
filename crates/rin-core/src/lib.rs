@@ -5,6 +5,7 @@
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
 
+pub mod attachments;
 pub mod auth;
 pub mod directories;
 pub mod document;
@@ -21,6 +22,9 @@ pub mod tooling;
 pub mod ui_state;
 pub mod window;
 
+pub use attachments::{
+    ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, attach_file, image_media_type,
+};
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::{
     DIRECTORIES_FILE, add_pinned_directory, directories_path, is_ssh_directory,
@@ -39,7 +43,7 @@ pub use models::{
     resolve_selection, save_models_config,
 };
 pub use opening::{Skill, build_opening, build_project_opening, list_skills};
-pub use paths::{config_dir, home_dir, sessions_dir};
+pub use paths::{cas_dir, config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
     DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode,
@@ -48,8 +52,8 @@ pub use protocol::{
 };
 pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
 pub use request::{
-    ChatMessage, ChatRole, ChatToolCall, build_chat_messages, canonical_tool_arguments,
-    visible_assistant_text,
+    ChatMessage, ChatRole, ChatToolCall, attachment_note, build_chat_messages,
+    canonical_tool_arguments, visible_assistant_text,
 };
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,

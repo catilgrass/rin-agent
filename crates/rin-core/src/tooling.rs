@@ -101,7 +101,7 @@ pub fn definitions(permission: Permission, mcp: &[McpBinding]) -> Vec<ToolSpec> 
 fn read_spec() -> ToolSpec {
     ToolSpec {
         name: "read_file".to_string(),
-        description: "Read a UTF-8 text file inside an associated project or the global skill directories. Returns numbered lines; strip the `N: ` prefix when copying text into edit_file. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
+        description: "Read a UTF-8 text file inside an associated project, the global skill directories or an attached file. Returns numbered lines; strip the `N: ` prefix when copying text into edit_file. Use start_line and end_line for a range; at most 200 lines are returned.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -117,7 +117,7 @@ fn read_spec() -> ToolSpec {
 fn write_spec() -> ToolSpec {
     ToolSpec {
         name: "write_file".to_string(),
-        description: "Create or overwrite a UTF-8 text file inside an associated project. Use edit_file for partial changes to an existing file."
+        description: "Create or overwrite a UTF-8 text file inside an associated project or an attached file. Use edit_file for partial changes to an existing file."
             .to_string(),
         parameters: json!({
             "type": "object",
@@ -133,7 +133,7 @@ fn write_spec() -> ToolSpec {
 fn edit_spec() -> ToolSpec {
     ToolSpec {
         name: "edit_file".to_string(),
-        description: "Edit an existing UTF-8 text file inside an associated project by replacing text fragments. Read the file first. Each edit finds old_text and replaces it with new_text; edits apply sequentially and the file is written only when every edit succeeds. Prefer minimal old_text that matches exactly once; include more context when it is not unique. When no exact match exists, a whitespace-tolerant line match is tried."
+        description: "Edit an existing UTF-8 text file inside an associated project or an attached file by replacing text fragments. Read the file first. Each edit finds old_text and replaces it with new_text; edits apply sequentially and the file is written only when every edit succeeds. Prefer minimal old_text that matches exactly once; include more context when it is not unique. When no exact match exists, a whitespace-tolerant line match is tried."
             .to_string(),
         parameters: json!({
             "type": "object",

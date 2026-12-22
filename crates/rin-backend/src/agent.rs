@@ -1,19 +1,24 @@
 //! Streamed agent loop: provider calls, tool execution and blocking questions.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
-    ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, canonical_tool_arguments,
-    home_dir, mcp, tool_result_body, visible_assistant_text,
+    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind,
+    canonical_tool_arguments, home_dir, mcp, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
 
 use crate::index;
-use crate::provider::{self, Outcome, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec};
+use crate::provider::{
+    self, Outcome, ProviderImage, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec,
+};
 use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
@@ -153,7 +158,7 @@ pub fn complete(
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
-    let messages = provider_messages(&request.messages);
+    let messages = provider_messages(&request.messages)?;
     let outcome = {
         let mut on_event = |event: StreamEvent| -> Result<(), String> {
             match event {
@@ -191,7 +196,8 @@ pub fn run(
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
     index::ensure_started(&request.projects);
-    let mut messages = with_workspace_note(provider_messages(&request.messages), &request.projects);
+    let mut messages =
+        with_workspace_note(provider_messages(&request.messages)?, &request.projects);
     let mut next_call_id = messages
         .iter()
         .map(|message| message.tool_calls.len())
@@ -199,8 +205,22 @@ pub fn run(
     let bindings = mcp::bindings(&request.projects, home_dir().as_deref());
     let specs = definitions(request.permission, &bindings);
     let mut queue = request.queue.clone();
+    // Only file attachments enter the tool whitelist: image paths stay visual context and
+    // must not be overwritten in the CAS by file tools.
+    let attachments: Vec<String> = request
+        .messages
+        .iter()
+        .flat_map(|message| {
+            message
+                .attachments
+                .iter()
+                .filter(|attachment| !attachment.is_image())
+                .map(|attachment| attachment.path.clone())
+        })
+        .collect();
     let mut ctx = ToolContext {
         projects: &request.projects,
+        attachments: &attachments,
         permission: request.permission,
         input_lock: request.input_lock,
         mcp: &bindings,
@@ -275,12 +295,15 @@ pub fn run(
     Err(format!("stream exceeded {MAX_STREAM_ROUNDS} rounds"))
 }
 
-fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
-    messages
-        .iter()
-        .map(|message| match message.role {
+fn provider_messages(messages: &[ChatMessage]) -> Result<Vec<ProviderMessage>, String> {
+    let mut converted = Vec::with_capacity(messages.len());
+    for message in messages {
+        let provider_message = match message.role {
             ChatRole::System => ProviderMessage::system(&message.text),
-            ChatRole::User => ProviderMessage::user(&message.text),
+            ChatRole::User => {
+                let images = provider_images(&message.attachments)?;
+                ProviderMessage::user_with_images(&message.text, images)
+            }
             ChatRole::Assistant => {
                 if message.tool_calls.is_empty() {
                     ProviderMessage::assistant_with_reasoning(
@@ -307,8 +330,33 @@ fn provider_messages(messages: &[ChatMessage]) -> Vec<ProviderMessage> {
                 message.tool_call_id.as_deref().unwrap_or_default(),
                 &message.text,
             ),
-        })
-        .collect()
+        };
+        converted.push(provider_message);
+    }
+    Ok(converted)
+}
+
+fn provider_images(attachments: &[Attachment]) -> Result<Vec<ProviderImage>, String> {
+    let mut images = Vec::new();
+    for attachment in attachments
+        .iter()
+        .filter(|attachment| attachment.is_image())
+    {
+        let path = Path::new(&attachment.path);
+        let bytes = fs::read(path).map_err(|error| {
+            format!("cannot read attached image `{}`: {error}", attachment.path)
+        })?;
+        let media_type = attachment
+            .media_type
+            .clone()
+            .or_else(|| rin_core::image_media_type(path).map(str::to_string))
+            .ok_or_else(|| format!("cannot determine the image type of `{}`", attachment.path))?;
+        images.push(ProviderImage {
+            media_type,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+    }
+    Ok(images)
 }
 
 fn with_workspace_note(
@@ -443,8 +491,11 @@ fn execute_call(
 mod tests {
     use super::{collect_calls, provider_messages, with_workspace_note};
     use crate::provider::{ProviderMessage, ProviderToolCall};
-    use rin_core::{ChatMessage, ChatRole, ChatToolCall};
+    use base64::Engine as _;
+    use rin_core::{Attachment, AttachmentKind, ChatMessage, ChatRole, ChatToolCall};
     use std::collections::BTreeMap;
+    use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn assigns_sequential_tool_call_ids() {
@@ -502,9 +553,54 @@ mod tests {
             reasoning_content: Some("plan".to_string()),
             tool_calls: Vec::new(),
             tool_call_id: None,
-        }]);
+            attachments: Vec::new(),
+        }])
+        .expect("converts");
         assert_eq!(messages[0].content.as_deref(), Some("answer"));
         assert_eq!(messages[0].reasoning_content.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn encodes_image_attachments_for_the_provider() {
+        let dir = tempdir().expect("temp dir");
+        let image = dir.path().join("shot.png");
+        let bytes = b"\x89PNG\r\n\x1a\n";
+        fs::write(&image, bytes).expect("writes image");
+        let messages = provider_messages(&[ChatMessage {
+            role: ChatRole::User,
+            text: "look".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: vec![Attachment {
+                kind: AttachmentKind::Image,
+                name: "shot.png".to_string(),
+                path: image.display().to_string(),
+                media_type: Some("image/png".to_string()),
+            }],
+        }])
+        .expect("converts");
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].media_type, "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&messages[0].images[0].data)
+            .expect("decodes");
+        assert_eq!(decoded, bytes);
+
+        let missing = provider_messages(&[ChatMessage {
+            role: ChatRole::User,
+            text: "look".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: vec![Attachment {
+                kind: AttachmentKind::Image,
+                name: "gone.png".to_string(),
+                path: dir.path().join("gone.png").display().to_string(),
+                media_type: Some("image/png".to_string()),
+            }],
+        }]);
+        assert!(missing.is_err());
     }
 
     #[test]
@@ -520,6 +616,7 @@ mod tests {
                     arguments: "{\"b\":1,\"a\":2}".to_string(),
                 }],
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Tool,
@@ -527,8 +624,10 @@ mod tests {
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call_1".to_string()),
+                attachments: Vec::new(),
             },
-        ]);
+        ])
+        .expect("converts");
         assert_eq!(messages[0].role, "assistant");
         assert_eq!(messages[0].tool_calls.len(), 1);
         assert_eq!(messages[0].tool_calls[0].id, "call_1");

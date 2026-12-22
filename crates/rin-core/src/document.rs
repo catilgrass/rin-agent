@@ -1,5 +1,6 @@
 //! Session document model: front matter, input block and context elements.
 
+use crate::attachments::Attachment;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +18,8 @@ const CODE_FENCE: &str = "```";
 const MARKER_PREFIX: &str = "<!-- rin:";
 /// Suffix of an element marker comment.
 const MARKER_SUFFIX: &str = "-->";
+/// Prefix of an attachment metadata comment inside an element body.
+const ATTACHMENT_PREFIX: &str = "<!-- rin-attachment ";
 
 /// Access level for the built-in tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -199,6 +202,9 @@ pub struct Element {
     pub round: Option<u32>,
     /// Element body as Markdown.
     pub body: String,
+    /// Files and images attached to this element.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 impl Element {
@@ -209,7 +215,15 @@ impl Element {
             kind,
             round,
             body: body.into(),
+            attachments: Vec::new(),
         }
+    }
+
+    /// Attaches files and images to an element.
+    #[must_use]
+    pub fn with_attachments(mut self, attachments: Vec<Attachment>) -> Self {
+        self.attachments = attachments;
+        self
     }
 }
 
@@ -252,6 +266,13 @@ pub enum DocumentError {
         /// Round text from the marker.
         value: String,
     },
+    /// An attachment comment inside an element is malformed.
+    InvalidAttachment {
+        /// One-based line number.
+        line: usize,
+        /// Line content.
+        text: String,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -279,6 +300,9 @@ impl fmt::Display for DocumentError {
             }
             Self::InvalidRound { line, value } => {
                 write!(formatter, "line {line}: invalid round number `{value}`")
+            }
+            Self::InvalidAttachment { line, text } => {
+                write!(formatter, "line {line}: invalid attachment: {text}")
             }
         }
     }
@@ -385,7 +409,7 @@ impl Session {
         }
 
         let mut elements = Vec::new();
-        let mut current: Option<(ElementKind, Option<u32>)> = None;
+        let mut current: Option<CurrentElement> = None;
         let mut body: Vec<&str> = Vec::new();
 
         for (offset, line) in lines.iter().enumerate().skip(cursor) {
@@ -399,14 +423,25 @@ impl Session {
             }
             if trimmed.starts_with(MARKER_PREFIX) {
                 flush_element(&mut current, &mut body, &mut elements);
-                current = Some(parse_marker(trimmed, line_number)?);
+                let (kind, round) = parse_marker(trimmed, line_number)?;
+                current = Some(CurrentElement {
+                    kind,
+                    round,
+                    attachments: Vec::new(),
+                });
                 continue;
             }
-            if current.is_none() {
+            let Some(element) = current.as_mut() else {
                 return Err(DocumentError::UnexpectedText {
                     line: line_number,
                     text: trimmed.to_string(),
                 });
+            };
+            if trimmed.starts_with(ATTACHMENT_PREFIX) {
+                element
+                    .attachments
+                    .push(parse_attachment(trimmed, line_number)?);
+                continue;
             }
             body.push(line);
         }
@@ -462,6 +497,14 @@ impl Session {
                 out.push_str(body);
                 out.push('\n');
             }
+            for attachment in &element.attachments {
+                // UNWRAP: Attachment holds only strings and a fieldless enum, which JSON serializes without error.
+                let meta = serde_json::to_string(attachment).expect("attachment serializes");
+                out.push('\n');
+                out.push_str(ATTACHMENT_PREFIX);
+                out.push_str(&meta);
+                out.push_str(" -->\n");
+            }
         }
         out
     }
@@ -487,15 +530,39 @@ impl Session {
     }
 }
 
+struct CurrentElement {
+    kind: ElementKind,
+    round: Option<u32>,
+    attachments: Vec<Attachment>,
+}
+
 fn flush_element(
-    current: &mut Option<(ElementKind, Option<u32>)>,
+    current: &mut Option<CurrentElement>,
     body: &mut Vec<&str>,
     elements: &mut Vec<Element>,
 ) {
-    if let Some((kind, round)) = current.take() {
-        elements.push(Element::new(kind, round, trim_body(body)));
+    if let Some(element) = current.take() {
+        elements.push(
+            Element::new(element.kind, element.round, trim_body(body))
+                .with_attachments(element.attachments),
+        );
     }
     body.clear();
+}
+
+fn parse_attachment(line: &str, line_number: usize) -> Result<Attachment, DocumentError> {
+    let inner = line
+        .strip_prefix(ATTACHMENT_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
+        .map(str::trim)
+        .ok_or_else(|| DocumentError::InvalidAttachment {
+            line: line_number,
+            text: line.to_string(),
+        })?;
+    serde_json::from_str(inner).map_err(|_| DocumentError::InvalidAttachment {
+        line: line_number,
+        text: line.to_string(),
+    })
 }
 
 fn trim_body(lines: &[&str]) -> String {
@@ -556,6 +623,7 @@ mod tests {
     use super::{
         DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
     };
+    use crate::attachments::{Attachment, AttachmentKind};
     use std::collections::BTreeMap;
 
     #[test]
@@ -643,6 +711,51 @@ First one.
 
         let parsed = Session::parse(&rendered).expect("round trips");
         assert_eq!(parsed, session);
+    }
+
+    #[test]
+    fn round_trips_element_attachments() {
+        let attachments = vec![
+            Attachment {
+                kind: AttachmentKind::Image,
+                name: "shot.png".to_string(),
+                path: r"C:\Users\me\.rin\cas\ab\hash.png".to_string(),
+                media_type: Some("image/png".to_string()),
+            },
+            Attachment {
+                kind: AttachmentKind::File,
+                name: "notes.txt".to_string(),
+                path: r"D:\outside\notes.txt".to_string(),
+                media_type: None,
+            },
+        ];
+        let mut session = Session::default();
+        session.elements.push(
+            Element::new(ElementKind::User, Some(1), "Look at this")
+                .with_attachments(attachments.clone()),
+        );
+        let rendered = session.render();
+        assert!(rendered.contains("<!-- rin-attachment "));
+        assert!(rendered.contains("\"kind\":\"image\""));
+        let reparsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(reparsed, session);
+        assert_eq!(reparsed.elements[0].attachments, attachments);
+        assert_eq!(reparsed.elements[0].body, "Look at this");
+
+        let mut empty = Session::default();
+        empty.elements.push(
+            Element::new(ElementKind::User, Some(1), String::new()).with_attachments(attachments),
+        );
+        let reparsed = Session::parse(&empty.render()).expect("round trips empty body");
+        assert_eq!(reparsed, empty);
+        assert_eq!(reparsed.elements[0].body, "");
+    }
+
+    #[test]
+    fn rejects_malformed_attachment_comments() {
+        let text = "<!-- rin:user 1 -->\n\nHi\n\n<!-- rin-attachment not-json -->\n";
+        let error = Session::parse(text).expect_err("rejects");
+        assert!(matches!(error, DocumentError::InvalidAttachment { .. }));
     }
 
     #[test]

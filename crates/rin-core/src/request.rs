@@ -1,7 +1,9 @@
 //! Provider-neutral chat request messages built from session elements.
 
+use crate::attachments::Attachment;
 use crate::document::{Element, ElementKind, Session, truncate_tool_result};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 /// Marker used when a tool call was interrupted before its result arrived.
 const MISSING_TOOL_RESULT: &str = "[tool result missing]";
@@ -48,6 +50,72 @@ pub struct ChatMessage {
     /// Tool call identifier for a tool result message.
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// Files and images attached to a user message or answer.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+impl ChatMessage {
+    /// Builds a system message.
+    #[must_use]
+    pub fn system(text: &str) -> Self {
+        Self {
+            role: ChatRole::System,
+            text: text.to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Builds a user message from typed text and attachments.
+    ///
+    /// Attachment lines are appended to the text so the model knows each path
+    /// and can pass it to the file tools. Structured attachments stay on the
+    /// message for provider encoding and tool path checks.
+    #[must_use]
+    pub fn user(text: &str, attachments: &[Attachment]) -> Self {
+        let mut message = text.trim().to_string();
+        let note = attachment_note(attachments);
+        if !note.is_empty() {
+            if !message.is_empty() {
+                message.push_str("\n\n");
+            }
+            message.push_str(&note);
+        }
+        Self {
+            role: ChatRole::User,
+            text: message,
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: attachments.to_vec(),
+        }
+    }
+}
+
+/// Formats the attachment path note appended to a user message.
+#[must_use]
+pub fn attachment_note(attachments: &[Attachment]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let mut note = String::from("Attached files:");
+    for attachment in attachments {
+        let kind = if attachment.is_image() {
+            "image"
+        } else {
+            "file"
+        };
+        write!(
+            note,
+            "\n- `{}` ({kind}): `{}`",
+            attachment.name, attachment.path
+        )
+        .unwrap_or(());
+    }
+    note
 }
 
 /// Formats tool call arguments exactly as stored and replayed.
@@ -143,6 +211,7 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                         reasoning_content,
                         tool_calls: Vec::new(),
                         tool_call_id: None,
+                        attachments: Vec::new(),
                     });
                     open_assistant = Some(messages.len() - 1);
                 } else {
@@ -153,14 +222,8 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                 flush_reasoning(&mut messages, &mut reasoning);
                 open_assistant = None;
                 let text = element.body.trim();
-                if !text.is_empty() {
-                    messages.push(ChatMessage {
-                        role: ChatRole::User,
-                        text: text.to_string(),
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                    });
+                if !text.is_empty() || !element.attachments.is_empty() {
+                    messages.push(ChatMessage::user(text, &element.attachments));
                 }
             }
             ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
@@ -168,13 +231,7 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                 open_assistant = None;
                 let text = element.body.trim();
                 if !text.is_empty() {
-                    messages.push(ChatMessage {
-                        role: ChatRole::System,
-                        text: text.to_string(),
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                    });
+                    messages.push(ChatMessage::system(text));
                 }
             }
             ElementKind::ToolCall | ElementKind::ToolResult => {
@@ -255,6 +312,7 @@ fn emit_tool_group(
             reasoning_content: take_reasoning(reasoning),
             tool_calls: calls.clone(),
             tool_call_id: None,
+            attachments: Vec::new(),
         });
     }
     for (call, result) in calls.iter().zip(results) {
@@ -266,6 +324,7 @@ fn emit_tool_group(
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call.id.clone()),
+            attachments: Vec::new(),
         });
     }
     reasoning.clear();
@@ -310,6 +369,7 @@ fn flush_reasoning(messages: &mut Vec<ChatMessage>, reasoning: &mut String) {
             reasoning_content: Some(reasoning_content),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         });
     }
     reasoning.clear();
@@ -330,7 +390,55 @@ mod tests {
             reasoning_content: reasoning.map(str::to_string),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn attaches_files_and_images_to_user_messages() {
+        use crate::attachments::{Attachment, AttachmentKind};
+        use crate::document::Element;
+
+        let attachments = vec![
+            Attachment {
+                kind: AttachmentKind::Image,
+                name: "shot.png".to_string(),
+                path: "/cas/ab/hash.png".to_string(),
+                media_type: Some("image/png".to_string()),
+            },
+            Attachment {
+                kind: AttachmentKind::File,
+                name: "notes.txt".to_string(),
+                path: "/cas/cd/hash.txt".to_string(),
+                media_type: None,
+            },
+        ];
+        let mut session = Session::default();
+        session.elements.push(
+            Element::new(ElementKind::User, Some(1), "Look").with_attachments(attachments.clone()),
+        );
+        let messages = build_chat_messages(&session);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].attachments, attachments);
+        assert!(messages[0].text.starts_with("Look\n\nAttached files"));
+        assert!(
+            messages[0]
+                .text
+                .contains("`shot.png` (image): `/cas/ab/hash.png`")
+        );
+        assert!(
+            messages[0]
+                .text
+                .contains("`notes.txt` (file): `/cas/cd/hash.txt`")
+        );
+
+        let mut empty = Session::default();
+        empty.elements.push(
+            Element::new(ElementKind::User, Some(1), String::new()).with_attachments(attachments),
+        );
+        let messages = build_chat_messages(&empty);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].text.starts_with("Attached files"));
     }
 
     #[test]

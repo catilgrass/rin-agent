@@ -49,6 +49,7 @@ icon_set!("regular";
     list_checks => "list-checks",
     lock_simple => "lock-simple",
     lock_simple_open => "lock-simple-open",
+    paperclip => "paperclip",
     pencil_simple => "pencil-simple",
     plugs_connected => "plugs-connected",
     plus => "plus",

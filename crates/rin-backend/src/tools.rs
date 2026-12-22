@@ -97,6 +97,8 @@ pub struct ToolOutcome {
 pub struct ToolContext<'a> {
     /// Associated project directories.
     pub projects: &'a [String],
+    /// Attachment paths the file tools may read and write even outside project directories.
+    pub attachments: &'a [String],
     /// Tool access level.
     pub permission: Permission,
     /// Input queue lock level.
@@ -373,7 +375,7 @@ fn read_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return fail_read("", "read_file requires `path`.".to_string());
     };
-    let path = match resolve_read_path(ctx.projects, &raw) {
+    let path = match resolve_read_path(ctx.projects, ctx.attachments, &raw) {
         Ok(path) => path,
         Err(error) => return fail_read(&raw, error),
     };
@@ -425,7 +427,7 @@ fn write_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
     let Some(content) = string_arg(args, "content") else {
         return failure("write", &raw, "write_file requires `content`.".to_string());
     };
-    let path = match resolve_path(ctx.projects, &raw) {
+    let path = match resolve_path(ctx.projects, ctx.attachments, &raw) {
         Ok(path) => path,
         Err(error) => return failure("write", &raw, error),
     };
@@ -473,7 +475,7 @@ fn edit_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
             "edit_file requires at least one edit.".to_string(),
         );
     }
-    let path = match resolve_path(ctx.projects, &raw) {
+    let path = match resolve_path(ctx.projects, ctx.attachments, &raw) {
         Ok(path) => path,
         Err(error) => return failure("edit", &raw, error),
     };
@@ -933,28 +935,37 @@ fn resolve_cwd(roots: &[PathBuf], raw: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn resolve_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
+fn resolve_path(projects: &[String], attachments: &[String], raw: &str) -> Result<PathBuf, String> {
     let roots = project_roots(projects);
-    let Some(first_root) = roots.first() else {
-        return Err("No associated project directories.".to_string());
-    };
     let joined = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
+        let Some(first_root) = roots.first() else {
+            return Err("No associated project directories.".to_string());
+        };
         first_root.join(raw)
     };
     let target = resolve_target(&joined, raw)?;
-    ensure_inside(&roots, &target, raw, "associated project directories")?;
-    Ok(target)
+    if roots.iter().any(|root| target.starts_with(root)) || is_attachment(&target, attachments) {
+        return Ok(target);
+    }
+    Err(format!(
+        "Path `{raw}` is outside the associated project directories or attached files."
+    ))
 }
 
-fn resolve_read_path(projects: &[String], raw: &str) -> Result<PathBuf, String> {
-    resolve_read_path_with(projects, global_skills_root().as_deref(), raw)
+fn resolve_read_path(
+    projects: &[String],
+    attachments: &[String],
+    raw: &str,
+) -> Result<PathBuf, String> {
+    resolve_read_path_with(projects, global_skills_root().as_deref(), attachments, raw)
 }
 
 fn resolve_read_path_with(
     projects: &[String],
     skills_root: Option<&Path>,
+    attachments: &[String],
     raw: &str,
 ) -> Result<PathBuf, String> {
     let project_roots = project_roots(projects);
@@ -964,25 +975,38 @@ fn resolve_read_path_with(
     {
         roots.push(skills.to_path_buf());
     }
-    if roots.is_empty() {
-        return Err("No associated project directories.".to_string());
-    }
     let joined = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
-    } else {
-        let Some(first_root) = project_roots.first() else {
-            return Err("No associated project directories.".to_string());
-        };
+    } else if let Some(first_root) = project_roots.first() {
         first_root.join(raw)
+    } else {
+        return Err("No associated project directories.".to_string());
     };
     let target = resolve_target(&joined, raw)?;
-    ensure_inside(
-        &roots,
-        &target,
-        raw,
-        "associated project directories or global skills",
-    )?;
-    Ok(target)
+    if roots.iter().any(|root| target.starts_with(root)) || is_attachment(&target, attachments) {
+        return Ok(target);
+    }
+    Err(format!(
+        "Path `{raw}` is outside the associated project directories, global skills or attached files."
+    ))
+}
+
+fn is_attachment(target: &Path, attachments: &[String]) -> bool {
+    attachments.iter().any(|raw| {
+        !raw.trim().is_empty()
+            && resolve_target(Path::new(raw), raw).is_ok_and(|allowed| same_path(&allowed, target))
+    })
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        display_path(left).eq_ignore_ascii_case(&display_path(right))
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 fn global_skills_root() -> Option<PathBuf> {
@@ -1012,13 +1036,6 @@ fn resolve_target(joined: &Path, raw: &str) -> Result<PathBuf, String> {
         target.push(part);
     }
     Ok(target)
-}
-
-fn ensure_inside(roots: &[PathBuf], target: &Path, raw: &str, allowed: &str) -> Result<(), String> {
-    if !roots.iter().any(|root| target.starts_with(root)) {
-        return Err(format!("Path `{raw}` is outside the {allowed}."));
-    }
-    Ok(())
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -1472,7 +1489,7 @@ mod tests {
     use super::{
         Decision, Emitter, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS, ToolContext, ToolOutcome,
         call_summary, edit_file, format_question, only_keep_changed, resolve_read_path_with,
-        screen_text, terminal, terminal_config, terminal_dirs,
+        screen_text, terminal, terminal_config, terminal_dirs, write_file,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
@@ -1659,11 +1676,11 @@ mod tests {
         let root = fs::canonicalize(skills.path()).expect("canonical skills");
         let raw = skill_file.display().to_string();
         assert_eq!(
-            resolve_read_path_with(&[], Some(&root), &raw).expect("reads global skill"),
+            resolve_read_path_with(&[], Some(&root), &[], &raw).expect("reads global skill"),
             fs::canonicalize(&skill_file).expect("canonical skill")
         );
         assert!(
-            resolve_read_path_with(&[], Some(&root), "relative.md")
+            resolve_read_path_with(&[], Some(&root), &[], "relative.md")
                 .expect_err("requires a project for relative paths")
                 .contains("No associated project")
         );
@@ -1671,10 +1688,77 @@ mod tests {
         let outside_file = outside.path().join("secret.txt");
         fs::write(&outside_file, "secret").expect("write outside");
         assert!(
-            resolve_read_path_with(&[], Some(&root), &outside_file.display().to_string())
+            resolve_read_path_with(&[], Some(&root), &[], &outside_file.display().to_string())
                 .expect_err("rejects outside files")
                 .contains("outside")
         );
+    }
+
+    #[test]
+    fn allows_file_tools_on_attached_paths_only() {
+        let project = tempdir().expect("project dir");
+        let outside = tempdir().expect("outside dir");
+        let attached = outside.path().join("notes.txt");
+        fs::write(&attached, "hello").expect("writes attached");
+        let sibling = outside.path().join("secret.txt");
+        fs::write(&sibling, "secret").expect("writes sibling");
+        let projects = vec![project.path().display().to_string()];
+        let attachments = vec![attached.display().to_string()];
+        let raw = attached.display().to_string();
+        assert_eq!(
+            resolve_read_path_with(&projects, None, &attachments, &raw).expect("reads attachment"),
+            fs::canonicalize(&attached).expect("canonical attachment")
+        );
+        assert!(
+            resolve_read_path_with(
+                &projects,
+                None,
+                &attachments,
+                &sibling.display().to_string()
+            )
+            .expect_err("rejects sibling")
+            .contains("outside")
+        );
+
+        let mut queue = String::new();
+        let ctx = ToolContext {
+            projects: &projects,
+            attachments: &attachments,
+            permission: Permission::Allow,
+            input_lock: InputLock::Open,
+            mcp: &[],
+            queue: &mut queue,
+        };
+        let outcome = edit_file(
+            &json!({
+                "path": raw,
+                "edits": [{"old_text": "hello", "new_text": "edited"}]
+            }),
+            &ctx,
+        );
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert_eq!(fs::read_to_string(&attached).expect("reads"), "edited");
+        let outcome = edit_file(
+            &json!({
+                "path": sibling.display().to_string(),
+                "edits": [{"old_text": "secret", "new_text": "changed"}]
+            }),
+            &ctx,
+        );
+        assert!(!outcome.ok);
+        assert_eq!(fs::read_to_string(&sibling).expect("reads"), "secret");
+
+        let ctx = ToolContext {
+            projects: &[],
+            attachments: &attachments,
+            permission: Permission::Allow,
+            input_lock: InputLock::Open,
+            mcp: &[],
+            queue: &mut queue,
+        };
+        let outcome = write_file(&json!({"path": raw, "content": "rewritten"}), &ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert_eq!(fs::read_to_string(&attached).expect("reads"), "rewritten");
     }
 
     #[test]
@@ -1771,6 +1855,7 @@ mod tests {
         let mut queue = String::new();
         let ctx = ToolContext {
             projects: &projects,
+            attachments: &[],
             permission: Permission::Allow,
             input_lock: InputLock::Open,
             mcp: &[],

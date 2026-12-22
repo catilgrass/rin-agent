@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
-    CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity, FocusHandle, Focusable as _,
-    FollowMode, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, KeystrokeEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathPromptOptions, Pixels, Render,
-    ScrollDelta, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Subscription, Svg, Window, WindowControlArea, canvas, div, ease_out_quint,
-    prelude::FluentBuilder as _, px, relative, rgb, svg,
+    CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity, ExternalPaths, FocusHandle,
+    Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, PathPromptOptions,
+    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Subscription, Svg,
+    Window, WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px,
+    relative, rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -33,10 +34,10 @@ use rin_core::models::{
     ModelsConfig, ReasoningEffort,
 };
 use rin_core::{
-    ChatMessage, ChatRequest, ChatRole, CompleteRequest, ConfirmReply, DeltaKind, Element,
+    Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
     SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle,
-    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, build_chat_messages, build_opening,
+    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, build_chat_messages, build_opening,
     build_project_opening, delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
     save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, tool_result_body,
@@ -687,6 +688,7 @@ pub struct RinView {
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
+    pending_attachments: Vec<Attachment>,
     models: ModelsConfig,
     selection: ModelSelection,
     model_picker: MenuState,
@@ -843,6 +845,7 @@ impl RinView {
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
+            pending_attachments: Vec::new(),
             models: models_config,
             selection,
             model_picker: MenuState::Closed,
@@ -2362,6 +2365,77 @@ impl RinView {
         .detach();
     }
 
+    fn browse_attachments(window: &Window, cx: &Context<'_, Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let receiver = match cx.update(|_window, cx| cx.prompt_for_paths(options)) {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    eprintln!("rin: cannot open attachment picker: {error}");
+                    return;
+                }
+            };
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    eprintln!("rin: attachment picker failed: {error}");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("rin: attachment picker dropped: {error:?}");
+                    return;
+                }
+            };
+            if this
+                .update(cx, |view, cx| view.attach_paths(&paths, cx))
+                .is_err()
+            {
+                eprintln!("rin: attachment picker result dropped: view closed");
+            }
+        })
+        .detach();
+    }
+
+    fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<'_, Self>) {
+        let mut changed = false;
+        for path in paths {
+            match attach_file(path) {
+                Ok(attachment) => {
+                    if !self
+                        .pending_attachments
+                        .iter()
+                        .any(|existing| existing.path == attachment.path)
+                    {
+                        self.pending_attachments.push(attachment);
+                        changed = true;
+                    }
+                }
+                Err(error) => self.show_error(error, cx),
+            }
+        }
+        if changed {
+            self.refresh_tail_item(CONTEXT_INPUT_ITEM);
+            if self.stick {
+                self.context_list.scroll_to_end();
+            }
+            cx.notify();
+        }
+    }
+
+    fn remove_pending_attachment(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if index < self.pending_attachments.len() {
+            self.pending_attachments.remove(index);
+            self.refresh_tail_item(CONTEXT_INPUT_ITEM);
+            cx.notify();
+        }
+    }
+
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(name) = path
             .file_stem()
@@ -2654,13 +2728,7 @@ impl RinView {
                 .and_then(|element| element.round)
                 .unwrap_or_else(|| self.session.next_round());
             let mut messages = build_chat_messages(&self.session);
-            messages.push(ChatMessage {
-                role: ChatRole::User,
-                text: answer.clone(),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            });
+            messages.push(ChatMessage::user(&answer, &[]));
             let queue = self.input.read(cx).value().to_string();
             if self.send_chat(messages, round, queue, window, cx) {
                 self.append_context_element(ElementKind::Answer, Some(round), answer);
@@ -2686,6 +2754,21 @@ impl RinView {
                 if self.send_chat(messages, round, queue, window, cx) {
                     self.save_current_session(cx);
                 }
+            } else if !self.pending_attachments.is_empty() {
+                self.commit_edit(cx);
+                self.clear_error();
+                let round = self.session.next_round();
+                let attachments = self.pending_attachments.clone();
+                let mut messages = build_chat_messages(&self.session);
+                messages.push(ChatMessage::user("", &attachments));
+                if self.send_chat(messages, round, queue, window, cx) {
+                    self.pending_attachments.clear();
+                    self.append_context_element_with(
+                        Element::new(ElementKind::User, Some(round), String::new())
+                            .with_attachments(attachments),
+                    );
+                    self.save_current_session(cx);
+                }
             }
             return;
         };
@@ -2695,16 +2778,15 @@ impl RinView {
             return;
         }
         let round = self.session.next_round();
+        let attachments = self.pending_attachments.clone();
         let mut messages = build_chat_messages(&self.session);
-        messages.push(ChatMessage {
-            role: ChatRole::User,
-            text: segment.text.clone(),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
+        messages.push(ChatMessage::user(&segment.text, &attachments));
         if self.send_chat(messages, round, rest.clone(), window, cx) {
-            self.append_context_element(ElementKind::User, Some(round), segment.text);
+            self.pending_attachments.clear();
+            self.append_context_element_with(
+                Element::new(ElementKind::User, Some(round), segment.text)
+                    .with_attachments(attachments),
+            );
             self.replace_queue_input(&rest, window, cx);
             self.save_current_session(cx);
         }
@@ -2774,24 +2856,16 @@ impl RinView {
             cx.notify();
             return;
         }
+        let attachments = self.pending_attachments.clone();
         let mut messages = build_chat_messages(&self.session);
-        messages.push(ChatMessage {
-            role: ChatRole::System,
-            text: body.clone(),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
-        messages.push(ChatMessage {
-            role: ChatRole::User,
-            text: message.to_string(),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
+        messages.push(ChatMessage::system(&body));
+        messages.push(ChatMessage::user(message, &attachments));
         if self.send_chat(messages, round, rest.to_string(), window, cx) {
+            self.pending_attachments.clear();
             self.append_context_element(ElementKind::Skills, Some(round), body);
-            self.append_context_element(ElementKind::User, Some(round), message);
+            self.append_context_element_with(
+                Element::new(ElementKind::User, Some(round), message).with_attachments(attachments),
+            );
             self.replace_queue_input(rest, window, cx);
             self.save_current_session(cx);
         }
@@ -3415,20 +3489,8 @@ impl RinView {
         let request = Message::Complete(CompleteRequest {
             stream_id,
             messages: vec![
-                ChatMessage {
-                    role: ChatRole::System,
-                    text: TITLE_SYSTEM_PROMPT.to_string(),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
-                ChatMessage {
-                    role: ChatRole::User,
-                    text: format!("Name this conversation:\n\n{excerpt}"),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
+                ChatMessage::system(TITLE_SYSTEM_PROMPT),
+                ChatMessage::user(&format!("Name this conversation:\n\n{excerpt}"), &[]),
             ],
             model: self
                 .models
@@ -3577,20 +3639,11 @@ impl RinView {
         let request = Message::Complete(CompleteRequest {
             stream_id,
             messages: vec![
-                ChatMessage {
-                    role: ChatRole::System,
-                    text: COMPACT_SYSTEM_PROMPT.to_string(),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
-                ChatMessage {
-                    role: ChatRole::User,
-                    text: format!("Summarize this conversation so far:\n\n{transcript}"),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
+                ChatMessage::system(COMPACT_SYSTEM_PROMPT),
+                ChatMessage::user(
+                    &format!("Summarize this conversation so far:\n\n{transcript}"),
+                    &[],
+                ),
             ],
             model: self
                 .models
@@ -3877,6 +3930,7 @@ impl RinView {
 
     fn set_session(&mut self, session: Session) {
         self.session = session;
+        self.pending_attachments.clear();
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
         self.refresh_skills();
@@ -3913,8 +3967,12 @@ impl RinView {
         round: Option<u32>,
         body: impl Into<String>,
     ) -> usize {
+        self.append_context_element_with(Element::new(kind, round, body))
+    }
+
+    fn append_context_element_with(&mut self, element: Element) -> usize {
         let index = self.session.elements.len();
-        self.insert_context_element(index, Element::new(kind, round, body));
+        self.insert_context_element(index, element);
         index
     }
 
@@ -4983,14 +5041,8 @@ impl RinView {
             }
             ElementKind::User => {
                 let mut body = vec![md(0, &element.body, false)];
-                if index == sample::IMAGE.element {
-                    body.push(Self::image_chip(
-                        s,
-                        mono,
-                        index,
-                        sample::IMAGE.name,
-                        sample::IMAGE.dims,
-                    ));
+                if !element.attachments.is_empty() {
+                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
                 }
                 div()
                     .flex()
@@ -5011,7 +5063,18 @@ impl RinView {
                 self.tool_body(mono, index, element, fold, cx)
             }
             ElementKind::Question => self.question_body(index, &element.body, cx),
-            ElementKind::Answer => Self::answer_body(s, &element.body),
+            ElementKind::Answer => {
+                let mut body = vec![Self::answer_body(s, &element.body)];
+                if !element.attachments.is_empty() {
+                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .children(body)
+                    .into_any_element()
+            }
         }
     }
 
@@ -5445,6 +5508,20 @@ impl RinView {
                     .text_color(tone(theme::FG, 0.6))
                     .child("User"),
             );
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(header)
+            .child(field);
+        if !self.pending_attachments.is_empty() {
+            column = column.child(Self::render_pending_attachments(
+                s,
+                &self.pending_attachments,
+                cx,
+            ));
+        }
         let row = div()
             .id("input-row")
             .relative()
@@ -5472,20 +5549,17 @@ impl RinView {
                             .text_color(tone(theme::FG, 0.55)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(header)
-                    .child(field),
-            )
+            .child(column)
             .child(
                 div()
                     .absolute()
                     .top(s.px(6.))
                     .right(s.px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .child(self.attach_button(cx))
                     .child(self.lock_button(cx)),
             );
         let row = match self.render_slash_menu(&mono, window, cx) {
@@ -5493,6 +5567,16 @@ impl RinView {
             None => row,
         };
         row.into_any_element()
+    }
+
+    fn attach_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
+        let s = Scale(self.zoom);
+        let button =
+            Self::small_icon_button(s, "attach-btn", icons::paperclip(), tone(theme::FG, 0.6))
+                .on_click(cx.listener(|_this, _event: &ClickEvent, window, cx| {
+                    Self::browse_attachments(window, cx);
+                }));
+        with_tooltip(button, "Attach files")
     }
 
     fn lock_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
@@ -7061,57 +7145,83 @@ impl RinView {
             .into_any_element()
     }
 
-    fn image_chip(
+    fn render_pending_attachments(
         s: Scale,
-        mono: &SharedString,
-        index: usize,
-        name: &str,
-        dims: &str,
+        attachments: &[Attachment],
+        cx: &Context<'_, Self>,
     ) -> AnyElement {
-        let group = view_id("img-chip", index, 0);
-        let thumb = div()
-            .absolute()
-            .left_0()
-            .bottom_full()
-            .mb(s.px(6.))
-            .w(s.px(132.))
-            .h(s.px(82.))
-            .flex()
-            .flex_col()
-            .gap(s.px(4.))
-            .p(s.px(8.))
-            .rounded(s.px(4.))
-            .bg(rgb(0x10_1216))
-            .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .shadow_lg()
-            .opacity(0.)
-            .group_hover(group.clone(), |style| style.opacity(1.))
-            .child(Self::image_bar(s, 0.55, 0x39_404b))
-            .child(Self::image_bar(s, 1., 0x39_404b))
-            .child(Self::image_bar(s, 1., 0xb4_585c))
-            .child(Self::image_bar(s, 1., 0x39_404b))
-            .child(Self::image_bar(s, 0.55, 0x39_404b))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .font_family(mono.clone())
-                    .text_size(s.px(9.))
-                    .text_color(rgb(theme::FG_FAINT))
-                    .child(name.to_owned()),
-            );
         div()
-            .id(("image-chip", index))
-            .group(group)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(s.px(4.))
+            .mt(s.px(4.))
+            .children(attachments.iter().enumerate().map(|(index, attachment)| {
+                Self::attachment_chip(
+                    s,
+                    view_id("pending-attachment-chip", index, 0),
+                    view_id("pending-attachment-group", index, 0),
+                    attachment,
+                    Some(index),
+                    cx,
+                )
+            }))
+            .into_any_element()
+    }
+
+    fn attachment_row(
+        s: Scale,
+        element_index: usize,
+        attachments: &[Attachment],
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(s.px(4.))
+            .mt(s.px(6.))
+            .children(attachments.iter().enumerate().map(|(slot, attachment)| {
+                Self::attachment_chip(
+                    s,
+                    view_id("attachment-chip", element_index, slot),
+                    view_id("attachment-group", element_index, slot),
+                    attachment,
+                    None,
+                    cx,
+                )
+            }))
+            .into_any_element()
+    }
+
+    fn attachment_chip(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        attachment: &Attachment,
+        remove: Option<usize>,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let is_image = attachment.is_image();
+        let icon = if is_image {
+            icons::image()
+        } else {
+            icons::file_text()
+        };
+        let path = PathBuf::from(&attachment.path);
+        let tip = SharedString::from(attachment.path.clone());
+        let mut chip = div()
+            .id(id)
+            .group(group.clone())
             .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(5.))
-            .mt(s.px(6.))
-            .self_start()
             .pl(s.px(5.))
-            .pr(s.px(7.))
+            .pr(s.px(if remove.is_some() { 3. } else { 7. }))
             .py(s.px(3.))
             .bg(rgb(theme::BG_RAISED))
             .border_1()
@@ -7119,35 +7229,62 @@ impl RinView {
             .rounded(s.px(4.))
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(theme::LINE_STRONG)))
-            .child(
-                icons::image()
-                    .size(s.px(12.))
-                    .text_color(tone(theme::FG, 0.55)),
-            )
+            .on_click(cx.listener(move |_this, _event: &ClickEvent, _window, cx| {
+                cx.open_with_system(&path);
+            }))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
             .child(
                 div()
                     .text_size(s.px(11.5))
                     .text_color(rgb(theme::FG_DIM))
-                    .child(name.to_owned()),
-            )
-            .child(
+                    .child(attachment.name.clone()),
+            );
+        if is_image {
+            let image_path = PathBuf::from(&attachment.path);
+            chip = chip.child(
                 div()
-                    .font_family(mono.clone())
-                    .text_size(s.px(10.))
-                    .text_color(rgb(theme::FG_FAINT))
-                    .child(dims.to_owned()),
-            )
-            .child(thumb)
-            .into_any_element()
-    }
-
-    fn image_bar(s: Scale, width: f32, color: u32) -> AnyElement {
-        div()
-            .h(s.px(3.))
-            .w(relative(width))
-            .rounded(s.px(1.))
-            .bg(rgb(color))
-            .into_any_element()
+                    .absolute()
+                    .left_0()
+                    .bottom_full()
+                    .mb(s.px(6.))
+                    .w(s.px(160.))
+                    .h(s.px(110.))
+                    .p(s.px(4.))
+                    .rounded(s.px(4.))
+                    .bg(rgb(0x10_1216))
+                    .border_1()
+                    .border_color(rgb(theme::LINE_STRONG))
+                    .shadow_lg()
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(
+                        img(image_path)
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+        }
+        if let Some(index) = remove {
+            chip = chip.child(
+                div()
+                    .id(view_id("attachment-remove", index, 0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(s.px(16.))
+                    .rounded(s.px(3.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.remove_pending_attachment(index, cx);
+                    }))
+                    .child(icons::x().size(s.px(10.)).text_color(tone(theme::FG, 0.55))),
+            );
+        }
+        chip.into_any_element()
     }
 
     fn element_row(
@@ -8397,6 +8534,12 @@ impl Render for RinView {
             .id("root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.attach_paths(paths.paths(), cx);
+            }))
+            .drag_over::<ExternalPaths>(|style, _drag, _window, _cx| {
+                style.bg(tone(theme::ACCENT, 0.04))
+            })
             .relative()
             .flex()
             .flex_col()
