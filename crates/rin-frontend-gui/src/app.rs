@@ -67,10 +67,19 @@ const TITLE_EXCERPT_CHARS: usize = 4000;
 const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words. Do not call tools or output tool-call markup.";
 /// Longest transcript sent with one compaction request.
 const COMPACT_MAX_CHARS: usize = 160_000;
+/// Number of lines shown by a half-folded element preview.
+const PREVIEW_COUNT: u16 = 3;
 /// Lines shown by a half-folded element preview.
-const PREVIEW_LINES: usize = 3;
+const PREVIEW_LINES: usize = PREVIEW_COUNT as usize;
 /// Longest character count of a half-folded element preview.
 const PREVIEW_CHARS: usize = 200;
+/// Text size of a half-folded element preview.
+const PREVIEW_TEXT_SIZE: f32 = 12.5;
+/// Line height of a half-folded element preview, matching the default
+/// golden-ratio line height of GPUI text.
+const PREVIEW_LINE_HEIGHT: f32 = PREVIEW_TEXT_SIZE * std::f32::consts::GOLDEN_RATIO;
+/// Fixed height of a half-folded preview that already fills its lines.
+const PREVIEW_HEIGHT: f32 = PREVIEW_LINE_HEIGHT * PREVIEW_COUNT as f32;
 /// Fixed rows after the context elements: tail, error, confirm, input and assistant settings.
 const CONTEXT_TRAILING_ITEMS: usize = 5;
 /// Item offsets of the fixed rows after the context elements.
@@ -5295,17 +5304,23 @@ impl RinView {
                     PREVIEW_CHARS,
                 );
                 if !text.is_empty() {
-                    container = container.child(
-                        div()
-                            .mt(s.px(4.))
-                            .w_full()
-                            .overflow_hidden()
-                            .line_clamp(PREVIEW_LINES)
-                            .text_ellipsis()
-                            .text_size(s.px(12.5))
-                            .text_color(tone(theme::FG, 0.58))
-                            .child(text),
-                    );
+                    let preview = div()
+                        .mt(s.px(4.))
+                        .w_full()
+                        .overflow_hidden()
+                        .line_clamp(PREVIEW_LINES)
+                        .text_ellipsis()
+                        .text_size(s.px(PREVIEW_TEXT_SIZE))
+                        .line_height(s.px(PREVIEW_LINE_HEIGHT))
+                        .text_color(tone(theme::FG, 0.58));
+                    // A filled preview keeps a fixed height so streaming text
+                    // reflow does not resize the row on every delta.
+                    let preview = if preview_fills_area(&element.body, &text) {
+                        preview.h(s.px(PREVIEW_HEIGHT))
+                    } else {
+                        preview
+                    };
+                    container = container.child(preview.child(text));
                 }
             }
             FoldState::Expanded => {
@@ -9038,6 +9053,15 @@ const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
     }
 }
 
+/// Whether a half-folded preview holds enough text to fill its lines.
+///
+/// Locking the height once it fills keeps streaming text from resizing the
+/// row as the tail window slides across line breaks.
+fn preview_fills_area(body: &str, text: &str) -> bool {
+    let lines = body.lines().filter(|line| !line.trim().is_empty()).count();
+    lines >= PREVIEW_LINES || text.chars().count() > PREVIEW_CHARS
+}
+
 fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
 }
@@ -9456,9 +9480,10 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        FoldState, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title,
-        clipboard_paths, compact_transcript, default_fold, drag_text_width, near_handle,
-        pinned_title_index, slash_candidates, startup_session_path, zoom_after,
+        FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX,
+        ZOOM_MIN, clean_title, clipboard_paths, compact_transcript, default_fold, drag_text_width,
+        near_handle, pinned_title_index, preview_fills_area, slash_candidates,
+        startup_session_path, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
@@ -9557,6 +9582,20 @@ mod tests {
         assert_eq!(FoldState::Half.next(), FoldState::Collapsed);
         assert_eq!(FoldState::Collapsed.next(), FoldState::Expanded);
         assert_eq!(FoldState::Expanded.next(), FoldState::Half);
+    }
+
+    #[test]
+    fn locks_the_half_fold_height_only_when_the_preview_is_filled() {
+        assert!(!preview_fills_area("one line", "one line"));
+        assert!(preview_fills_area("a\nb\nc", "a\nb\nc"));
+        let long = "x".repeat(PREVIEW_CHARS + 1);
+        let truncated = crate::content::preview(
+            &long,
+            crate::content::PreviewEnd::Tail,
+            PREVIEW_LINES,
+            PREVIEW_CHARS,
+        );
+        assert!(preview_fills_area(&long, &truncated));
     }
 
     #[test]
