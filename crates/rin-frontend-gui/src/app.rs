@@ -6,6 +6,7 @@ use std::fs;
 use std::net::{IpAddr, TcpStream};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -39,9 +40,9 @@ use rin_core::{
     SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle,
     ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages,
     build_opening, build_project_opening, delete_session, home_dir, is_ssh_directory,
-    list_sessions, list_skills, load_pinned_directories, new_session_path, rename_session,
-    save_pinned_directories, save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup,
-    take_lead, tool_result_body, write_message,
+    list_sessions, list_skills, load_pinned_directories, move_session, new_session_path,
+    rename_session, save_pinned_directories, save_ui_state, session_relative_path, sessions_dir,
+    should_auto_send, strip_dsml_markup, take_lead, tool_result_body, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -495,6 +496,43 @@ impl Render for DirectoryDragPreview {
                     .text_color(tone(theme::FG, 0.6)),
             )
             .child(self.path.clone())
+    }
+}
+
+/// Value dragged from a session row onto a folder row to move the session.
+#[derive(Clone)]
+struct SessionDrag {
+    path: PathBuf,
+}
+
+/// Floating chip shown while dragging a session row.
+struct SessionDragPreview {
+    name: String,
+}
+
+impl Render for SessionDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .id("session-drag-preview")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .text_size(px(11.))
+            .text_color(rgb(theme::FG_STRONG))
+            .child(
+                icons::chat_dots()
+                    .size(px(12.))
+                    .text_color(tone(theme::FG, 0.6)),
+            )
+            .child(self.name.clone())
     }
 }
 
@@ -2161,9 +2199,9 @@ impl RinView {
             return;
         }
         let placeholder = match kind {
-            SheetFormKind::NewSession => "Session name (optional)",
+            SheetFormKind::NewSession => "Session name or folder/name (optional)",
             SheetFormKind::NewDirectory => "Absolute path or ssh:// address",
-            SheetFormKind::RenameSession => "Session name",
+            SheetFormKind::RenameSession => "Session path",
         };
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -2248,7 +2286,23 @@ impl RinView {
                 return;
             }
         };
-        let session = match new_session_document(name) {
+        if let Some(parent) = path.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            self.set_form_error(
+                format!(
+                    "Cannot create session folder `{}`: {error}",
+                    parent.display()
+                ),
+                cx,
+            );
+            return;
+        }
+        let leaf = path.file_stem().map_or_else(
+            || name.to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let session = match new_session_document(&leaf) {
             Ok(session) => session,
             Err(message) => {
                 self.set_form_error(message, cx);
@@ -2489,10 +2543,14 @@ impl RinView {
     }
 
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(name) = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-        else {
+        let name = sessions_dir()
+            .as_deref()
+            .and_then(|root| session_relative_path(root, &path))
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            });
+        let Some(name) = name else {
             return;
         };
         let input = cx.new(|cx| {
@@ -2526,7 +2584,11 @@ impl RinView {
         else {
             return;
         };
-        let renamed = match rename_session(&path, name) {
+        let Some(root) = sessions_dir() else {
+            self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        let renamed = match rename_session(&root, &path, name) {
             Ok(renamed) => renamed,
             Err(message) => {
                 self.set_form_error(message, cx);
@@ -2563,6 +2625,48 @@ impl RinView {
         self.refresh_sessions(cx);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn on_move_session(&mut self, path: &Path, dir: &Path, cx: &mut Context<'_, Self>) {
+        let Some(root) = sessions_dir() else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        let moved = match move_session(&root, path, dir) {
+            Ok(moved) => moved,
+            Err(message) => {
+                self.show_error(message, cx);
+                return;
+            }
+        };
+        if moved.as_path() == path {
+            return;
+        }
+        if self.current_session.as_deref() == Some(path) {
+            self.current_session = Some(moved);
+            self.persist_ui_state();
+        }
+        self.checked_sessions.clear();
+        self.refresh_sessions(cx);
+        cx.notify();
+    }
+
+    /// Opens the folder of the active session, falling back to the sessions
+    /// root when no session is active.
+    fn open_session_folder(&mut self, cx: &mut Context<'_, Self>) {
+        let dir = self
+            .current_session
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(sessions_dir);
+        let Some(dir) = dir else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
+        if let Err(error) = open_directory(&dir) {
+            self.show_error(format!("Cannot open `{}`: {error}", dir.display()), cx);
+        }
     }
 
     fn delete_sessions(
@@ -3950,7 +4054,18 @@ impl RinView {
         let Some(path) = self.current_session.clone() else {
             return;
         };
-        match rename_session(&path, &name) {
+        let Some(root) = sessions_dir() else {
+            eprintln!("rin: cannot rename session: no sessions directory");
+            return;
+        };
+        let target = session_relative_path(&root, &path)
+            .and_then(|relative| {
+                relative
+                    .rsplit_once('/')
+                    .map(|(dir, _)| format!("{dir}/{name}"))
+            })
+            .unwrap_or_else(|| name.clone());
+        match rename_session(&root, &path, &target) {
             Ok(new_path) => {
                 let stem = new_path
                     .file_stem()
@@ -7900,9 +8015,7 @@ impl RinView {
         let body = body
             .child(self.render_session_tree(s, cx))
             .into_any_element();
-        let footer = self
-            .multi_select
-            .then(|| self.render_sessions_footer(s, cx));
+        let footer = Some(self.render_sessions_footer(s, cx));
         Self::sheet_frame(
             s,
             s.px(248.),
@@ -8164,7 +8277,23 @@ impl RinView {
                 .child("No sessions")
                 .into_any_element();
         }
-        self.render_session_nodes(s, &self.session_tree, cx)
+        let Some(root) = sessions_dir() else {
+            return self.render_session_nodes(s, &self.session_tree, cx);
+        };
+        div()
+            .id("session-tree-drop")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
+                this.on_move_session(&drag.path, &root, cx);
+            }))
+            .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
+                style.bg(tone(theme::ACCENT, 0.04))
+            })
+            .child(self.render_session_nodes(s, &self.session_tree, cx))
+            .into_any_element()
     }
 
     fn render_session_nodes(
@@ -8209,6 +8338,14 @@ impl RinView {
                             .text_color(tone(theme::FG, 0.55)),
                     )
                     .child(div().min_w_0().truncate().child(folder.name.clone()));
+                let drop_dir = folder.path.clone();
+                let folder_row = folder_row
+                    .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
+                        this.on_move_session(&drag.path, &drop_dir, cx);
+                    }))
+                    .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
+                        style.bg(tone(theme::ACCENT, 0.16))
+                    });
                 let mut branch = div().flex().flex_col().child(folder_row);
                 if !collapsed {
                     branch = branch.child(div().pl(s.px(14.)).child(self.render_session_nodes(
@@ -8270,6 +8407,33 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
             this.on_deselect_all_sessions(cx);
         }));
+        let open_folder = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sessions-open-folder",
+                icons::folder_open(),
+                tone(theme::FG, 0.6),
+            ),
+            "Open session folder",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.open_session_folder(cx);
+        }));
+        let left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(2.))
+            .child(open_folder)
+            .when(self.multi_select, |row| row.child(delete));
+        let right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(2.))
+            .when(self.multi_select, |row| {
+                row.child(select_all).child(select_none)
+            });
         div()
             .flex()
             .flex_row()
@@ -8280,16 +8444,8 @@ impl RinView {
             .px(s.px(8.))
             .border_t_1()
             .border_color(rgb(theme::LINE))
-            .child(delete)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(2.))
-                    .child(select_all)
-                    .child(select_none),
-            )
+            .child(left)
+            .child(right)
             .into_any_element()
     }
 
@@ -8363,6 +8519,28 @@ impl RinView {
             tone(theme::FG, 0.55)
         };
         let actions = Self::session_row_actions(s, file, group, cx);
+        let drop_dir = file.path.parent().map(Path::to_path_buf);
+        let row = row
+            .on_drag(
+                SessionDrag {
+                    path: file.path.clone(),
+                },
+                |drag, _offset, _window, cx| {
+                    let name = drag
+                        .path
+                        .file_stem()
+                        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+                    cx.new(move |_| SessionDragPreview { name })
+                },
+            )
+            .when_some(drop_dir, |row, dir| {
+                row.on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
+                    this.on_move_session(&drag.path, &dir, cx);
+                }))
+                .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
+                    style.bg(tone(theme::ACCENT, 0.12))
+                })
+            });
         row.child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
             .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
             .child(actions)
@@ -9214,6 +9392,20 @@ fn pinned_directories_or_error() -> (Vec<String>, Option<String>) {
             Some(format!("Cannot load pinned directories: {error}")),
         ),
     }
+}
+
+/// Opens a directory in the platform file manager.
+fn open_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let spawned = Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let spawned = Command::new("xdg-open").arg(path).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let spawned: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "opening a directory is not supported on this platform",
+    ));
+    spawned.map(|_| ())
 }
 
 /// Wraps a popover that just opened in a short fade while it rises to its resting

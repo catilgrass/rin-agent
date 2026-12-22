@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - Paste clipboard images, copied files and valid file paths directly into the input as attachments
 - Copy attachments under 2 MB into the content-addressed cache, keep larger files at their absolute path, and allow the file tools on attached files
 - Send attached images to providers as multimodal content blocks
+- Organize sessions into folders by naming them `folder/name`, drag sessions between folders, rename by full path, and open the session folder from the sessions sheet
 
 ### Changed
 

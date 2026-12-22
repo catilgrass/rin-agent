@@ -55,43 +55,75 @@ pub fn list_sessions(root: &Path) -> io::Result<Vec<SessionNode>> {
 
 /// Returns a non-existing session file path for `name` under `root`.
 ///
-/// Duplicate names receive a numeric suffix such as `name-2.md`.
+/// `name` may contain `/` folder separators, so `parser/fix` points at
+/// `parser/fix.md` under `root`. The caller creates missing folders when the
+/// session is saved. Duplicate names receive a numeric suffix such as
+/// `name-2.md`.
 ///
 /// # Errors
 ///
-/// Returns an error message when the name is empty or contains path
-/// separators.
+/// Returns an error message when the name is empty or contains an empty, `.`
+/// or `..` component.
 pub fn new_session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let name = validate_session_name(name)?;
-    Ok(unique_session_path(root, &name))
+    let (folders, leaf) = parse_session_name(name)?;
+    let dir = folders_dir(root, &folders);
+    Ok(unique_session_path(&dir, &leaf))
 }
 
-/// Renames a session file to `name` beside the existing file.
+/// Renames or moves a session file to `name`, relative to `root`.
 ///
-/// Duplicate names receive a numeric suffix such as `name-2.md`. Renaming to
-/// the current file stem returns the original path unchanged.
+/// `name` may contain `/` folder separators, so `parser/fix` moves the session
+/// into the `parser` folder and renames it to `fix`. Missing folders are
+/// created. Duplicate names receive a numeric suffix such as `name-2.md`.
+/// Folders left empty by the move are removed. Naming the session after its
+/// current path returns the original path unchanged.
 ///
 /// # Errors
 ///
-/// Returns an error message when the name is invalid, the path has no parent
-/// directory or the rename fails.
-pub fn rename_session(path: &Path, name: &str) -> Result<PathBuf, String> {
-    let name = validate_session_name(name)?;
-    let parent = path
+/// Returns an error message when the name is invalid or the move fails.
+pub fn rename_session(root: &Path, path: &Path, name: &str) -> Result<PathBuf, String> {
+    let (folders, leaf) = parse_session_name(name)?;
+    let dir = folders_dir(root, &folders);
+    move_session_to(root, path, &dir, &leaf)
+}
+
+/// Moves a session file into `dir`, keeping its file name.
+///
+/// Duplicate names receive a numeric suffix such as `name-2.md`. Folders left
+/// empty by the move are removed. Moving a session into its current directory
+/// returns the original path unchanged.
+///
+/// # Errors
+///
+/// Returns an error message when the session has no file name or the move
+/// fails.
+pub fn move_session(root: &Path, path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let Some(leaf) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Err(format!(
+            "Session path `{}` has no file name",
+            path.display()
+        ));
+    };
+    move_session_to(root, path, dir, leaf)
+}
+
+/// Returns the session path shown in the sessions sheet: the path relative to
+/// `root`, without the file extension and with `/` separators.
+///
+/// Returns `None` when `path` is outside `root` or has a component that is not
+/// valid UTF-8.
+#[must_use]
+pub fn session_relative_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let leaf = relative.file_stem()?.to_str()?;
+    let mut parts: Vec<&str> = relative
         .parent()
-        .ok_or_else(|| "Session path has no parent directory".to_string())?;
-    if path.file_stem().and_then(|stem| stem.to_str()) == Some(name.as_str()) {
-        return Ok(path.to_path_buf());
-    }
-    let target = unique_session_path(parent, &name);
-    fs::rename(path, &target).map_err(|error| {
-        format!(
-            "Cannot rename session `{}` to `{}`: {error}",
-            path.display(),
-            target.display()
-        )
-    })?;
-    Ok(target)
+        .into_iter()
+        .flat_map(Path::iter)
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<_>>>()?;
+    parts.push(leaf);
+    Some(parts.join("/"))
 }
 
 /// Deletes a session file, treating a missing file as already deleted.
@@ -110,15 +142,64 @@ pub fn delete_session(path: &Path) -> Result<(), String> {
     }
 }
 
-fn validate_session_name(name: &str) -> Result<String, String> {
+/// Splits a session name such as `parser/fix` into folder names and the leaf
+/// session name.
+fn parse_session_name(name: &str) -> Result<(Vec<String>, String), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Session name is empty".to_string());
     }
-    if name == "." || name == ".." || name.contains(['/', '\\']) {
-        return Err("Session name cannot contain path separators".to_string());
+    let mut parts: Vec<String> = Vec::new();
+    for part in name.split(['/', '\\']) {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("Session path has an empty name".to_string());
+        }
+        if part == "." || part == ".." {
+            return Err("Session path cannot contain `.` or `..`".to_string());
+        }
+        parts.push(part.to_string());
     }
-    Ok(name.to_string())
+    let Some(leaf) = parts.pop() else {
+        return Err("Session name is empty".to_string());
+    };
+    Ok((parts, leaf))
+}
+
+fn folders_dir(root: &Path, folders: &[String]) -> PathBuf {
+    folders
+        .iter()
+        .fold(root.to_path_buf(), |dir, folder| dir.join(folder))
+}
+
+fn move_session_to(root: &Path, path: &Path, dir: &Path, leaf: &str) -> Result<PathBuf, String> {
+    if path.parent() == Some(dir) && path.file_stem().and_then(|stem| stem.to_str()) == Some(leaf) {
+        return Ok(path.to_path_buf());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("Cannot create session folder `{}`: {error}", dir.display()))?;
+    let target = unique_session_path(dir, leaf);
+    fs::rename(path, &target).map_err(|error| {
+        format!(
+            "Cannot move session `{}` to `{}`: {error}",
+            path.display(),
+            target.display()
+        )
+    })?;
+    prune_empty_parents(root, path);
+    Ok(target)
+}
+
+/// Removes folders left empty after a session moved out of them, stopping at
+/// `root` and at the first folder that still holds entries.
+fn prune_empty_parents(root: &Path, path: &Path) {
+    let mut dir = path.parent();
+    while let Some(parent) = dir {
+        if parent == root || !parent.starts_with(root) || fs::remove_dir(parent).is_err() {
+            break;
+        }
+        dir = parent.parent();
+    }
 }
 
 fn unique_session_path(root: &Path, name: &str) -> PathBuf {
@@ -175,9 +256,12 @@ fn is_session_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionNode, delete_session, list_sessions, new_session_path, rename_session};
+    use super::{
+        SessionNode, delete_session, list_sessions, move_session, new_session_path, rename_session,
+        session_relative_path,
+    };
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
     #[test]
@@ -224,8 +308,14 @@ mod tests {
             new_session_path(root.path(), "fix-parser").expect("builds unique path"),
             root.path().join("fix-parser-2.md")
         );
+        assert_eq!(
+            new_session_path(root.path(), "parser/fix").expect("builds nested path"),
+            root.path().join("parser").join("fix.md")
+        );
         assert!(new_session_path(root.path(), "  ").is_err());
-        assert!(new_session_path(root.path(), "a/b").is_err());
+        assert!(new_session_path(root.path(), "a//b").is_err());
+        assert!(new_session_path(root.path(), "/b").is_err());
+        assert!(new_session_path(root.path(), "a/..").is_err());
         assert!(new_session_path(root.path(), "..").is_err());
         assert_eq!(
             new_session_path(&PathBuf::from("root"), "name").expect("builds relative root path"),
@@ -241,10 +331,10 @@ mod tests {
         fs::write(root.path().join("taken.md"), "taken").expect("writes taken session");
 
         assert_eq!(
-            rename_session(&first, "untitled").expect("keeps the same name"),
+            rename_session(root.path(), &first, "untitled").expect("keeps the same name"),
             first
         );
-        let renamed = rename_session(&first, "fix-parser").expect("renames");
+        let renamed = rename_session(root.path(), &first, "fix-parser").expect("renames");
         assert_eq!(renamed, root.path().join("fix-parser.md"));
         assert!(!first.exists());
         assert_eq!(
@@ -253,13 +343,70 @@ mod tests {
         );
 
         fs::write(&first, "second").expect("writes second session");
-        let suffixed = rename_session(&first, "taken").expect("renames with suffix");
+        let suffixed = rename_session(root.path(), &first, "taken").expect("renames with suffix");
         assert_eq!(suffixed, root.path().join("taken-2.md"));
-        assert!(rename_session(&suffixed, "  ").is_err());
-        assert!(rename_session(&suffixed, "a/b").is_err());
+        assert!(rename_session(root.path(), &suffixed, "  ").is_err());
+        assert!(rename_session(root.path(), &suffixed, "a/../b").is_err());
 
         delete_session(&suffixed).expect("deletes");
         assert!(!suffixed.exists());
         delete_session(&suffixed).expect("ignores a missing file");
+    }
+
+    #[test]
+    fn moves_sessions_with_rename_and_prunes_empty_folders() {
+        let root = tempdir().expect("temp dir");
+        let folder = root.path().join("parser");
+        fs::create_dir_all(&folder).expect("creates folder");
+        let session = folder.join("fix.md");
+        fs::write(&session, "body").expect("writes session");
+
+        let moved =
+            rename_session(root.path(), &session, "notes/fix").expect("moves into new folder");
+        assert_eq!(moved, root.path().join("notes").join("fix.md"));
+        assert!(!folder.exists());
+        assert_eq!(fs::read_to_string(&moved).expect("reads moved"), "body");
+
+        let moved = rename_session(root.path(), &moved, "fix").expect("moves back to root");
+        assert_eq!(moved, root.path().join("fix.md"));
+        assert!(!root.path().join("notes").exists());
+    }
+
+    #[test]
+    fn moves_sessions_into_folders_and_suffixes_duplicates() {
+        let root = tempdir().expect("temp dir");
+        let dir = root.path().join("parser");
+        fs::create_dir_all(&dir).expect("creates folder");
+        fs::write(dir.join("fix.md"), "existing").expect("writes existing");
+        let session = root.path().join("fix.md");
+        fs::write(&session, "incoming").expect("writes session");
+
+        let moved = move_session(root.path(), &session, &dir).expect("moves into folder");
+        assert_eq!(moved, dir.join("fix-2.md"));
+        assert!(!session.exists());
+        assert_eq!(
+            move_session(root.path(), &moved, &dir).expect("keeps the same folder"),
+            moved
+        );
+    }
+
+    #[test]
+    fn shows_session_paths_relative_to_the_root() {
+        let root = tempdir().expect("temp dir");
+        assert_eq!(
+            session_relative_path(root.path(), &root.path().join("alpha.md")),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            session_relative_path(root.path(), &root.path().join("parser").join("fix.md")),
+            Some("parser/fix".to_string())
+        );
+        assert_eq!(
+            session_relative_path(
+                root.path(),
+                Path::new("elsewhere").join("other.md").as_path()
+            ),
+            None
+        );
     }
 }

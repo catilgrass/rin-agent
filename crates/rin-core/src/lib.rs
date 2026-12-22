@@ -58,7 +58,7 @@ pub use request::{
 };
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, delete_session, list_sessions,
-    new_session_path, rename_session,
+    move_session, new_session_path, rename_session, session_relative_path,
 };
 pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
