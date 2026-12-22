@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - Add model and thinking effort dropdowns below the input, inline after the Assistant label with a settings button
 - Add a model settings page with built-in domestic and international providers, fetching models from provider endpoints
 - Add image and file attachments to user messages through the input picker and external file drops
+- Paste clipboard images, copied files and valid file paths directly into the input as attachments
 - Copy attachments under 2 MB into the content-addressed cache, keep larger files at their absolute path, and allow the file tools on attached files
 - Send attached images to providers as multimodal content blocks
 

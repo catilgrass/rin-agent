@@ -4951,6 +4951,7 @@ name = "rin-core"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "image",
  "postcard",
  "reqwest",
  "serde",

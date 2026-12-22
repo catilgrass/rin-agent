@@ -6,6 +6,7 @@ authors.workspace = true
 
 [dependencies]
 getrandom = { workspace = true }
+image = { workspace = true }
 postcard = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

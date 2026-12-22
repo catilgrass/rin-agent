@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
-    CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity, ExternalPaths, FocusHandle,
-    Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, PathPromptOptions,
-    Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, ClipboardEntry,
+    ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity,
+    ExternalPaths, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _,
+    PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Subscription, Svg,
     Window, WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px,
     relative, rgb, svg,
@@ -37,11 +37,11 @@ use rin_core::{
     Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply, DeltaKind, Element,
     ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
     SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle,
-    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, build_chat_messages, build_opening,
-    build_project_opening, delete_session, home_dir, is_ssh_directory, list_sessions, list_skills,
-    load_pinned_directories, new_session_path, rename_session, save_pinned_directories,
-    save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup, take_lead, tool_result_body,
-    write_message,
+    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages,
+    build_opening, build_project_opening, delete_session, home_dir, is_ssh_directory,
+    list_sessions, list_skills, load_pinned_directories, new_session_path, rename_session,
+    save_pinned_directories, save_ui_state, sessions_dir, should_auto_send, strip_dsml_markup,
+    take_lead, tool_result_body, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -2402,23 +2402,75 @@ impl RinView {
         .detach();
     }
 
+    fn paste_clipboard(&mut self, item: &ClipboardItem, cx: &mut Context<'_, Self>) -> bool {
+        let mut paths = Vec::new();
+        let mut images = Vec::new();
+        let mut texts = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(external) => {
+                    paths.extend(external.paths().iter().cloned());
+                }
+                ClipboardEntry::Image(image) => images.push(image),
+                ClipboardEntry::String(text) => texts.push(text.text()),
+            }
+        }
+        if !paths.is_empty() {
+            self.attach_paths(&paths, cx);
+            return true;
+        }
+        if !images.is_empty() {
+            let mut changed = false;
+            for image in images {
+                match attach_image_bytes(image.bytes()) {
+                    Ok(attachment) => {
+                        if self.push_pending_attachment(attachment) {
+                            changed = true;
+                        }
+                    }
+                    Err(error) => self.show_error(error, cx),
+                }
+            }
+            self.finish_pending_attachment_change(changed, cx);
+            return true;
+        }
+        for text in texts {
+            if let Some(paths) = clipboard_paths(text) {
+                self.attach_paths(&paths, cx);
+                return true;
+            }
+        }
+        false
+    }
+
     fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<'_, Self>) {
         let mut changed = false;
         for path in paths {
             match attach_file(path) {
                 Ok(attachment) => {
-                    if !self
-                        .pending_attachments
-                        .iter()
-                        .any(|existing| existing.path == attachment.path)
-                    {
-                        self.pending_attachments.push(attachment);
+                    if self.push_pending_attachment(attachment) {
                         changed = true;
                     }
                 }
                 Err(error) => self.show_error(error, cx),
             }
         }
+        self.finish_pending_attachment_change(changed, cx);
+    }
+
+    fn push_pending_attachment(&mut self, attachment: Attachment) -> bool {
+        if self
+            .pending_attachments
+            .iter()
+            .any(|existing| existing.path == attachment.path)
+        {
+            return false;
+        }
+        self.pending_attachments.push(attachment);
+        true
+    }
+
+    fn finish_pending_attachment_change(&self, changed: bool, cx: &mut Context<'_, Self>) {
         if changed {
             self.refresh_tail_item(CONTEXT_INPUT_ITEM);
             if self.stick {
@@ -5477,6 +5529,7 @@ impl RinView {
         let mono = theme::mono(cx);
         // The editor pads its text by 4px on each side at XSmall; negative margins cancel
         // that so the text starts and wraps exactly where a User element body does.
+        let view = cx.entity().downgrade();
         let field = Textarea::new(&self.input)
             .xsmall()
             .appearance(false)
@@ -5489,6 +5542,10 @@ impl RinView {
             .text_size(s.px(13.))
             .line_height(relative(std::f32::consts::GOLDEN_RATIO))
             .text_color(rgb(theme::FG))
+            .on_paste(move |item, _window, cx| {
+                view.update(cx, |view, cx| view.paste_clipboard(item, cx))
+                    .unwrap_or(false)
+            })
             .token(move |context, _window, cx| token_chip(context, cx, s));
         let header = div()
             .flex()
@@ -8779,6 +8836,85 @@ fn view_id(prefix: &'static str, index: usize, slot: usize) -> SharedString {
     SharedString::from(format!("{prefix}-{index}-{slot}"))
 }
 
+fn clipboard_paths(text: &str) -> Option<Vec<PathBuf>> {
+    let mut tokens = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim();
+        while !rest.is_empty() {
+            let quote = rest.chars().next().filter(|ch| matches!(ch, '"' | '\''));
+            if let Some(quote) = quote {
+                let after = rest.get(quote.len_utf8()..)?;
+                let end = after.find(quote)?;
+                let token = after.get(..end)?;
+                if token.is_empty() {
+                    return None;
+                }
+                tokens.push(token.to_string());
+                rest = after.get(end + quote.len_utf8()..)?.trim_start();
+            } else {
+                tokens.push(rest.to_string());
+                rest = "";
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let path = clipboard_path(&token)?;
+        paths.push(path);
+    }
+    Some(paths)
+}
+
+fn clipboard_path(token: &str) -> Option<PathBuf> {
+    let raw = token.strip_prefix("file://").map_or_else(
+        || token.to_string(),
+        |uri| file_uri_path(uri.strip_prefix("localhost").unwrap_or(uri)),
+    );
+    let path = PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+fn file_uri_path(uri: &str) -> String {
+    let decoded = percent_decode(uri);
+    #[cfg(windows)]
+    if let Some(rest) = decoded.strip_prefix('/') {
+        return rest.to_string();
+    }
+    decoded
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let high = bytes.get(index + 1).copied().and_then(hex_digit);
+            let low = bytes.get(index + 2).copied().and_then(hex_digit);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn compact_transcript(session: &Session) -> String {
     let mut transcript = String::new();
     for element in &session.elements {
@@ -9101,8 +9237,8 @@ fn animate_popover(
 mod tests {
     use super::{
         FoldState, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title,
-        compact_transcript, default_fold, drag_text_width, near_handle, pinned_title_index,
-        slash_candidates, startup_session_path, zoom_after,
+        clipboard_paths, compact_transcript, default_fold, drag_text_width, near_handle,
+        pinned_title_index, slash_candidates, startup_session_path, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
@@ -9317,6 +9453,42 @@ mod tests {
         assert!((zoom_after(2.9, 4.) - ZOOM_MAX).abs() < 1e-6);
         assert!((zoom_after(0.52, -4.) - ZOOM_MIN).abs() < 1e-6);
         assert!((zoom_after(1., 4.) - zoom_after(1., 1.)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reads_clipboard_path_text() {
+        let root = tempdir().expect("temp dir");
+        let first = root.path().join("shot one.png");
+        let second = root.path().join("notes.txt");
+        fs::write(&first, "png").expect("writes first");
+        fs::write(&second, "notes").expect("writes second");
+        let first_text = first.display().to_string();
+        let second_text = second.display().to_string();
+
+        assert_eq!(clipboard_paths(&first_text), Some(vec![first.clone()]));
+        assert_eq!(
+            clipboard_paths(&format!("\"{first_text}\"")),
+            Some(vec![first.clone()])
+        );
+        assert_eq!(
+            clipboard_paths(&format!("\"{first_text}\" \"{second_text}\"")),
+            Some(vec![first.clone(), second.clone()])
+        );
+        assert_eq!(
+            clipboard_paths(&format!("{first_text}\n{second_text}")),
+            Some(vec![first, second])
+        );
+
+        let uri_path = first_text.replace('\\', "/");
+        #[cfg(windows)]
+        let uri = format!("file:///{uri_path}");
+        #[cfg(not(windows))]
+        let uri = format!("file://{uri_path}");
+        assert!(clipboard_paths(&uri).is_some());
+
+        assert_eq!(clipboard_paths("not a path"), None);
+        assert_eq!(clipboard_paths("relative/file.txt"), None);
+        assert_eq!(clipboard_paths(&root.path().display().to_string()), None);
     }
 
     #[test]

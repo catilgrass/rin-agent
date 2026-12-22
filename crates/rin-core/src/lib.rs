@@ -23,7 +23,8 @@ pub mod ui_state;
 pub mod window;
 
 pub use attachments::{
-    ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, attach_file, image_media_type,
+    ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, attach_file, attach_image_bytes,
+    image_media_type,
 };
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::{

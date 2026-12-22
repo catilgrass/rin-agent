@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,21 @@ pub fn attach_file(source: &Path) -> Result<Attachment, String> {
     attach_file_in(source, crate::paths::cas_dir().as_deref())
 }
 
+/// Captures encoded image bytes, such as a clipboard image, as an image attachment.
+///
+/// PNG, JPEG, GIF and WebP bytes are stored as is. Other decodable image formats,
+/// including the BMP that Windows clipboard bitmaps arrive as, are re-encoded as
+/// PNG so vision providers accept them. Clipboard images always live in the CAS
+/// because they have no source path to reference.
+///
+/// # Errors
+///
+/// Returns an error message when the bytes are not a supported image or the CAS
+/// copy cannot be written.
+pub fn attach_image_bytes(bytes: &[u8]) -> Result<Attachment, String> {
+    attach_image_bytes_in(bytes, crate::paths::cas_dir().as_deref())
+}
+
 /// Returns the media type of an image path by extension, when recognized.
 #[must_use]
 pub fn image_media_type(path: &Path) -> Option<&'static str> {
@@ -101,20 +117,72 @@ fn attach_file_in(source: &Path, cas: Option<&Path>) -> Result<Attachment, Strin
     })
 }
 
+fn attach_image_bytes_in(bytes: &[u8], cas: Option<&Path>) -> Result<Attachment, String> {
+    let (bytes, extension, media_type) = normalize_image_bytes(bytes)?;
+    let cas = cas.ok_or_else(|| "Cannot locate the attachment cache directory.".to_string())?;
+    let (digest, path) = store_bytes_in_cas(&bytes, extension, cas)?;
+    let short = digest.get(..8).unwrap_or(&digest);
+    Ok(Attachment {
+        kind: AttachmentKind::Image,
+        name: format!("clipboard-{short}.{extension}"),
+        path,
+        media_type: Some(media_type.to_string()),
+    })
+}
+
+fn normalize_image_bytes(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, &'static str), String> {
+    let format = image::guess_format(bytes)
+        .map_err(|_| "Unsupported clipboard image format.".to_string())?;
+    match format {
+        image::ImageFormat::Png => Ok((bytes.to_vec(), "png", "image/png")),
+        image::ImageFormat::Jpeg => Ok((bytes.to_vec(), "jpg", "image/jpeg")),
+        image::ImageFormat::Gif => Ok((bytes.to_vec(), "gif", "image/gif")),
+        image::ImageFormat::WebP => Ok((bytes.to_vec(), "webp", "image/webp")),
+        other => {
+            let decoded = image::load_from_memory_with_format(bytes, other)
+                .map_err(|error| format!("Cannot decode clipboard image: {error}"))?;
+            let mut png = Vec::new();
+            decoded
+                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|error| format!("Cannot encode clipboard image: {error}"))?;
+            Ok((png, "png", "image/png"))
+        }
+    }
+}
+
 fn store_in_cas(source: &Path, cas: &Path) -> Result<String, String> {
     let bytes =
         fs::read(source).map_err(|error| format!("Cannot read `{}`: {error}", source.display()))?;
-    let digest = hex_digest(&bytes);
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let (_, path) = store_bytes_in_cas(&bytes, extension, cas)?;
+    Ok(path)
+}
+
+fn store_bytes_in_cas(
+    bytes: &[u8],
+    extension: &str,
+    cas: &Path,
+) -> Result<(String, String), String> {
+    let digest = hex_digest(bytes);
     let prefix = digest.get(..2).unwrap_or(&digest);
     let directory: PathBuf = cas.join(prefix);
     fs::create_dir_all(&directory)
         .map_err(|error| format!("Cannot create `{}`: {error}", directory.display()))?;
-    let target = directory.join(format!("{digest}{}", cas_extension(source)));
+    let extension = sanitize_extension(extension);
+    let suffix = if extension.is_empty() {
+        String::new()
+    } else {
+        format!(".{extension}")
+    };
+    let target = directory.join(format!("{digest}{suffix}"));
     if !target.exists() {
-        fs::write(&target, &bytes)
+        fs::write(&target, bytes)
             .map_err(|error| format!("Cannot write `{}`: {error}", target.display()))?;
     }
-    Ok(plain_path(&target))
+    Ok((digest, plain_path(&target)))
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -128,21 +196,13 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-fn cas_extension(source: &Path) -> String {
-    let Some(extension) = source.extension().and_then(|value| value.to_str()) else {
-        return String::new();
-    };
-    let extension: String = extension
+fn sanitize_extension(extension: &str) -> String {
+    extension
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(16)
         .collect::<String>()
-        .to_ascii_lowercase();
-    if extension.is_empty() {
-        String::new()
-    } else {
-        format!(".{extension}")
-    }
+        .to_ascii_lowercase()
 }
 
 fn plain_path(path: &Path) -> String {
@@ -156,9 +216,11 @@ fn plain_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ATTACHMENT_CAS_LIMIT, AttachmentKind, attach_file_in, image_media_type, plain_path,
+        ATTACHMENT_CAS_LIMIT, AttachmentKind, attach_file_in, attach_image_bytes_in,
+        image_media_type, plain_path,
     };
     use std::fs;
+    use std::io::Cursor;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -207,6 +269,38 @@ mod tests {
         let canonical = fs::canonicalize(&source).expect("resolves source");
         assert_eq!(attachment.path, plain_path(&canonical));
         assert!(!Path::new(&attachment.path).starts_with(&cas));
+    }
+
+    #[test]
+    fn stores_clipboard_images_and_converts_bmps_to_png() {
+        let root = tempdir().expect("temp dir");
+        let cas = root.path().join("cas");
+        let png = b"\x89PNG\r\n\x1a\n";
+        let image = attach_image_bytes_in(png, Some(&cas)).expect("stores png");
+        assert_eq!(image.kind, AttachmentKind::Image);
+        assert_eq!(image.media_type.as_deref(), Some("image/png"));
+        assert!(image.name.starts_with("clipboard-"));
+        assert!(Path::new(&image.path).starts_with(&cas));
+        assert_eq!(fs::read(&image.path).expect("reads cas"), png);
+
+        let rgb = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]));
+        let mut bmp = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .expect("encodes bmp");
+        let converted = attach_image_bytes_in(&bmp, Some(&cas)).expect("converts bmp");
+        assert_eq!(converted.media_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            image::guess_format(&fs::read(&converted.path).expect("reads cas"))
+                .expect("png format"),
+            image::ImageFormat::Png
+        );
+
+        assert!(
+            attach_image_bytes_in(b"not an image", Some(&cas))
+                .expect_err("rejects other bytes")
+                .contains("Unsupported")
+        );
     }
 
     #[test]
