@@ -45,3 +45,4 @@ All notable changes to this project will be documented in this file.
 - Preserve request prefixes so provider context caching can hit
 - Keep a half-folded element preview at a fixed three-line height once it fills, so streaming thinking text no longer resizes the row on every delta
 - Keep metadata comments on one line when rendering sessions, read wrapped metadata comments, and repair them in place on load without touching element bodies
+- Treat comment-shaped lines inside thinking, reply and other element bodies as content, escape them when rendering sessions, and repair legacy sessions that contain them on load

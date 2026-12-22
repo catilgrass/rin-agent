@@ -285,25 +285,12 @@ pub enum DocumentError {
         kind: String,
     },
     /// An element marker carries a round number that is not a `u32`.
+    /// A round marker carries text that is not a number.
     InvalidRound {
         /// One-based line number.
         line: usize,
         /// Round text from the marker.
         value: String,
-    },
-    /// An attachment comment inside an element is malformed.
-    InvalidAttachment {
-        /// One-based line number.
-        line: usize,
-        /// Line content.
-        text: String,
-    },
-    /// A file fingerprint comment inside an element is malformed.
-    InvalidFile {
-        /// One-based line number.
-        line: usize,
-        /// Line content.
-        text: String,
     },
 }
 
@@ -332,12 +319,6 @@ impl fmt::Display for DocumentError {
             }
             Self::InvalidRound { line, value } => {
                 write!(formatter, "line {line}: invalid round number `{value}`")
-            }
-            Self::InvalidAttachment { line, text } => {
-                write!(formatter, "line {line}: invalid attachment: {text}")
-            }
-            Self::InvalidFile { line, text } => {
-                write!(formatter, "line {line}: invalid file fingerprint: {text}")
             }
         }
     }
@@ -469,8 +450,7 @@ impl Session {
         }
 
         let mut elements = Vec::new();
-        let mut current: Option<CurrentElement> = None;
-        let mut body: Vec<&str> = Vec::new();
+        let mut current: Option<CurrentElement<'_>> = None;
 
         let mut offset = cursor;
         while offset < lines.len() {
@@ -478,20 +458,19 @@ impl Session {
             let line_number = offset + 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
-                if current.is_some() {
-                    body.push(line);
+                if let Some(element) = current.as_mut() {
+                    element.lines.push(line);
                 }
                 offset += 1;
                 continue;
             }
             if trimmed.starts_with(MARKER_PREFIX) {
-                flush_element(&mut current, &mut body, &mut elements);
+                flush_element(&mut current, &mut elements, &mut repaired);
                 let (kind, round) = parse_marker(trimmed, line_number)?;
                 current = Some(CurrentElement {
                     kind,
                     round,
-                    attachments: Vec::new(),
-                    file: None,
+                    lines: Vec::new(),
                 });
                 offset += 1;
                 continue;
@@ -502,20 +481,10 @@ impl Session {
                     text: trimmed.to_string(),
                 });
             };
-            if let Some(parsed) = parse_meta_comment(&lines, offset, trimmed) {
-                let (comment, next, wrapped) = parsed?;
-                match comment {
-                    MetaComment::Attachment(attachment) => element.attachments.push(attachment),
-                    MetaComment::File(stamp) => element.file = Some(stamp),
-                }
-                repaired |= wrapped;
-                offset = next;
-                continue;
-            }
-            body.push(line);
+            element.lines.push(line);
             offset += 1;
         }
-        flush_element(&mut current, &mut body, &mut elements);
+        flush_element(&mut current, &mut elements, &mut repaired);
 
         Ok((
             Self {
@@ -567,8 +536,10 @@ impl Session {
             let body = element.body.trim_matches('\n');
             if !body.is_empty() {
                 out.push('\n');
-                out.push_str(body);
-                out.push('\n');
+                for line in body.split('\n') {
+                    out.push_str(&escape_body_line(line));
+                    out.push('\n');
+                }
             }
             for attachment in &element.attachments {
                 // UNWRAP: Attachment holds only strings and a fieldless enum, which JSON serializes without error.
@@ -617,26 +588,62 @@ impl Session {
     }
 }
 
-struct CurrentElement {
+struct CurrentElement<'a> {
     kind: ElementKind,
     round: Option<u32>,
-    attachments: Vec<Attachment>,
-    file: Option<FileStamp>,
+    lines: Vec<&'a str>,
 }
 
+/// Appends one finished element from its raw lines.
+///
+/// Trailing metadata comments are peeled off the end; any comment-shaped line
+/// that does not parse as metadata, and every comment-shaped line inside the
+/// body, stays in the body as content.
 fn flush_element(
-    current: &mut Option<CurrentElement>,
-    body: &mut Vec<&str>,
+    current: &mut Option<CurrentElement<'_>>,
     elements: &mut Vec<Element>,
+    repaired: &mut bool,
 ) {
-    if let Some(element) = current.take() {
-        let file = element.file;
-        let mut built = Element::new(element.kind, element.round, trim_body(body))
-            .with_attachments(element.attachments);
-        built.file = file;
-        elements.push(built);
+    let Some(element) = current.take() else {
+        return;
+    };
+    let raw = element.lines;
+    let mut body_end = raw.len();
+    let mut attachments: Vec<Attachment> = Vec::new();
+    let mut file: Option<FileStamp> = None;
+    loop {
+        let mut end = body_end;
+        while end > 0 && raw[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        if end == 0 {
+            body_end = 0;
+            break;
+        }
+        let Some((comment, start, wrapped)) = peel_meta_comment(&raw, end) else {
+            body_end = end;
+            break;
+        };
+        match comment {
+            TrailingComment::Attachment(attachment) => attachments.push(attachment),
+            TrailingComment::File(stamp) => file = Some(stamp),
+        }
+        *repaired |= wrapped;
+        body_end = start;
     }
-    body.clear();
+    attachments.reverse();
+    let mut body_lines: Vec<String> = Vec::with_capacity(body_end);
+    for line in &raw[..body_end] {
+        let restored = unescape_body_line(line);
+        if escape_body_line(&restored).as_str() != *line {
+            *repaired = true;
+        }
+        body_lines.push(restored);
+    }
+    let mut built = Element::new(element.kind, element.round, trim_body(&body_lines))
+        .with_attachments(attachments);
+    built.file = file;
+    elements.push(built);
 }
 
 /// Appends one metadata comment line, flattening any line break in the
@@ -703,57 +710,79 @@ fn parse_comment_json<T: DeserializeOwned>(inner: &str) -> Option<T> {
     serde_json::from_str(&joined).ok()
 }
 
-/// One metadata comment read from an element body.
-enum MetaComment {
+/// One metadata comment peeled from the trailing lines of an element.
+enum TrailingComment {
     Attachment(Attachment),
     File(FileStamp),
 }
 
-/// Parses a metadata comment starting at `offset` when `trimmed` opens one.
+/// Peels the metadata comment that closes at `end` off the trailing element
+/// lines `raw`.
 ///
-/// Returns the comment, the index after it and whether it spanned lines.
-fn parse_meta_comment(
-    lines: &[&str],
-    offset: usize,
-    trimmed: &str,
-) -> Option<Result<(MetaComment, usize, bool), DocumentError>> {
-    let line_number = offset + 1;
-    let (is_file, prefix) = if trimmed.starts_with(ATTACHMENT_PREFIX) {
-        (false, ATTACHMENT_PREFIX)
-    } else if trimmed.starts_with(FILE_PREFIX) {
-        (true, FILE_PREFIX)
-    } else {
-        return None;
-    };
-    let invalid = if is_file {
-        DocumentError::InvalidFile {
-            line: line_number,
-            text: trimmed.to_string(),
-        }
-    } else {
-        DocumentError::InvalidAttachment {
-            line: line_number,
-            text: trimmed.to_string(),
-        }
-    };
-    let Some((inner, next)) = read_meta_comment(lines, offset, prefix) else {
-        return Some(Err(invalid));
-    };
-    let wrapped = next > offset + 1;
-    if is_file {
-        let Some(stamp) = parse_comment_json::<FileStamp>(&inner) else {
-            return Some(Err(invalid));
+/// Only a comment that parses as the JSON of its kind counts as metadata; a
+/// comment-shaped body line stays in the body instead of failing the load.
+fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize, bool)> {
+    let first = end.saturating_sub(MAX_COMMENT_LINES);
+    for start in (first..end).rev() {
+        let trimmed = raw[start].trim();
+        let (is_file, prefix) = if trimmed.starts_with(ATTACHMENT_PREFIX) {
+            (false, ATTACHMENT_PREFIX)
+        } else if trimmed.starts_with(FILE_PREFIX) {
+            (true, FILE_PREFIX)
+        } else {
+            continue;
         };
-        Some(Ok((MetaComment::File(stamp), next, wrapped)))
-    } else {
-        let Some(attachment) = parse_comment_json::<Attachment>(&inner) else {
-            return Some(Err(invalid));
+        let (inner, next) = read_meta_comment(raw, start, prefix)?;
+        if next != end {
+            return None;
+        }
+        let wrapped = next > start + 1;
+        let comment = if is_file {
+            TrailingComment::File(parse_comment_json::<FileStamp>(&inner)?)
+        } else {
+            TrailingComment::Attachment(parse_comment_json::<Attachment>(&inner)?)
         };
-        Some(Ok((MetaComment::Attachment(attachment), next, wrapped)))
+        return Some((comment, start, wrapped));
+    }
+    None
+}
+
+/// Prefixes a metadata comment line can start with.
+const META_PREFIXES: [&str; 2] = [ATTACHMENT_PREFIX, FILE_PREFIX];
+
+fn starts_meta(text: &str) -> bool {
+    META_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Escapes a body line that would otherwise look like a metadata comment.
+///
+/// One backslash is added in front of the line's leading backslashes and
+/// removed again on parse, so the body round trips byte for byte.
+fn escape_body_line(line: &str) -> String {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    if starts_meta(rest.trim_start_matches('\\')) {
+        format!("{}\\{rest}", &line[..indent])
+    } else {
+        line.to_string()
     }
 }
 
-fn trim_body(lines: &[&str]) -> String {
+/// Restores a body line escaped by [`escape_body_line`].
+fn unescape_body_line(line: &str) -> String {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    let Some(after) = rest.strip_prefix('\\') else {
+        return line.to_string();
+    };
+    if starts_meta(after.trim_start_matches('\\')) {
+        format!("{}{after}", &line[..indent])
+    } else {
+        line.to_string()
+    }
+}
+
+fn trim_body(lines: &[String]) -> String {
     let first = lines
         .iter()
         .position(|line| !line.trim().is_empty())
@@ -941,10 +970,14 @@ First one.
     }
 
     #[test]
-    fn rejects_malformed_attachment_comments() {
+    fn keeps_unparseable_comment_like_lines_in_the_body() {
         let text = "<!-- rin:user 1 -->\n\nHi\n\n<!-- rin-attachment not-json -->\n";
-        let error = Session::parse(text).expect_err("rejects");
-        assert!(matches!(error, DocumentError::InvalidAttachment { .. }));
+        let session = Session::parse(text).expect("parses");
+        assert_eq!(session.elements[0].attachments.len(), 0);
+        assert_eq!(
+            session.elements[0].body,
+            "Hi\n\n<!-- rin-attachment not-json -->"
+        );
     }
 
     #[test]
@@ -1063,10 +1096,14 @@ read
     }
 
     #[test]
-    fn rejects_unclosed_metadata_comments() {
+    fn keeps_unclosed_comment_like_lines_in_the_body() {
         let text = "<!-- rin:tool_result 1 -->\n\nread\n\n<!-- rin-file {\"path\":\"a\"}\n\nmore\n";
-        let error = Session::parse(text).expect_err("rejects");
-        assert!(matches!(error, DocumentError::InvalidFile { line: 5, .. }));
+        let session = Session::parse(text).expect("parses");
+        assert!(session.elements[0].file.is_none());
+        assert_eq!(
+            session.elements[0].body,
+            "read\n\n<!-- rin-file {\"path\":\"a\"}\n\nmore"
+        );
     }
 
     #[test]
@@ -1095,10 +1132,61 @@ read
     }
 
     #[test]
-    fn rejects_malformed_file_comments() {
+    fn keeps_malformed_file_comments_in_the_body() {
         let text = "<!-- rin:tool_result 1 -->\n\nread\n\n<!-- rin-file not-json -->\n";
-        let error = Session::parse(text).expect_err("rejects");
-        assert!(matches!(error, DocumentError::InvalidFile { .. }));
+        let session = Session::parse(text).expect("parses");
+        assert!(session.elements[0].file.is_none());
+        assert_eq!(
+            session.elements[0].body,
+            "read\n\n<!-- rin-file not-json -->"
+        );
+        let reparsed = Session::parse(&session.render()).expect("round trips");
+        assert_eq!(reparsed, session);
+    }
+
+    #[test]
+    fn keeps_comment_like_lines_in_thinking_and_reply_bodies() {
+        let body = "thinking\n<!-- rin-file {\"path\":\"a.txt\",\"hash\":\"b\"} -->\nmore";
+        let legacy = format!("<!-- rin:thinking 1 -->\n\n{body}\n");
+        let parsed = Session::parse(&legacy).expect("parses");
+        assert!(parsed.elements[0].file.is_none());
+        assert_eq!(parsed.elements[0].body, body);
+
+        let reply = "<!-- rin-file {...} -->";
+        let session = Session {
+            elements: vec![
+                Element::new(ElementKind::Thinking, Some(1), body).with_file(FileStamp {
+                    path: "D:\\real.txt".to_string(),
+                    hash: "real".to_string(),
+                }),
+                Element::new(ElementKind::Assistant, Some(1), reply),
+            ],
+            ..Session::default()
+        };
+        let rendered = session.render();
+        assert!(rendered.contains("\\<!-- rin-file {...} -->"));
+        let reparsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(reparsed, session);
+        assert_eq!(reparsed.elements[0].body, body);
+        assert_eq!(reparsed.elements[1].body, reply);
+        assert!(reparsed.elements[1].file.is_none());
+    }
+
+    #[test]
+    fn escapes_comment_like_body_lines_when_loading_a_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.md");
+        let legacy = "<!-- rin:thinking 1 -->\n\nfirst\n<!-- rin-file {...} -->\nlast\n";
+        std::fs::write(&path, legacy).expect("writes session");
+        let session = Session::load(&path).expect("loads");
+        assert_eq!(
+            session.elements[0].body,
+            "first\n<!-- rin-file {...} -->\nlast"
+        );
+        let text = std::fs::read_to_string(&path).expect("reads repaired");
+        assert!(text.contains("\\<!-- rin-file {...} -->"));
+        let reparsed = Session::parse(&text).expect("parses repaired");
+        assert_eq!(reparsed, session);
     }
 
     #[test]
