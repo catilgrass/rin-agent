@@ -5478,7 +5478,7 @@ impl RinView {
             .gap(s.px(5.))
             .w_full()
             .child(
-                icons::caret_down()
+                icons::caret_right()
                     .size(s.px(9.))
                     .text_color(tone(theme::FG, 0.45)),
             )
@@ -5544,15 +5544,18 @@ impl RinView {
             || provider_icon("custom"),
             |entry| provider_icon(entry.icon),
         );
+        let open = self.model_picker.is_open();
         let pick = div()
             .id("model-pick")
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(4.))
-            .px(s.px(3.))
+            .px(s.px(5.))
             .py(s.px(1.))
-            .rounded(s.px(3.))
+            .rounded(s.px(4.))
+            .border_1()
+            .border_color(rgb(if open { theme::LINE_FOCUS } else { theme::LINE }))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::BG_HOVER)))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -5563,9 +5566,15 @@ impl RinView {
             .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.65)))
             .child(
                 div()
-                    .text_size(s.px(12.))
+                    .text_size(s.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::FG_STRONG))
-                    .child(format!("({model_label})")),
+                    .child(model_label),
+            )
+            .child(
+                icons::caret_down()
+                    .size(s.px(9.))
+                    .text_color(tone(theme::FG, 0.5)),
             );
         let gear = with_tooltip(
             Self::small_icon_button(
@@ -5585,23 +5594,10 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(4.))
-                    .child(
-                        div()
-                            .text_size(s.px(11.5))
-                            .text_color(tone(theme::FG, 0.55))
-                            .child("Model:"),
-                    )
-                    .child(pick)
-                    .child(gear),
-            )
+            .gap(s.px(6.))
+            .child(pick)
             .child(self.render_assistant_think_select(s, cx))
+            .child(gear)
             .into_any_element()
     }
 
@@ -5640,22 +5636,9 @@ impl RinView {
             );
         let menu = open.then(|| self.render_effort_menu(s, cx));
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(s.px(4.))
-            .child(
-                div()
-                    .text_size(s.px(11.5))
-                    .text_color(tone(theme::FG, 0.55))
-                    .child("Think:"),
-            )
-            .child(
-                div()
-                    .relative()
-                    .child(choose)
-                    .when_some(menu, gpui::ParentElement::child),
-            )
+            .relative()
+            .child(choose)
+            .when_some(menu, gpui::ParentElement::child)
             .into_any_element()
     }
 

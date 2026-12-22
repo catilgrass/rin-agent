@@ -12,7 +12,7 @@ All notable changes to this project will be documented in this file.
 - Add slash commands for keep, skills and compact to the input
 - Add draggable side handles to resize the centered text column, shown near the pointer
 - Fade the slash menu, popovers and sessions sheet in when they open
-- Add model and thinking effort settings below the input, with thinking effort in a dropdown next to the model
+- Add model and thinking effort settings below the input, as dropdowns with a settings button on one row
 - Add a model settings page with built-in domestic and international providers, fetching models from provider endpoints
 
 ### Changed
