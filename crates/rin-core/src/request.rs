@@ -1,5 +1,6 @@
 //! Provider-neutral chat request messages built from session elements.
 
+use crate::ansi::strip_ansi;
 use crate::attachments::Attachment;
 use crate::document::{Element, ElementKind, Session, truncate_tool_result};
 use serde::{Deserialize, Serialize};
@@ -283,7 +284,7 @@ fn emit_tool_group(
                 results.push(None);
             }
             ElementKind::ToolResult => {
-                let content = truncate_tool_result(element.body.trim());
+                let content = truncate_tool_result(&strip_ansi(element.body.trim()));
                 if let Some(slot) = results.iter_mut().find(|result| result.is_none()) {
                     *slot = Some(content);
                 }

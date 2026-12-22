@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{VoidListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Point};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config as TerminalConfig, Osc52, Term};
 use alacritty_terminal::tty::{
     self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
 };
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Color, Processor};
+use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
 use rin_core::tooling::{Shell, shell};
 use rin_core::{
     DeltaKind, FileStamp, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp,
@@ -1199,20 +1201,154 @@ fn terminal_config() -> TerminalConfig {
     }
 }
 
-fn screen_text<T>(term: &Term<T>) -> String {
-    let start = Point::new(term.topmost_line(), Column(0));
-    let end = Point::new(term.bottommost_line(), term.last_column());
-    let raw = term.bounds_to_string(start, end);
-    let lines: Vec<&str> = raw.split('\n').map(str::trim_end).collect();
+/// Style of one terminal cell, resolved from the alacritty grid attributes.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CellStyle {
+    foreground: Option<AnsiColor>,
+    background: Option<AnsiColor>,
+    attributes: AnsiAttributes,
+}
+
+fn cell_color(color: Color) -> Option<AnsiColor> {
+    match color {
+        Color::Named(named) => match named as usize {
+            index @ 0..=15 => u8::try_from(index).ok().map(AnsiColor::Named),
+            index @ 259..=266 => u8::try_from(index - 259).ok().map(AnsiColor::Named),
+            _ => None,
+        },
+        Color::Indexed(index) => Some(AnsiColor::Indexed(index)),
+        Color::Spec(rgb) => Some(AnsiColor::Rgb(rgb.r, rgb.g, rgb.b)),
+    }
+}
+
+fn cell_style(cell: &Cell) -> CellStyle {
+    let flags = cell.flags;
+    let mut foreground = cell_color(cell.fg);
+    let mut background = cell_color(cell.bg);
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut foreground, &mut background);
+    }
+    let mut attributes = AnsiAttributes::default();
+    if flags.contains(Flags::BOLD) {
+        attributes.insert(AnsiAttributes::BOLD);
+    }
+    if flags.contains(Flags::DIM) {
+        attributes.insert(AnsiAttributes::DIM);
+    }
+    if flags.contains(Flags::ITALIC) {
+        attributes.insert(AnsiAttributes::ITALIC);
+    }
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        attributes.insert(AnsiAttributes::UNDERLINE);
+    }
+    CellStyle {
+        foreground,
+        background,
+        attributes,
+    }
+}
+
+/// Renders the terminal screen as ANSI text.
+///
+/// Cells without colors or attributes encode to plain text, so an unstyled
+/// screen keeps the plain output the model expects.
+fn screen_ansi<T>(term: &Term<T>) -> String {
+    let grid = term.grid();
+    let columns = usize::from(TERMINAL_COLUMNS);
+    let mut rows: Vec<(Option<String>, bool)> = Vec::new();
+    for line in (term.topmost_line().0..=term.bottommost_line().0).map(Line::from) {
+        let row = &grid[line];
+        let wrapped = row[Column(columns - 1)].flags.contains(Flags::WRAPLINE);
+        let mut cells: Vec<(String, CellStyle)> = Vec::new();
+        let mut tab_mode = false;
+        for column in 0..columns {
+            let cell = &row[Column(column)];
+            if tab_mode {
+                if cell.c == ' ' {
+                    continue;
+                }
+                tab_mode = false;
+            }
+            if cell.c == '\t' {
+                tab_mode = true;
+            }
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let mut piece = String::new();
+            piece.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                piece.extend(extra.iter().copied());
+            }
+            cells.push((piece, cell_style(cell)));
+        }
+        if !wrapped {
+            while cells
+                .last()
+                .is_some_and(|(piece, _)| piece.chars().all(char::is_whitespace))
+            {
+                cells.pop();
+            }
+        }
+        if cells.is_empty() {
+            rows.push((None, wrapped));
+            continue;
+        }
+        let mut spans: Vec<AnsiSpan> = Vec::new();
+        for (piece, style) in cells {
+            if let Some(last) = spans.last_mut()
+                && last.foreground == style.foreground
+                && last.background == style.background
+                && last.attributes == style.attributes
+            {
+                last.text.push_str(&piece);
+                continue;
+            }
+            spans.push(AnsiSpan {
+                text: piece,
+                foreground: style.foreground,
+                background: style.background,
+                attributes: style.attributes,
+            });
+        }
+        rows.push((Some(encode_ansi(&spans)), wrapped));
+    }
+    // Wrapped grid rows belong to one logical line, matching the screen text
+    // the model and the fold preview have always seen.
+    let mut lines: Vec<Option<String>> = Vec::new();
+    let mut join_next = false;
+    for (text, wrapped) in rows {
+        if join_next {
+            if let Some(text) = text {
+                if let Some(Some(last)) = lines.last_mut() {
+                    last.push_str(&text);
+                } else if let Some(last) = lines.last_mut() {
+                    *last = Some(text);
+                } else {
+                    lines.push(Some(text));
+                }
+            }
+        } else {
+            lines.push(text);
+        }
+        join_next = wrapped;
+    }
     let first = lines
         .iter()
-        .position(|line| !line.is_empty())
+        .position(Option::is_some)
         .unwrap_or(lines.len());
     let last = lines
         .iter()
-        .rposition(|line| !line.is_empty())
+        .rposition(Option::is_some)
         .map_or(first, |index| index + 1);
-    lines[first..last].join("\n")
+    lines[first..last]
+        .iter()
+        .map(|line| line.as_deref().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(windows)]
@@ -1528,7 +1664,7 @@ fn run_terminal(
         let now = Instant::now();
         let due = last_snapshot.is_none_or(|at| now.duration_since(at) >= SNAPSHOT_INTERVAL);
         if dirty && due {
-            let screen = screen_text(&active.term);
+            let screen = screen_ansi(&active.term);
             let live = live_body(prefix, &screen);
             if let Err(error) = emit_live(emitter, &mut last_emit, live) {
                 let _ = terminate_process(active.process);
@@ -1547,7 +1683,7 @@ fn run_terminal(
     }
     // Flush a pending synchronized update so buffered output reaches the final screen.
     active.processor.stop_sync(&mut active.term);
-    let screen = screen_text(&active.term);
+    let screen = screen_ansi(&active.term);
     let live = live_body(prefix, &screen);
     if let Err(error) = emit_live(emitter, &mut last_emit, live) {
         let _ = terminate_process(active.process);
@@ -1595,13 +1731,26 @@ fn format_terminal_output(screen: &str, cancelled: bool, timed_out: bool) -> Str
     output
 }
 
+/// Keeps the tail of terminal output inside the context budget, counting the
+/// escape sequences it keeps, so stored ANSI output is never cut mid-sequence
+/// by session truncation.
 fn truncate_output(output: &str) -> String {
-    let total = output.chars().count();
-    if total <= MAX_OUTPUT_CHARS {
+    if output.chars().count() <= MAX_OUTPUT_CHARS {
         return output.to_string();
     }
-    let tail: String = output.chars().skip(total - MAX_OUTPUT_CHARS).collect();
-    format!("[earlier output omitted]\n{tail}")
+    let marker = "[earlier output omitted]\n";
+    let budget = MAX_OUTPUT_CHARS.saturating_sub(marker.chars().count());
+    let mut low = 0_usize;
+    let mut high = strip_ansi(output).chars().count();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if tail_ansi(output, mid).chars().count() <= budget {
+            low = mid;
+        } else {
+            high = mid.saturating_sub(1);
+        }
+    }
+    format!("{marker}{}", tail_ansi(output, low))
 }
 
 #[cfg(test)]
@@ -1609,13 +1758,14 @@ mod tests {
     use super::{
         Decision, Emitter, MAX_OUTPUT_CHARS, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS,
         ToolContext, ToolOutcome, call_summary, content_hash, edit_file, format_question,
-        only_keep_changed, read_file, resolve_read_path_with, screen_text, terminal,
+        only_keep_changed, read_file, resolve_read_path_with, screen_ansi, terminal,
         terminal_config, terminal_dirs, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Term;
     use alacritty_terminal::vte::ansi::Processor;
+    use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, parse_ansi, strip_ansi};
     use rin_core::{DeltaKind, InputLock, Permission};
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -1686,20 +1836,45 @@ mod tests {
         let mut term = Term::new(terminal_config(), &size, VoidListener);
         let mut processor: Processor = Processor::default();
         processor.advance(&mut term, bytes);
-        screen_text(&term)
+        screen_ansi(&term)
     }
 
     #[test]
     fn renders_terminal_control_sequences() {
-        assert_eq!(render_terminal(b"\x1b[31mred\x1b[0m\n"), "red");
+        let colored = render_terminal(b"\x1b[31mred\x1b[0m\n");
+        assert_eq!(strip_ansi(&colored), "red");
+        assert!(colored.contains('\x1b'), "{colored}");
         assert_eq!(
-            render_terminal(b"progress 10%\r\x1b[Kprogress 100%\n"),
+            strip_ansi(&render_terminal(b"progress 10%\r\x1b[Kprogress 100%\n")),
             "progress 100%"
         );
-        assert_eq!(render_terminal(b"old line\x1b[2K\rdone\n"), "done");
+        assert_eq!(
+            strip_ansi(&render_terminal(b"old line\x1b[2K\rdone\n")),
+            "done"
+        );
         let width = usize::from(TERMINAL_COLUMNS);
         let wrapped = "a".repeat(width + 5);
-        assert_eq!(render_terminal(format!("{wrapped}\n").as_bytes()), wrapped);
+        assert_eq!(
+            strip_ansi(&render_terminal(format!("{wrapped}\n").as_bytes())),
+            wrapped
+        );
+    }
+
+    #[test]
+    fn keeps_terminal_colors_and_attributes() {
+        let colored = render_terminal(b"\x1b[1;38;2;10;20;30mstyled\x1b[0m\n");
+        let spans = parse_ansi(&colored);
+        let first = spans.first().expect("first span");
+        assert_eq!(first.text, "styled");
+        assert_eq!(first.foreground, Some(AnsiColor::Rgb(10, 20, 30)));
+        assert!(first.attributes.contains(AnsiAttributes::BOLD));
+        assert!(spans.iter().skip(1).all(AnsiSpan::is_plain));
+        let inverted = render_terminal(b"\x1b[7;31mred\x1b[0m\n");
+        assert_eq!(strip_ansi(&inverted), "red");
+        let spans = parse_ansi(&inverted);
+        let first = spans.first().expect("inverted span");
+        assert_eq!(first.foreground, None);
+        assert_eq!(first.background, Some(AnsiColor::Named(1)));
     }
 
     #[test]

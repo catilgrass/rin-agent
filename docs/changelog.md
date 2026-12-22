@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - Copy attachments under 2 MB into the content-addressed cache, keep larger files at their absolute path, and allow the file tools on attached files
 - Send attached images to providers as multimodal content blocks
 - Organize sessions into folders by naming them `folder/name`, drag sessions between folders, rename by full path, and open the session folder from the sessions sheet
+- Render terminal output with ANSI colors and attributes in the timeline while stripping escape sequences from model context, compaction and title input
 
 ### Changed
 
@@ -33,6 +34,7 @@ All notable changes to this project will be documented in this file.
 - Stop `read_file` output at the context size with a `start_line` hint that continues the file
 - Keep the end of long terminal output within the context size instead of cutting it at the head
 - Retry failed requests automatically three times, show the retry count in the error bar, add retries from a button there, and keep the retry phase in the playing state
+- Collapse terminal output by default and show its start time with a red pause button in the tool header; pausing marks the task cancelled by the user
 
 ### Fixed
 

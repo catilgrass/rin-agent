@@ -4960,6 +4960,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "tempfile",
+ "vte",
 ]
 
 [[package]]
@@ -4977,8 +4978,10 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "libc",
  "rin-core",
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

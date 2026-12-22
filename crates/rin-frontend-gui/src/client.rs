@@ -30,7 +30,6 @@ pub enum BackendEvent {
     /// Tool result element.
     ToolResult {
         stream_id: u32,
-        name: String,
         ok: bool,
         summary: String,
         output: String,
@@ -68,7 +67,6 @@ impl BackendEvent {
     fn tool_result(stream_id: u32, result: ToolResultEvent) -> Self {
         Self::ToolResult {
             stream_id,
-            name: result.name,
             ok: result.ok,
             summary: result.summary,
             output: result.output,

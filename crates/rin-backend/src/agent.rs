@@ -285,9 +285,10 @@ pub fn run(
                 return Ok(RunOutcome::Stopped);
             }
             let outcome = execute_call(call, &mut ctx, emitter, control)?;
+            let output = rin_core::ansi::strip_ansi(&outcome.output);
             messages.push(ProviderMessage::tool(
                 &call.id,
-                &tool_result_body(&outcome.summary, &outcome.output),
+                &tool_result_body(&outcome.summary, &output),
             ));
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);

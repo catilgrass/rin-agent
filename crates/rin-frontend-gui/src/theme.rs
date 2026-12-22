@@ -10,6 +10,7 @@ use gpui_component::highlighter::HighlightTheme;
 use gpui_component::scroll::ScrollbarMode;
 use gpui_component::text::TextViewStyle;
 use gpui_component::theme::{Theme, ThemeMode};
+use rin_core::AnsiColor;
 
 pub const BG_CHROME: u32 = 0x15_171b;
 pub const BG_EDITOR: u32 = 0x1a_1d22;
@@ -41,6 +42,42 @@ pub const WINDOW_MAC_ZOOM: u32 = 0x28_c8_40;
 /// Builds a color with an explicit alpha factor.
 pub fn tone(hex: u32, alpha: f32) -> Hsla {
     rgb(hex).opacity(alpha).into()
+}
+
+/// Colors for the 16 named ANSI terminal colors on the dark document surface.
+const ANSI_PALETTE: [u32; 16] = [
+    0x3b_40_48, 0xd9_7c_7c, 0x78_c4_8c, 0xd0_a2_6e, 0x6e_a0_ec, 0xb0_86_d6, 0x62_b6_c8, 0xb7_be_c8,
+    0x66_6d_78, 0xf0_8c_8c, 0x8f_d8_a2, 0xe6_b8_82, 0x8b_b4_f2, 0xc6_9e_e8, 0x7a_cc_dd, 0xe0_e5_ec,
+];
+
+/// Resolves an ANSI color for the document surface, falling back to `default`
+/// for unnamed colors.
+pub fn ansi_color(color: AnsiColor, default: Hsla) -> Hsla {
+    let hex = match color {
+        AnsiColor::Named(index) => ANSI_PALETTE.get(usize::from(index)).copied(),
+        AnsiColor::Indexed(index) => Some(indexed_color(index)),
+        AnsiColor::Rgb(r, g, b) => Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
+    };
+    hex.map_or(default, |hex| rgb(hex).into())
+}
+
+fn indexed_color(index: u8) -> u32 {
+    if let Some(hex) = ANSI_PALETTE.get(usize::from(index)) {
+        return *hex;
+    }
+    if index < 232 {
+        let value = u32::from(index - 16);
+        let r = cube_level(value / 36);
+        let g = cube_level((value % 36) / 6);
+        let b = cube_level(value % 6);
+        return (r << 16) | (g << 8) | b;
+    }
+    let gray = 8 + u32::from(index - 232) * 10;
+    (gray << 16) | (gray << 8) | gray
+}
+
+const fn cube_level(value: u32) -> u32 {
+    if value == 0 { 0 } else { 55 + 40 * value }
 }
 
 /// Installs the dark palette and the Noto Sans typography into the component theme.

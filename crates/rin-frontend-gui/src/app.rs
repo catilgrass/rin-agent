@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, ClipboardEntry,
     ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity,
-    ExternalPaths, FocusHandle, Focusable as _, FollowMode, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _,
-    PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Subscription, Svg,
-    Window, WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px,
-    relative, rgb, svg,
+    ExternalPaths, FocusHandle, Focusable as _, FollowMode, FontStyle, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
+    Subscription, Svg, UnderlineStyle, Window, WindowControlArea, canvas, div, ease_out_quint, img,
+    prelude::FluentBuilder as _, px, relative, rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -35,15 +35,15 @@ use rin_core::models::{
     ModelsConfig, ReasoningEffort,
 };
 use rin_core::{
-    Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply, DeltaKind, Element,
-    ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest,
-    Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState,
-    WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes,
-    build_chat_messages, build_opening, build_project_opening, delete_session, home_dir,
-    is_ssh_directory, list_sessions, list_skills, load_pinned_directories, move_session,
-    new_session_path, rename_session, save_pinned_directories, save_ui_state,
-    session_relative_path, sessions_dir, should_auto_send, strip_dsml_markup, take_lead,
-    tool_result_body, write_message,
+    AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
+    DeltaKind, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Message,
+    Permission, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX,
+    TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file,
+    attach_image_bytes, build_chat_messages, build_opening, build_project_opening, delete_session,
+    home_dir, is_ssh_directory, list_sessions, list_skills, load_pinned_directories, move_session,
+    new_session_path, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
+    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
+    take_lead, tool_result_body, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -109,6 +109,9 @@ const SURFACE_RISE: f32 = 4.;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
+
+/// Plain text of one terminal output line with its highlight ranges.
+type HighlightedLine = (String, Vec<(Range<usize>, HighlightStyle)>);
 
 /// Which side of the text column is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +393,8 @@ struct StreamedResult {
     index: usize,
     summary: String,
     output: String,
+    /// Local start time shown in the terminal header, formatted HH:MM:SS.
+    started: String,
 }
 
 /// Retry cycle for a request that ended with an error.
@@ -594,7 +599,6 @@ impl Render for SessionDragPreview {
 
 /// One live tool result waiting to be written into the context document.
 struct LiveToolResult<'a> {
-    name: &'a str,
     ok: bool,
     summary: &'a str,
     output: &'a str,
@@ -3259,6 +3263,9 @@ impl RinView {
         };
         self.resume = true;
         self.retry = None;
+        if let Some(result) = live.streamed_result.as_ref() {
+            self.finish_terminal_cancelled(result);
+        }
         let stop = Message::Stop(Stop { stream_id: live.id });
         let mut stream = &live.stop_stream;
         if let Err(error) = write_message(&mut stream, &stop) {
@@ -3269,6 +3276,19 @@ impl RinView {
             self.context_list.scroll_to_end();
         }
         cx.notify();
+    }
+
+    /// Marks a running terminal result as cancelled and appends a notice line
+    /// telling the model and the timeline that the user paused the task.
+    fn finish_terminal_cancelled(&mut self, result: &StreamedResult) {
+        let summary = result.summary.replacen(", running", ", cancelled", 1);
+        let mut output = result.output.trim_end().to_string();
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str("[cancelled by the user]");
+        let body = tool_result_body(&summary, &output);
+        self.replace_context_body(result.index, body);
     }
 
     fn request_reindex(&self) {
@@ -3321,7 +3341,6 @@ impl RinView {
             } => self.on_live_tool_call(stream_id, &name, &summary, &arguments, cx),
             BackendEvent::ToolResult {
                 stream_id,
-                name,
                 ok,
                 summary,
                 output,
@@ -3329,7 +3348,6 @@ impl RinView {
             } => self.on_live_tool_result(
                 stream_id,
                 &LiveToolResult {
-                    name: &name,
                     ok,
                     summary: &summary,
                     output: &output,
@@ -3431,7 +3449,7 @@ impl RinView {
             format!("{name} {summary}")
         };
         let body = if arguments.trim().is_empty() {
-            head
+            head.clone()
         } else {
             format!("{head}\n{}", arguments.trim_end())
         };
@@ -3443,6 +3461,21 @@ impl RinView {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
+        }
+        if name == "terminal" {
+            // Create the running result element up front so its header shows
+            // the start time and the pause control before the first output.
+            let running = format!("{head}, running");
+            let result_index =
+                self.append_context_element(ElementKind::ToolResult, round, running.clone());
+            if let Some(live) = self.live.as_mut() {
+                live.streamed_result = Some(StreamedResult {
+                    index: result_index,
+                    summary: running,
+                    output: String::new(),
+                    started: local_clock(),
+                });
+            }
         }
         self.finish_live_update(cx);
     }
@@ -3473,6 +3506,7 @@ impl RinView {
                     index,
                     summary,
                     output: String::new(),
+                    started: local_clock(),
                 });
             }
             index
@@ -3524,7 +3558,7 @@ impl RinView {
             element.file = Some(stamp.clone());
         }
         let index = self.append_context_element_with(element);
-        if live_result.name == "terminal" || !live_result.ok {
+        if !live_result.ok {
             self.folds.insert(index, FoldState::Expanded);
         }
         self.finish_live_update(cx);
@@ -7236,6 +7270,11 @@ impl RinView {
                 .min_w_0()
                 .truncate()
         };
+        let terminal_live = self
+            .live
+            .as_ref()
+            .and_then(|live| live.streamed_result.as_ref())
+            .filter(|result| result.index == index);
         div()
             .id(id)
             .flex()
@@ -7257,6 +7296,33 @@ impl RinView {
                     text(detail, theme::FG_FAINT).flex_none()
                 };
                 row.child(detail)
+            })
+            .when_some(terminal_live, |row, result| {
+                row.child(div().flex_1())
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(s.px(11.))
+                            .text_color(tone(theme::FG, 0.55))
+                            .child(result.started.clone()),
+                    )
+                    .child(
+                        with_tooltip(
+                            Self::small_icon_button(
+                                s,
+                                view_id("terminal-stop", index, 0),
+                                icons::stop_fill(),
+                                rgb(theme::RED).into(),
+                            ),
+                            "Pause the terminal task",
+                        )
+                        .on_click(cx.listener(
+                            |this, _event: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.stop_stream(cx);
+                            },
+                        )),
+                    )
             })
             .into_any_element()
     }
@@ -7342,6 +7408,7 @@ impl RinView {
     }
 
     fn tool_fold(s: Scale, mono: &SharedString, text: &str) -> AnyElement {
+        let base: Hsla = rgb(theme::CODE_BLOCK_FG).into();
         div()
             .mt(s.px(6.))
             .w_full()
@@ -7356,15 +7423,30 @@ impl RinView {
             .font_family(mono.clone())
             .text_size(s.px(11.5))
             .text_color(rgb(theme::CODE_BLOCK_FG))
-            .children(text.lines().map(|line| {
-                let color = if line.contains("FAILED") {
-                    theme::RED
-                } else {
-                    theme::CODE_BLOCK_FG
-                };
-                let line = if line.is_empty() { " " } else { line };
-                div().text_color(rgb(color)).child(line.to_owned())
-            }))
+            .children(
+                ansi_highlight_lines(text, base)
+                    .into_iter()
+                    .map(|(line, runs)| {
+                        let color = if line.contains("FAILED") {
+                            theme::RED
+                        } else {
+                            theme::CODE_BLOCK_FG
+                        };
+                        let line = if line.is_empty() {
+                            String::from(" ")
+                        } else {
+                            line
+                        };
+                        if runs.is_empty() {
+                            div().text_color(rgb(color)).child(line).into_any_element()
+                        } else {
+                            div()
+                                .text_color(rgb(color))
+                                .child(StyledText::new(line).with_highlights(runs))
+                                .into_any_element()
+                        }
+                    }),
+            )
             .into_any_element()
     }
 
@@ -9196,7 +9278,7 @@ fn default_fold(element: &Element) -> FoldState {
         ElementKind::ToolCall | ElementKind::ToolResult => {
             let (summary, _) = content::split_tool_body(&element.body);
             let name = summary.split_whitespace().next().unwrap_or_default();
-            let expanded = name == "terminal"
+            let expanded = (name == "terminal" && element.kind == ElementKind::ToolCall)
                 || summary.contains("FAILED")
                 || summary.contains("cancelled")
                 || summary.contains("denied");
@@ -9207,6 +9289,115 @@ fn default_fold(element: &Element) -> FoldState {
             }
         }
         _ => FoldState::Collapsed,
+    }
+}
+
+/// Splits ANSI text into lines of plain text with highlight ranges resolved
+/// against the document palette.
+fn ansi_highlight_lines(text: &str, base: Hsla) -> Vec<HighlightedLine> {
+    let mut lines: Vec<HighlightedLine> = vec![(String::new(), Vec::new())];
+    for span in parse_ansi(text) {
+        if span.text.is_empty() {
+            continue;
+        }
+        let highlight = span_highlight(&span, base);
+        for (index, piece) in span.text.split('\n').enumerate() {
+            if index > 0 {
+                lines.push((String::new(), Vec::new()));
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            if let Some((line, runs)) = lines.last_mut() {
+                let start = line.len();
+                line.push_str(piece);
+                let end = line.len();
+                if let Some(style) = highlight {
+                    runs.push((start..end, style));
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn span_highlight(span: &AnsiSpan, base: Hsla) -> Option<HighlightStyle> {
+    if span.is_plain() {
+        return None;
+    }
+    let color = span.foreground.map(|color| theme::ansi_color(color, base));
+    let background_color = span
+        .background
+        .map(|color| theme::ansi_color(color, rgb(theme::CODE_BLOCK_BG).into()));
+    let font_weight = span
+        .attributes
+        .contains(AnsiAttributes::BOLD)
+        .then_some(FontWeight::BOLD);
+    let font_style = span
+        .attributes
+        .contains(AnsiAttributes::ITALIC)
+        .then_some(FontStyle::Italic);
+    let underline = span
+        .attributes
+        .contains(AnsiAttributes::UNDERLINE)
+        .then(|| UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        });
+    let fade_out = span
+        .attributes
+        .contains(AnsiAttributes::DIM)
+        .then_some(0.6_f32);
+    Some(HighlightStyle {
+        color,
+        font_weight,
+        font_style,
+        background_color,
+        underline,
+        strikethrough: None,
+        fade_out,
+    })
+}
+
+/// Local wall-clock time formatted as `HH:MM:SS`.
+fn local_clock() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let mut time = windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        // SAFETY: GetLocalTime writes into the stack value borrowed for the call.
+        unsafe {
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&raw mut time);
+        }
+        format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: time accepts a null pointer and returns the current time.
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        // SAFETY: an all-zero tm is a valid plain-data initial value.
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: localtime_r writes into the owned tm and reads the time value.
+        if unsafe { libc::localtime_r(&raw const now, &mut local) }.is_null() {
+            return String::from("--:--:--");
+        }
+        format!(
+            "{:02}:{:02}:{:02}",
+            local.tm_hour, local.tm_min, local.tm_sec
+        )
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        String::from("--:--:--")
     }
 }
 
@@ -9378,7 +9569,7 @@ fn compact_transcript(session: &Session) -> String {
         } else {
             element.body.as_str()
         };
-        let body = strip_dsml_markup(body);
+        let body = strip_ansi(&strip_dsml_markup(body));
         let body = body.trim();
         if body.is_empty() {
             continue;
@@ -9423,7 +9614,8 @@ fn conversation_excerpt(session: &Session) -> String {
             ElementKind::Assistant => "Assistant",
             _ => continue,
         };
-        let body = element.body.trim();
+        let body = strip_ansi(element.body.trim());
+        let body = body.trim();
         if body.is_empty() {
             continue;
         }
@@ -9691,11 +9883,13 @@ fn animate_popover(
 mod tests {
     use super::{
         AUTO_RETRIES, FoldState, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
-        ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, clipboard_paths,
-        compact_transcript, default_fold, drag_text_width, error_display, near_handle,
-        pinned_title_index, preview_fills_area, slash_candidates, startup_session_path, zoom_after,
+        ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, clean_title,
+        clipboard_paths, compact_transcript, default_fold, drag_text_width, error_display,
+        local_clock, near_handle, pinned_title_index, preview_fills_area, slash_candidates,
+        startup_session_path, zoom_after,
     };
-    use gpui::px;
+    use crate::theme;
+    use gpui::{px, rgb};
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
     use std::fs;
     use std::path::PathBuf;
@@ -9832,6 +10026,26 @@ mod tests {
     }
 
     #[test]
+    fn formats_the_local_clock() {
+        let clock = local_clock();
+        assert_eq!(clock.len(), 8, "{clock}");
+        assert_eq!(clock.chars().nth(2), Some(':'));
+        assert_eq!(clock.chars().nth(5), Some(':'));
+    }
+
+    #[test]
+    fn splits_ansi_output_into_highlighted_lines() {
+        let base = rgb(theme::CODE_BLOCK_FG).into();
+        let lines = ansi_highlight_lines("\x1b[31mred\x1b[0m\nplain", base);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].0, "red");
+        assert_eq!(lines[0].1.len(), 1);
+        assert_eq!(lines[0].1[0].0, 0..3);
+        assert_eq!(lines[1].0, "plain");
+        assert_eq!(lines[1].1.len(), 0);
+    }
+
+    #[test]
     fn locks_the_half_fold_height_only_when_the_preview_is_filled() {
         assert!(!preview_fills_area("one line", "one line"));
         assert!(preview_fills_area("a\nb\nc", "a\nb\nc"));
@@ -9871,6 +10085,12 @@ mod tests {
         assert_eq!(default_fold(&read), FoldState::Collapsed);
         let terminal = Element::new(ElementKind::ToolCall, None, "terminal cargo test\n{}");
         assert_eq!(default_fold(&terminal), FoldState::Expanded);
+        let terminal_output = Element::new(
+            ElementKind::ToolResult,
+            None,
+            "terminal cargo test, exit 0\nok",
+        );
+        assert_eq!(default_fold(&terminal_output), FoldState::Collapsed);
         let failed = Element::new(
             ElementKind::ToolResult,
             None,
