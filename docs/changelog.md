@@ -29,6 +29,9 @@ All notable changes to this project will be documented in this file.
 - Replace the input send button with a request play and pause control in the top bar
 - Collapse default half-open elements except thinking
 - Send the selected thinking effort to providers
+- Require a fresh `read_file` before `edit_file` or overwriting an existing file with `write_file`, and store the seen file hashes in session documents as `<!-- rin-file -->` comments
+- Stop `read_file` output at the context size with a `start_line` hint that continues the file
+- Keep the end of long terminal output within the context size instead of cutting it at the head
 
 ### Fixed
 

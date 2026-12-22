@@ -32,8 +32,8 @@ pub use directories::{
     load_pinned_directories, save_pinned_directories,
 };
 pub use document::{
-    DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
-    TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, tool_result_body, truncate_tool_result,
+    DocumentError, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Permission,
+    Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{McpBinding, McpServer, McpTool};

@@ -36,13 +36,14 @@ use rin_core::models::{
 };
 use rin_core::{
     Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply, DeltaKind, Element,
-    ElementKind, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest, Session,
-    SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle,
-    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages,
-    build_opening, build_project_opening, delete_session, home_dir, is_ssh_directory,
-    list_sessions, list_skills, load_pinned_directories, move_session, new_session_path,
-    rename_session, save_pinned_directories, save_ui_state, session_relative_path, sessions_dir,
-    should_auto_send, strip_dsml_markup, take_lead, tool_result_body, write_message,
+    ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Message, Permission, ReindexRequest,
+    Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState,
+    WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes,
+    build_chat_messages, build_opening, build_project_opening, delete_session, home_dir,
+    is_ssh_directory, list_sessions, list_skills, load_pinned_directories, move_session,
+    new_session_path, rename_session, save_pinned_directories, save_ui_state,
+    session_relative_path, sessions_dir, should_auto_send, strip_dsml_markup, take_lead,
+    tool_result_body, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -534,6 +535,15 @@ impl Render for SessionDragPreview {
             )
             .child(self.name.clone())
     }
+}
+
+/// One live tool result waiting to be written into the context document.
+struct LiveToolResult<'a> {
+    name: &'a str,
+    ok: bool,
+    summary: &'a str,
+    output: &'a str,
+    file: Option<&'a FileStamp>,
 }
 
 /// Permission modes listed in the permission popover, in display order.
@@ -3055,6 +3065,7 @@ impl RinView {
             input_lock: self.session.front.input_lock,
             projects: self.session.front.projects.clone(),
             queue,
+            files: self.session.file_stamps(),
         });
         if let Err(error) = write_message(&mut stream, &request) {
             self.show_error(format!("Cannot send the chat request: {error}"), cx);
@@ -3241,7 +3252,18 @@ impl RinView {
                 ok,
                 summary,
                 output,
-            } => self.on_live_tool_result(stream_id, &name, ok, &summary, &output, cx),
+                file,
+            } => self.on_live_tool_result(
+                stream_id,
+                &LiveToolResult {
+                    name: &name,
+                    ok,
+                    summary: &summary,
+                    output: &output,
+                    file: file.as_ref(),
+                },
+                cx,
+            ),
             BackendEvent::ToolOutput { stream_id, text } => {
                 self.on_live_tool_output(stream_id, &text, cx);
             }
@@ -3399,16 +3421,13 @@ impl RinView {
     fn on_live_tool_result(
         &mut self,
         stream_id: u32,
-        name: &str,
-        ok: bool,
-        summary: &str,
-        output: &str,
+        live_result: &LiveToolResult<'_>,
         cx: &mut Context<'_, Self>,
     ) {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        let body = tool_result_body(summary, output);
+        let body = tool_result_body(live_result.summary, live_result.output);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
             live.assistant_index = None;
@@ -3416,12 +3435,21 @@ impl RinView {
         });
         if let Some(result) = streamed {
             self.replace_context_body(result.index, body);
+            if let Some(stamp) = live_result.file
+                && let Some(element) = self.session.elements.get_mut(result.index)
+            {
+                element.file = Some(stamp.clone());
+            }
             self.finish_live_update(cx);
             return;
         }
         let round = self.live_round();
-        let index = self.append_context_element(ElementKind::ToolResult, round, body);
-        if name == "terminal" || !ok {
+        let mut element = Element::new(ElementKind::ToolResult, round, body);
+        if let Some(stamp) = live_result.file {
+            element.file = Some(stamp.clone());
+        }
+        let index = self.append_context_element_with(element);
+        if live_result.name == "terminal" || !live_result.ok {
             self.folds.insert(index, FoldState::Expanded);
         }
         self.finish_live_update(cx);

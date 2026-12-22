@@ -4942,6 +4942,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tempfile",
  "windows-sys 0.59.0",
 ]

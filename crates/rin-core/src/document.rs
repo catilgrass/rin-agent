@@ -20,6 +20,8 @@ const MARKER_PREFIX: &str = "<!-- rin:";
 const MARKER_SUFFIX: &str = "-->";
 /// Prefix of an attachment metadata comment inside an element body.
 const ATTACHMENT_PREFIX: &str = "<!-- rin-attachment ";
+/// Prefix of a file fingerprint comment inside an element body.
+const FILE_PREFIX: &str = "<!-- rin-file ";
 
 /// Access level for the built-in tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -192,6 +194,15 @@ impl ElementKind {
     }
 }
 
+/// Content fingerprint recorded when a file tool reads or writes a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    /// Resolved file path the fingerprint applies to.
+    pub path: String,
+    /// Hex content digest at the time the tool handled the file.
+    pub hash: String,
+}
+
 /// One context element in a session document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Element {
@@ -205,6 +216,9 @@ pub struct Element {
     /// Files and images attached to this element.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// File fingerprint this element recorded when it came from a file tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileStamp>,
 }
 
 impl Element {
@@ -216,6 +230,7 @@ impl Element {
             round,
             body: body.into(),
             attachments: Vec::new(),
+            file: None,
         }
     }
 
@@ -223,6 +238,13 @@ impl Element {
     #[must_use]
     pub fn with_attachments(mut self, attachments: Vec<Attachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// Records the file fingerprint of a file tool result.
+    #[must_use]
+    pub fn with_file(mut self, file: FileStamp) -> Self {
+        self.file = Some(file);
         self
     }
 }
@@ -273,6 +295,13 @@ pub enum DocumentError {
         /// Line content.
         text: String,
     },
+    /// A file fingerprint comment inside an element is malformed.
+    InvalidFile {
+        /// One-based line number.
+        line: usize,
+        /// Line content.
+        text: String,
+    },
 }
 
 impl fmt::Display for DocumentError {
@@ -303,6 +332,9 @@ impl fmt::Display for DocumentError {
             }
             Self::InvalidAttachment { line, text } => {
                 write!(formatter, "line {line}: invalid attachment: {text}")
+            }
+            Self::InvalidFile { line, text } => {
+                write!(formatter, "line {line}: invalid file fingerprint: {text}")
             }
         }
     }
@@ -360,6 +392,24 @@ impl Session {
     /// Appends an element to the document.
     pub fn push(&mut self, kind: ElementKind, round: Option<u32>, body: impl Into<String>) {
         self.elements.push(Element::new(kind, round, body));
+    }
+
+    /// Returns the latest recorded fingerprint of each file in the document.
+    #[must_use]
+    pub fn file_stamps(&self) -> Vec<FileStamp> {
+        let mut latest: BTreeMap<&str, &str> = BTreeMap::new();
+        for element in &self.elements {
+            if let Some(file) = &element.file {
+                latest.insert(file.path.as_str(), file.hash.as_str());
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(path, hash)| FileStamp {
+                path: path.to_string(),
+                hash: hash.to_string(),
+            })
+            .collect()
     }
 
     /// Parses a session document from its Markdown form.
@@ -428,6 +478,7 @@ impl Session {
                     kind,
                     round,
                     attachments: Vec::new(),
+                    file: None,
                 });
                 continue;
             }
@@ -441,6 +492,10 @@ impl Session {
                 element
                     .attachments
                     .push(parse_attachment(trimmed, line_number)?);
+                continue;
+            }
+            if trimmed.starts_with(FILE_PREFIX) {
+                element.file = Some(parse_file_stamp(trimmed, line_number)?);
                 continue;
             }
             body.push(line);
@@ -505,6 +560,14 @@ impl Session {
                 out.push_str(&meta);
                 out.push_str(" -->\n");
             }
+            if let Some(file) = &element.file {
+                // UNWRAP: FileStamp holds only strings, which JSON serializes without error.
+                let meta = serde_json::to_string(file).expect("file stamp serializes");
+                out.push('\n');
+                out.push_str(FILE_PREFIX);
+                out.push_str(&meta);
+                out.push_str(" -->\n");
+            }
         }
         out
     }
@@ -534,6 +597,7 @@ struct CurrentElement {
     kind: ElementKind,
     round: Option<u32>,
     attachments: Vec<Attachment>,
+    file: Option<FileStamp>,
 }
 
 fn flush_element(
@@ -542,12 +606,28 @@ fn flush_element(
     elements: &mut Vec<Element>,
 ) {
     if let Some(element) = current.take() {
-        elements.push(
-            Element::new(element.kind, element.round, trim_body(body))
-                .with_attachments(element.attachments),
-        );
+        let file = element.file;
+        let mut built = Element::new(element.kind, element.round, trim_body(body))
+            .with_attachments(element.attachments);
+        built.file = file;
+        elements.push(built);
     }
     body.clear();
+}
+
+fn parse_file_stamp(line: &str, line_number: usize) -> Result<FileStamp, DocumentError> {
+    let inner = line
+        .strip_prefix(FILE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MARKER_SUFFIX))
+        .map(str::trim)
+        .ok_or_else(|| DocumentError::InvalidFile {
+            line: line_number,
+            text: line.to_string(),
+        })?;
+    serde_json::from_str(inner).map_err(|_| DocumentError::InvalidFile {
+        line: line_number,
+        text: line.to_string(),
+    })
 }
 
 fn parse_attachment(line: &str, line_number: usize) -> Result<Attachment, DocumentError> {
@@ -621,7 +701,8 @@ fn parse_marker(
 #[cfg(test)]
 mod tests {
     use super::{
-        DocumentError, Element, ElementKind, ForkInfo, FrontMatter, InputLock, Permission, Session,
+        DocumentError, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock,
+        Permission, Session,
     };
     use crate::attachments::{Attachment, AttachmentKind};
     use std::collections::BTreeMap;
@@ -756,6 +837,51 @@ First one.
         let text = "<!-- rin:user 1 -->\n\nHi\n\n<!-- rin-attachment not-json -->\n";
         let error = Session::parse(text).expect_err("rejects");
         assert!(matches!(error, DocumentError::InvalidAttachment { .. }));
+    }
+
+    #[test]
+    fn round_trips_file_stamps_and_keeps_the_latest() {
+        let first = FileStamp {
+            path: r"D:\rin\src\lib.rs".to_string(),
+            hash: "aaa".to_string(),
+        };
+        let second = FileStamp {
+            path: r"D:\rin\src\lib.rs".to_string(),
+            hash: "bbb".to_string(),
+        };
+        let other = FileStamp {
+            path: r"D:\rin\src\main.rs".to_string(),
+            hash: "ccc".to_string(),
+        };
+        let mut session = Session::default();
+        session.elements.push(
+            Element::new(ElementKind::ToolResult, Some(1), "read, 1 line\nbody")
+                .with_file(first.clone()),
+        );
+        session.elements.push(
+            Element::new(ElementKind::ToolResult, Some(1), "edit, 1 edit")
+                .with_file(second.clone()),
+        );
+        session
+            .elements
+            .push(Element::new(ElementKind::ToolResult, Some(2), "read").with_file(other.clone()));
+        let rendered = session.render();
+        assert!(rendered.contains("<!-- rin-file "));
+        let reparsed = Session::parse(&rendered).expect("round trips");
+        assert_eq!(reparsed, session);
+        assert_eq!(reparsed.elements[0].file, Some(first));
+        assert_eq!(reparsed.elements[0].body, "read, 1 line\nbody");
+        let stamps = reparsed.file_stamps();
+        assert_eq!(stamps.len(), 2);
+        assert!(stamps.contains(&second));
+        assert!(stamps.contains(&other));
+    }
+
+    #[test]
+    fn rejects_malformed_file_comments() {
+        let text = "<!-- rin:tool_result 1 -->\n\nread\n\n<!-- rin-file not-json -->\n";
+        let error = Session::parse(text).expect_err("rejects");
+        assert!(matches!(error, DocumentError::InvalidFile { .. }));
     }
 
     #[test]

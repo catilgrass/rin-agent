@@ -1,6 +1,6 @@
 //! Streamed agent loop: provider calls, tool execution and blocking questions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
-    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind,
+    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp,
     canonical_tool_arguments, home_dir, mcp, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
@@ -218,6 +218,7 @@ pub fn run(
                 .map(|attachment| attachment.path.clone())
         })
         .collect();
+    let mut files = file_map(&request.files);
     let mut ctx = ToolContext {
         projects: &request.projects,
         attachments: &attachments,
@@ -225,6 +226,7 @@ pub fn run(
         input_lock: request.input_lock,
         mcp: &bindings,
         queue: &mut queue,
+        files: &mut files,
     };
     for round_index in 0..MAX_STREAM_ROUNDS {
         if control.is_cancelled() {
@@ -444,6 +446,13 @@ fn stream_round(
     })
 }
 
+fn file_map(files: &[FileStamp]) -> HashMap<String, String> {
+    files
+        .iter()
+        .map(|stamp| (stamp.path.clone(), stamp.hash.clone()))
+        .collect()
+}
+
 fn collect_calls(
     calls: BTreeMap<usize, ProviderToolCall>,
     next_id: &mut usize,
@@ -472,16 +481,29 @@ fn execute_call(
             let summary = tools::call_summary(&call.name, &args);
             emitter.tool_call(&call.name, &summary, &call.arguments)?;
             let outcome = tools::execute(&call.name, &args, ctx, emitter, control)?;
-            emitter.tool_result(&call.name, outcome.ok, &outcome.summary, &outcome.output)?;
+            emitter.tool_result(
+                &call.name,
+                outcome.ok,
+                &outcome.summary,
+                &outcome.output,
+                outcome.file.as_ref(),
+            )?;
             Ok(outcome)
         }
         Err(error) => {
             emitter.tool_call(&call.name, "", &call.arguments)?;
-            emitter.tool_result(&call.name, false, &format!("{}, FAILED", call.name), &error)?;
+            emitter.tool_result(
+                &call.name,
+                false,
+                &format!("{}, FAILED", call.name),
+                &error,
+                None,
+            )?;
             Ok(tools::ToolOutcome {
                 ok: false,
                 summary: format!("{}, FAILED", call.name),
                 output: error,
+                file: None,
             })
         }
     }

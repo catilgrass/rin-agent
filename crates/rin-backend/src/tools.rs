@@ -18,16 +18,25 @@ use alacritty_terminal::tty::{
 };
 use alacritty_terminal::vte::ansi::Processor;
 use rin_core::tooling::{Shell, shell};
-use rin_core::{DeltaKind, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp};
+use rin_core::{
+    DeltaKind, FileStamp, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp,
+};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::agent::StreamControl;
 use crate::index;
 
 /// Longest file slice returned by one read.
 const MAX_READ_LINES: usize = 200;
-/// Longest terminal output kept in a tool result.
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
+/// Character budget of one read body, kept below the session tool result limit
+/// so context truncation never cuts a read mid-line.
+const MAX_READ_CHARS: usize = 3_400;
+/// Marker appended to a single line clipped to the read budget.
+const LINE_CLIPPED: &str = " [line clipped]";
+/// Characters kept from terminal output. The limit stays below the session tool
+/// result size so the terminal tail survives context truncation.
+const MAX_OUTPUT_CHARS: usize = 3_400;
 /// Terminal command timeout.
 const TERMINAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Terminal screen width in columns.
@@ -72,6 +81,7 @@ pub trait Emitter {
         ok: bool,
         summary: &str,
         output: &str,
+        file: Option<&FileStamp>,
     ) -> Result<(), String>;
     /// Replaces the live output of a running tool with a rendered snapshot.
     fn tool_output(&mut self, text: &str) -> Result<(), String>;
@@ -91,6 +101,8 @@ pub struct ToolOutcome {
     pub summary: String,
     /// Output body sent to the model and shown in the fold.
     pub output: String,
+    /// File fingerprint after a file tool read or wrote the file.
+    pub file: Option<FileStamp>,
 }
 
 /// Data tools need from the active request and session.
@@ -107,6 +119,8 @@ pub struct ToolContext<'a> {
     pub mcp: &'a [McpBinding],
     /// Mutable input queue snapshot.
     pub queue: &'a mut String,
+    /// Content fingerprints recorded for files read or written in this request.
+    pub files: &'a mut HashMap<String, String>,
 }
 
 /// Formats question tool arguments into the line-based question body.
@@ -270,6 +284,7 @@ pub fn execute(
                     ok: false,
                     summary: format!("{name} {display}, denied"),
                     output: "The user denied this operation.".to_string(),
+                    file: None,
                 });
             }
             Decision::Cancelled => {
@@ -277,6 +292,7 @@ pub fn execute(
                     ok: false,
                     summary: format!("{name} {display}, cancelled"),
                     output: "Cancelled.".to_string(),
+                    file: None,
                 });
             }
         }
@@ -289,6 +305,7 @@ pub fn execute(
                     ok: false,
                     summary: "queue_write queue, denied".to_string(),
                     output: "The user denied this operation.".to_string(),
+                    file: None,
                 });
             }
             Decision::Cancelled => {
@@ -296,6 +313,7 @@ pub fn execute(
                     ok: false,
                     summary: "queue_write queue, cancelled".to_string(),
                     output: "Cancelled.".to_string(),
+                    file: None,
                 });
             }
         }
@@ -305,6 +323,7 @@ pub fn execute(
             ok: false,
             summary: format!("{name} {display}, cancelled"),
             output: "Cancelled.".to_string(),
+            file: None,
         });
     }
     if let Some(binding) = ctx.mcp.iter().find(|binding| binding.name == name) {
@@ -348,6 +367,7 @@ fn call_mcp(binding: &McpBinding, args: &Value, display: &str) -> ToolOutcome {
                 ok: !is_error,
                 summary,
                 output,
+                file: None,
             }
         }
         Err(error) => failure(&binding.name, display, error),
@@ -364,6 +384,7 @@ fn failure(name: &str, display: &str, output: String) -> ToolOutcome {
         ok: false,
         summary,
         output,
+        file: None,
     }
 }
 
@@ -371,7 +392,49 @@ fn fail_read(raw: &str, output: String) -> ToolOutcome {
     failure("read", raw, output)
 }
 
-fn read_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+fn content_hash(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(out, "{byte:02x}").unwrap_or(());
+    }
+    out
+}
+
+/// Records the content fingerprint of `path` in the request state and returns
+/// the stamp carried back to the session document.
+fn record_file(ctx: &mut ToolContext<'_>, path: &Path, hash: &str) -> FileStamp {
+    let stamp = FileStamp {
+        path: display_path(path),
+        hash: hash.to_string(),
+    };
+    ctx.files.insert(stamp.path.clone(), stamp.hash.clone());
+    stamp
+}
+
+/// Refuses a modification when the file was not read in this session or its
+/// current content differs from what the last read or write saw.
+fn check_file_fresh(
+    ctx: &ToolContext<'_>,
+    path: &Path,
+    current: &[u8],
+    raw: &str,
+    verb: &str,
+) -> Result<(), String> {
+    let Some(recorded) = ctx.files.get(&display_path(path)) else {
+        return Err(format!(
+            "File `{raw}` has not been read in this session. Read it with read_file before you {verb} it."
+        ));
+    };
+    if content_hash(current) != *recorded {
+        return Err(format!(
+            "File `{raw}` has changed since it was last read. Read it again before you {verb} it."
+        ));
+    }
+    Ok(())
+}
+
+fn read_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return fail_read("", "read_file requires `path`.".to_string());
     };
@@ -383,6 +446,7 @@ fn read_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         Ok(text) => text,
         Err(error) => return fail_read(&raw, format!("cannot read `{raw}`: {error}")),
     };
+    let stamp = record_file(ctx, &path, &content_hash(text.as_bytes()));
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let start = args
@@ -396,31 +460,63 @@ fn read_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         .map_or(total, |value| {
             usize::try_from(value).unwrap_or(total).min(total)
         });
-    let end_index = requested_end
+    let limit = requested_end
         .max(start_index)
         .min(total)
         .min(start_index.saturating_add(MAX_READ_LINES));
-    let truncated = end_index < requested_end.max(start_index).min(total);
-    let mut output = lines[start_index..end_index]
-        .iter()
-        .enumerate()
-        .map(|(offset, line)| format!("{}: {line}", start_index + offset + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if truncated {
-        write!(output, "\n[truncated at line {end_index}]").unwrap_or(());
+    let mut output = String::new();
+    let mut end_index = start_index;
+    for (offset, line) in lines[start_index..limit].iter().enumerate() {
+        let line_number = start_index + offset + 1;
+        let mut rendered = format!("{line_number}: {line}");
+        let separator = usize::from(!output.is_empty());
+        if !output.is_empty()
+            && output.chars().count() + separator + rendered.chars().count() > MAX_READ_CHARS
+        {
+            break;
+        }
+        if output.is_empty() && rendered.chars().count() > MAX_READ_CHARS {
+            rendered = rendered
+                .chars()
+                .take(MAX_READ_CHARS - LINE_CLIPPED.len())
+                .collect();
+            rendered.push_str(LINE_CLIPPED);
+        }
+        if separator == 1 {
+            output.push('\n');
+        }
+        output.push_str(&rendered);
+        end_index = line_number;
+    }
+    if end_index < total {
+        write!(
+            output,
+            "\n[showing lines {}-{end_index} of {total}; continue with start_line {}]",
+            start_index + 1,
+            end_index + 1
+        )
+        .unwrap_or(());
     }
     if output.is_empty() {
         output = "(no lines)".to_string();
     }
+    let summary = if end_index > start_index {
+        format!(
+            "read {raw}, lines {}-{end_index} of {total}",
+            start_index + 1
+        )
+    } else {
+        format!("read {raw}, 0 of {total} lines")
+    };
     ToolOutcome {
         ok: true,
-        summary: format!("read {raw}, {} lines", end_index - start_index),
+        summary,
         output,
+        file: Some(stamp),
     }
 }
 
-fn write_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+fn write_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return failure("write", "", "write_file requires `path`.".to_string());
     };
@@ -431,17 +527,30 @@ fn write_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         Ok(path) => path,
         Err(error) => return failure("write", &raw, error),
     };
+    if path.exists() {
+        let current = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => return failure("write", &raw, format!("cannot read `{raw}`: {error}")),
+        };
+        if let Err(message) = check_file_fresh(ctx, &path, &current, &raw, "overwrite") {
+            return failure("write", &raw, message);
+        }
+    }
     if let Some(parent) = path.parent()
         && let Err(error) = fs::create_dir_all(parent)
     {
         return failure("write", &raw, format!("cannot create directory: {error}"));
     }
     match fs::write(&path, content.as_bytes()) {
-        Ok(()) => ToolOutcome {
-            ok: true,
-            summary: format!("write {raw}, ok"),
-            output: format!("Wrote {} bytes to {raw}.", content.len()),
-        },
+        Ok(()) => {
+            let stamp = record_file(ctx, &path, &content_hash(content.as_bytes()));
+            ToolOutcome {
+                ok: true,
+                summary: format!("write {raw}, ok"),
+                output: format!("Wrote {} bytes to {raw}.", content.len()),
+                file: Some(stamp),
+            }
+        }
         Err(error) => failure("write", &raw, format!("cannot write `{raw}`: {error}")),
     }
 }
@@ -457,7 +566,7 @@ fn edit_list(args: &Value) -> Option<Vec<Value>> {
     }
 }
 
-fn edit_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+fn edit_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return failure("edit", "", "edit_file requires `path`.".to_string());
     };
@@ -483,6 +592,9 @@ fn edit_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         Ok(text) => text,
         Err(error) => return failure("edit", &raw, format!("cannot read `{raw}`: {error}")),
     };
+    if let Err(message) = check_file_fresh(ctx, &path, original.as_bytes(), &raw, "edit") {
+        return failure("edit", &raw, message);
+    }
     let crlf = uses_crlf(&original);
     let mut text = original.clone();
     for (index, edit) in edits.iter().enumerate() {
@@ -502,14 +614,19 @@ fn edit_file(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
             ok: true,
             summary: format!("edit {raw}, 0 changes"),
             output: format!("No changes were made to {raw}."),
+            file: None,
         };
     }
     match fs::write(&path, text.as_bytes()) {
-        Ok(()) => ToolOutcome {
-            ok: true,
-            summary: format!("edit {raw}, {count} edits"),
-            output: format!("Edited {raw} with {count} replacement(s)."),
-        },
+        Ok(()) => {
+            let stamp = record_file(ctx, &path, &content_hash(text.as_bytes()));
+            ToolOutcome {
+                ok: true,
+                summary: format!("edit {raw}, {count} edits"),
+                output: format!("Edited {raw} with {count} replacement(s)."),
+                file: Some(stamp),
+            }
+        }
         Err(error) => failure("edit", &raw, format!("cannot write `{raw}`: {error}")),
     }
 }
@@ -776,6 +893,7 @@ fn search(args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
         ok: true,
         summary: format!("search {query}, {count} hits"),
         output: output.trim_end().to_string(),
+        file: None,
     }
 }
 
@@ -790,6 +908,7 @@ fn read_queue(ctx: &ToolContext<'_>) -> ToolOutcome {
         ok: true,
         summary: format!("queue_read, {length} chars"),
         output,
+        file: None,
     }
 }
 
@@ -818,6 +937,7 @@ fn queue_write(
         ok: true,
         summary: "queue_write, ok".to_string(),
         output: "Input queue updated.".to_string(),
+        file: None,
     })
 }
 
@@ -1300,6 +1420,7 @@ fn single_outcome(display: &str, run: &TerminalRun) -> ToolOutcome {
         ok,
         summary,
         output: truncate_output(&output),
+        file: None,
     }
 }
 
@@ -1335,6 +1456,7 @@ fn multiple_outcome(display: &str, runs: &[(PathBuf, TerminalRun)], total: usize
         ok,
         summary,
         output: truncate_output(&output),
+        file: None,
     }
 }
 
@@ -1474,22 +1596,21 @@ fn format_terminal_output(screen: &str, cancelled: bool, timed_out: bool) -> Str
 }
 
 fn truncate_output(output: &str) -> String {
-    if output.len() <= MAX_OUTPUT_BYTES {
+    let total = output.chars().count();
+    if total <= MAX_OUTPUT_CHARS {
         return output.to_string();
     }
-    let mut end = MAX_OUTPUT_BYTES;
-    while !output.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[truncated]", &output[..end])
+    let tail: String = output.chars().skip(total - MAX_OUTPUT_CHARS).collect();
+    format!("[earlier output omitted]\n{tail}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Emitter, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS, ToolContext, ToolOutcome,
-        call_summary, edit_file, format_question, only_keep_changed, resolve_read_path_with,
-        screen_text, terminal, terminal_config, terminal_dirs, write_file,
+        Decision, Emitter, MAX_OUTPUT_CHARS, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS,
+        ToolContext, ToolOutcome, call_summary, content_hash, edit_file, format_question,
+        only_keep_changed, read_file, resolve_read_path_with, screen_text, terminal,
+        terminal_config, terminal_dirs, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
     use alacritty_terminal::event::VoidListener;
@@ -1497,6 +1618,8 @@ mod tests {
     use alacritty_terminal::vte::ansi::Processor;
     use rin_core::{DeltaKind, InputLock, Permission};
     use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -1532,6 +1655,7 @@ mod tests {
             _ok: bool,
             _summary: &str,
             _output: &str,
+            _file: Option<&rin_core::FileStamp>,
         ) -> Result<(), String> {
             Ok(())
         }
@@ -1721,20 +1845,24 @@ mod tests {
         );
 
         let mut queue = String::new();
-        let ctx = ToolContext {
+        let mut files = HashMap::new();
+        let mut ctx = ToolContext {
             projects: &projects,
             attachments: &attachments,
             permission: Permission::Allow,
             input_lock: InputLock::Open,
             mcp: &[],
             queue: &mut queue,
+            files: &mut files,
         };
+        let outcome = read_file(&json!({ "path": raw }), &mut ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
         let outcome = edit_file(
             &json!({
                 "path": raw,
                 "edits": [{"old_text": "hello", "new_text": "edited"}]
             }),
-            &ctx,
+            &mut ctx,
         );
         assert!(outcome.ok, "output: {}", outcome.output);
         assert_eq!(fs::read_to_string(&attached).expect("reads"), "edited");
@@ -1743,22 +1871,155 @@ mod tests {
                 "path": sibling.display().to_string(),
                 "edits": [{"old_text": "secret", "new_text": "changed"}]
             }),
-            &ctx,
+            &mut ctx,
         );
         assert!(!outcome.ok);
         assert_eq!(fs::read_to_string(&sibling).expect("reads"), "secret");
 
-        let ctx = ToolContext {
+        let mut queue = String::new();
+        let mut files = HashMap::new();
+        let mut ctx = ToolContext {
             projects: &[],
             attachments: &attachments,
             permission: Permission::Allow,
             input_lock: InputLock::Open,
             mcp: &[],
             queue: &mut queue,
+            files: &mut files,
         };
-        let outcome = write_file(&json!({"path": raw, "content": "rewritten"}), &ctx);
+        let outcome = read_file(&json!({ "path": raw }), &mut ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
+        let outcome = write_file(&json!({"path": raw, "content": "rewritten"}), &mut ctx);
         assert!(outcome.ok, "output: {}", outcome.output);
         assert_eq!(fs::read_to_string(&attached).expect("reads"), "rewritten");
+    }
+
+    #[test]
+    fn requires_a_fresh_read_before_changing_a_file() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("main.rs");
+        fs::write(&file, "one\n").expect("writes");
+        let projects = vec![dir.path().display().to_string()];
+        let mut queue = String::new();
+        let mut files = HashMap::new();
+        let mut ctx = ToolContext {
+            projects: &projects,
+            attachments: &[],
+            permission: Permission::Allow,
+            input_lock: InputLock::Open,
+            mcp: &[],
+            queue: &mut queue,
+            files: &mut files,
+        };
+        let edit = json!({
+            "path": "main.rs",
+            "edits": [{"old_text": "one", "new_text": "two"}]
+        });
+
+        let outcome = edit_file(&edit, &mut ctx);
+        assert!(!outcome.ok);
+        assert!(
+            outcome.output.contains("has not been read"),
+            "{}",
+            outcome.output
+        );
+        assert_eq!(fs::read_to_string(&file).expect("reads"), "one\n");
+
+        let read = read_file(&json!({"path": "main.rs"}), &mut ctx);
+        assert!(read.ok, "output: {}", read.output);
+        let stamp = read.file.expect("read returns a stamp");
+        assert_eq!(stamp.hash, content_hash(b"one\n"));
+
+        fs::write(&file, "outside change\n").expect("writes outside");
+        let outcome = edit_file(&edit, &mut ctx);
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .output
+                .contains("has changed since it was last read"),
+            "{}",
+            outcome.output
+        );
+        assert_eq!(
+            fs::read_to_string(&file).expect("reads"),
+            "outside change\n"
+        );
+
+        let read = read_file(&json!({"path": "main.rs"}), &mut ctx);
+        assert!(read.ok, "output: {}", read.output);
+        let outcome = edit_file(
+            &json!({
+                "path": "main.rs",
+                "edits": [{"old_text": "outside change", "new_text": "edited"}]
+            }),
+            &mut ctx,
+        );
+        assert!(outcome.ok, "output: {}", outcome.output);
+        let stamp = outcome.file.expect("edit returns a stamp");
+        assert_eq!(stamp.hash, content_hash(b"edited\n"));
+
+        let outcome = write_file(&json!({"path": "new.rs", "content": "fresh"}), &mut ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert!(outcome.file.is_some());
+
+        fs::write(&file, "changed again").expect("writes outside");
+        let outcome = write_file(&json!({"path": "main.rs", "content": "over"}), &mut ctx);
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .output
+                .contains("has changed since it was last read"),
+            "{}",
+            outcome.output
+        );
+        assert_eq!(fs::read_to_string(&file).expect("reads"), "changed again");
+    }
+
+    #[test]
+    fn keeps_read_output_inside_the_context_budget() {
+        let dir = tempdir().expect("temp dir");
+        let file = dir.path().join("big.txt");
+        let mut text = String::new();
+        for index in 0..400 {
+            writeln!(text, "{index:04}: {}\n", "x".repeat(60)).expect("writes line");
+        }
+        fs::write(&file, text).expect("writes file");
+        let projects = vec![dir.path().display().to_string()];
+        let mut queue = String::new();
+        let mut files = HashMap::new();
+        let mut ctx = ToolContext {
+            projects: &projects,
+            attachments: &[],
+            permission: Permission::Allow,
+            input_lock: InputLock::Open,
+            mcp: &[],
+            queue: &mut queue,
+            files: &mut files,
+        };
+        let outcome = read_file(&json!({"path": "big.txt"}), &mut ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
+        let body = rin_core::tool_result_body(&outcome.summary, &outcome.output);
+        assert!(!body.ends_with(rin_core::TOOL_RESULT_TRUNCATED));
+        assert!(outcome.output.contains("continue with start_line"));
+        let next: usize = outcome
+            .output
+            .rsplit_once("start_line ")
+            .and_then(|(_, tail)| tail.trim_end_matches(']').trim().parse().ok())
+            .expect("continue hint carries a line number");
+        let outcome = read_file(&json!({"path": "big.txt", "start_line": next}), &mut ctx);
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert!(outcome.output.starts_with(&format!("{next}: ")));
+    }
+
+    #[test]
+    fn keeps_the_terminal_tail_within_the_output_budget() {
+        let output = format!("head\n{}tail", "x".repeat(MAX_OUTPUT_CHARS * 2));
+        let truncated = truncate_output(&output);
+        assert!(truncated.starts_with("[earlier output omitted]\n"));
+        assert!(truncated.ends_with("tail"));
+        assert!(truncated.chars().count() < rin_core::TOOL_RESULT_MAX_CHARS);
+        let body = rin_core::tool_result_body("terminal cargo test, exit 0", &truncated);
+        assert!(!body.ends_with(rin_core::TOOL_RESULT_TRUNCATED));
     }
 
     #[test]
@@ -1853,15 +2114,20 @@ mod tests {
     fn edit_in(dir: &Path, args: &Value) -> ToolOutcome {
         let projects = vec![dir.display().to_string()];
         let mut queue = String::new();
-        let ctx = ToolContext {
+        let mut files = HashMap::new();
+        let mut ctx = ToolContext {
             projects: &projects,
             attachments: &[],
             permission: Permission::Allow,
             input_lock: InputLock::Open,
             mcp: &[],
             queue: &mut queue,
+            files: &mut files,
         };
-        edit_file(args, &ctx)
+        if let Some(path) = args.get("path") {
+            let _ = read_file(&json!({ "path": path }), &mut ctx);
+        }
+        edit_file(args, &mut ctx)
     }
 
     #[test]

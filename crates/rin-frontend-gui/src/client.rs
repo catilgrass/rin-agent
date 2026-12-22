@@ -4,7 +4,10 @@ use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rin_core::{DeltaKind, Hello, Message, PROTOCOL_VERSION, read_message, write_message};
+use rin_core::{
+    DeltaKind, FileStamp, Hello, Message, PROTOCOL_VERSION, ToolResultEvent, read_message,
+    write_message,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,6 +34,8 @@ pub enum BackendEvent {
         ok: bool,
         summary: String,
         output: String,
+        /// File fingerprint after a file tool handled a file.
+        file: Option<FileStamp>,
     },
     /// Rendered output snapshot from a running tool.
     ToolOutput { stream_id: u32, text: String },
@@ -59,6 +64,18 @@ pub enum BackendEvent {
 }
 
 impl BackendEvent {
+    /// Builds a tool result event from a protocol frame.
+    fn tool_result(stream_id: u32, result: ToolResultEvent) -> Self {
+        Self::ToolResult {
+            stream_id,
+            name: result.name,
+            ok: result.ok,
+            summary: result.summary,
+            output: result.output,
+            file: result.file,
+        }
+    }
+
     /// Returns whether the connection reader stops after this event.
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
@@ -155,16 +172,9 @@ pub fn spawn_reader(
                     },
                     false,
                 ),
-                Ok(Some(Message::ToolResult(result))) if result.stream_id == stream_id => (
-                    BackendEvent::ToolResult {
-                        stream_id,
-                        name: result.name,
-                        ok: result.ok,
-                        summary: result.summary,
-                        output: result.output,
-                    },
-                    false,
-                ),
+                Ok(Some(Message::ToolResult(result))) if result.stream_id == stream_id => {
+                    (BackendEvent::tool_result(stream_id, result), false)
+                }
                 Ok(Some(Message::ToolOutput(output))) if output.stream_id == stream_id => (
                     BackendEvent::ToolOutput {
                         stream_id,

@@ -1,6 +1,6 @@
 //! Loopback wire protocol: LEB128-length frames with an opcode and postcard payload.
 
-use crate::document::{InputLock, Permission};
+use crate::document::{FileStamp, InputLock, Permission};
 use crate::models::ReasoningEffort;
 use crate::request::ChatMessage;
 use serde::de::DeserializeOwned;
@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -134,6 +134,9 @@ pub struct ChatRequest {
     /// Input queue snapshot for queue tools.
     #[serde(default)]
     pub queue: String,
+    /// Latest file fingerprints recorded in the session document.
+    #[serde(default)]
+    pub files: Vec<FileStamp>,
 }
 
 /// Client request to cancel an active stream.
@@ -220,6 +223,9 @@ pub struct ToolResultEvent {
     pub summary: String,
     /// Tool output body.
     pub output: String,
+    /// File fingerprint after a file tool handled the file.
+    #[serde(default)]
+    pub file: Option<FileStamp>,
 }
 
 /// Rendered output snapshot from a running tool.
@@ -569,7 +575,7 @@ mod tests {
         ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::attachments::{Attachment, AttachmentKind};
-    use crate::document::{InputLock, Permission};
+    use crate::document::{FileStamp, InputLock, Permission};
     use crate::request::{ChatMessage, ChatRole, ChatToolCall};
     use std::io::Cursor;
 
@@ -617,18 +623,16 @@ mod tests {
             input_lock: InputLock::HalfOpen,
             projects: vec!["D:\\rin".to_string()],
             queue: "next".to_string(),
+            files: Vec::new(),
         }));
         round_trip(&Message::Stop(Stop { stream_id: 7 }));
-        round_trip(&Message::Delta(Delta {
-            stream_id: 7,
-            kind: DeltaKind::Text,
-            text: "Hi".to_string(),
-        }));
-        round_trip(&Message::Delta(Delta {
-            stream_id: 7,
-            kind: DeltaKind::Thinking,
-            text: "Thinking".to_string(),
-        }));
+        for (kind, text) in [(DeltaKind::Text, "Hi"), (DeltaKind::Thinking, "Thinking")] {
+            round_trip(&Message::Delta(Delta {
+                stream_id: 7,
+                kind,
+                text: text.to_string(),
+            }));
+        }
         round_trip(&Message::Done(Done {
             stream_id: 7,
             finish: FinishReason::Stop,
@@ -649,6 +653,7 @@ mod tests {
             ok: true,
             summary: "read src/main.rs, 3 lines".to_string(),
             output: "1: fn main() {}".to_string(),
+            file: None,
         }));
         round_trip(&Message::ToolOutput(ToolOutputEvent {
             stream_id: 7,
@@ -729,6 +734,37 @@ mod tests {
             input_lock: InputLock::HalfOpen,
             projects: Vec::new(),
             queue: String::new(),
+            files: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn round_trips_file_stamps() {
+        round_trip(&Message::ToolResult(ToolResultEvent {
+            stream_id: 9,
+            name: "read_file".to_string(),
+            ok: true,
+            summary: "read src/lib.rs, lines 1-1 of 1".to_string(),
+            output: "1: fn main() {}".to_string(),
+            file: Some(FileStamp {
+                path: "D:\\rin\\src\\lib.rs".to_string(),
+                hash: "abc123".to_string(),
+            }),
+        }));
+        round_trip(&Message::Chat(ChatRequest {
+            stream_id: 9,
+            messages: Vec::new(),
+            model: None,
+            provider: None,
+            reasoning_effort: None,
+            permission: Permission::ReadOnly,
+            input_lock: InputLock::Open,
+            projects: Vec::new(),
+            queue: String::new(),
+            files: vec![FileStamp {
+                path: "D:\\rin\\src\\lib.rs".to_string(),
+                hash: "abc123".to_string(),
+            }],
         }));
     }
 
