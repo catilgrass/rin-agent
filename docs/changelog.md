@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - Require a fresh `read_file` before `edit_file` or overwriting an existing file with `write_file`, and store the seen file hashes in session documents as `<!-- rin-file -->` comments
 - Stop `read_file` output at the context size with a `start_line` hint that continues the file
 - Keep the end of long terminal output within the context size instead of cutting it at the head
+- Retry failed requests automatically three times, show the retry count in the error bar, add retries from a button there, and keep the retry phase in the playing state
 
 ### Fixed
 

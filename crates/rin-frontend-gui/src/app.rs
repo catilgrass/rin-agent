@@ -80,6 +80,12 @@ const PREVIEW_TEXT_SIZE: f32 = 12.5;
 const PREVIEW_LINE_HEIGHT: f32 = PREVIEW_TEXT_SIZE * std::f32::consts::GOLDEN_RATIO;
 /// Fixed height of a half-folded preview that already fills its lines.
 const PREVIEW_HEIGHT: f32 = PREVIEW_LINE_HEIGHT * PREVIEW_COUNT as f32;
+/// Automatic retries after a request ends with an error instead of a stop.
+const AUTO_RETRIES: u32 = 3;
+/// Retries granted by one click of the error bar retry button.
+const RETRY_ADD: u32 = 3;
+/// Delay before an automatic retry starts.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Fixed rows after the context elements: tail, error, confirm, input and assistant settings.
 const CONTEXT_TRAILING_ITEMS: usize = 5;
 /// Item offsets of the fixed rows after the context elements.
@@ -384,6 +390,46 @@ struct StreamedResult {
     index: usize,
     summary: String,
     output: String,
+}
+
+/// Retry cycle for a request that ended with an error.
+struct RequestRetry {
+    /// Retries allowed in this cycle.
+    limit: u32,
+    /// Retries started in this cycle.
+    tried: u32,
+    /// Whether automatic retries still run; false once exhausted or cancelled.
+    active: bool,
+    /// Bumped on each schedule so a stale timer does nothing.
+    generation: u64,
+}
+
+impl RequestRetry {
+    const fn new() -> Self {
+        Self {
+            limit: AUTO_RETRIES,
+            tried: 0,
+            active: true,
+            generation: 0,
+        }
+    }
+
+    const fn can_retry(&self) -> bool {
+        self.active && self.tried < self.limit
+    }
+
+    const fn start_attempt(&mut self) -> bool {
+        if !self.can_retry() {
+            return false;
+        }
+        self.tried = self.tried.saturating_add(1);
+        true
+    }
+
+    const fn add(&mut self, extra: u32) {
+        self.limit = self.limit.saturating_add(extra);
+        self.active = true;
+    }
 }
 
 /// Active title-generation stream for a session still named `untitled`.
@@ -766,6 +812,7 @@ pub struct RinView {
     resume: bool,
     next_stream_id: u32,
     error: Option<String>,
+    retry: Option<RequestRetry>,
     host: IpAddr,
     port: u16,
     window_style: WindowStyle,
@@ -923,6 +970,7 @@ impl RinView {
             resume: false,
             next_stream_id: 1,
             error: startup.error.or(pinned_error).or(models_error),
+            retry: None,
             host,
             port,
             window_style,
@@ -1316,11 +1364,17 @@ impl RinView {
             self.input.update(cx, |state, cx| state.focus(window, cx));
             return;
         }
+        if self.is_retrying() {
+            self.cancel_retry(cx);
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            return;
+        }
         if self.pending_question.is_some() || self.conversation_len() == 0 {
             return;
         }
         self.commit_edit(cx);
         self.clear_error();
+        self.retry = None;
         let queue = self.input.read(cx).value().to_string();
         let round = self
             .session
@@ -2890,12 +2944,17 @@ impl RinView {
             }
             return;
         }
+        if self.is_retrying() {
+            self.cancel_retry(cx);
+            return;
+        }
         if self.pending_question.is_some() {
             let Some(answer) = self.answer_text(cx) else {
                 return;
             };
             self.commit_edit(cx);
             self.clear_error();
+            self.retry = None;
             let round = self
                 .pending_question
                 .as_ref()
@@ -2918,6 +2977,7 @@ impl RinView {
             if self.resume && self.conversation_len() > 0 {
                 self.commit_edit(cx);
                 self.clear_error();
+                self.retry = None;
                 let round = self
                     .session
                     .elements
@@ -2932,6 +2992,7 @@ impl RinView {
             } else if !self.pending_attachments.is_empty() {
                 self.commit_edit(cx);
                 self.clear_error();
+                self.retry = None;
                 let round = self.session.next_round();
                 let attachments = self.pending_attachments.clone();
                 let mut messages = build_chat_messages(&self.session);
@@ -2949,6 +3010,7 @@ impl RinView {
         };
         self.commit_edit(cx);
         self.clear_error();
+        self.retry = None;
         if self.run_slash_command(&segment.text, &rest, window, cx) {
             return;
         }
@@ -3032,6 +3094,7 @@ impl RinView {
             return;
         }
         let attachments = self.pending_attachments.clone();
+        self.retry = None;
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage::system(&body));
         messages.push(ChatMessage::user(message, &attachments));
@@ -3195,6 +3258,7 @@ impl RinView {
             return;
         };
         self.resume = true;
+        self.retry = None;
         let stop = Message::Stop(Stop { stream_id: live.id });
         let mut stream = &live.stop_stream;
         if let Err(error) = write_message(&mut stream, &stop) {
@@ -3290,9 +3354,11 @@ impl RinView {
                 detail,
             } => self.on_live_confirm(stream_id, id, title, detail, cx),
             BackendEvent::Done { stream_id } => self.on_live_done(stream_id, window, cx),
-            BackendEvent::Error { stream_id, message } => self.fail_stream(stream_id, message, cx),
+            BackendEvent::Error { stream_id, message } => {
+                self.fail_stream(stream_id, message, window, cx);
+            }
             BackendEvent::Closed { stream_id, message } => {
-                self.fail_stream(Some(stream_id), message, cx);
+                self.fail_stream(Some(stream_id), message, window, cx);
             }
         }
     }
@@ -3570,6 +3636,7 @@ impl RinView {
         self.live = None;
         self.clear_pending_confirm();
         self.resume = false;
+        self.retry = None;
         self.save_current_session(cx);
         if self.stick {
             self.context_list.scroll_to_end();
@@ -3623,7 +3690,13 @@ impl RinView {
         Some(index)
     }
 
-    fn fail_stream(&mut self, stream_id: Option<u32>, message: String, cx: &mut Context<'_, Self>) {
+    fn fail_stream(
+        &mut self,
+        stream_id: Option<u32>,
+        message: String,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let active = match stream_id {
             Some(id) => self.live.as_ref().is_some_and(|live| live.id == id),
             None => true,
@@ -3642,7 +3715,7 @@ impl RinView {
             self.clear_pending_confirm();
             self.resume = false;
             self.save_current_session(cx);
-            self.show_error(message, cx);
+            self.on_request_failed(message, window, cx);
         }
     }
 
@@ -3653,6 +3726,114 @@ impl RinView {
             self.context_list.scroll_to_end();
         }
         cx.notify();
+    }
+
+    fn is_retrying(&self) -> bool {
+        self.retry.as_ref().is_some_and(|retry| retry.active)
+    }
+
+    /// Records a failed request and starts or continues the automatic retry
+    /// cycle.
+    fn on_request_failed(&mut self, message: String, window: &Window, cx: &mut Context<'_, Self>) {
+        self.show_error(message, cx);
+        if self.retry.is_none() {
+            self.retry = Some(RequestRetry::new());
+        }
+        let can_retry = self.retry.as_ref().is_some_and(RequestRetry::can_retry);
+        if can_retry {
+            self.schedule_retry(window, cx);
+        } else {
+            if let Some(retry) = self.retry.as_mut() {
+                retry.active = false;
+            }
+            self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+            cx.notify();
+        }
+    }
+
+    /// Schedules the next automatic retry after a short delay.
+    fn schedule_retry(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        let Some(retry) = self.retry.as_mut() else {
+            return;
+        };
+        retry.generation = retry.generation.wrapping_add(1);
+        let generation = retry.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let timer = cx.update(|_window, cx| cx.background_executor().timer(RETRY_DELAY));
+            if let Ok(timer) = timer {
+                timer.await;
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.start_retry(generation, window, cx);
+            });
+        })
+        .detach();
+        self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+        cx.notify();
+    }
+
+    /// Starts the retry attempt scheduled for `generation`.
+    fn start_retry(&mut self, generation: u64, window: &Window, cx: &mut Context<'_, Self>) {
+        let scheduled = self.retry.as_ref().is_some_and(|retry| {
+            retry.active && retry.generation == generation && retry.can_retry()
+        });
+        if !scheduled {
+            return;
+        }
+        if self.live.is_some() || self.compact_stream.is_some() || self.pending_question.is_some() {
+            // Another activity took over while the retry waited; end the cycle
+            // instead of leaving the playing state stuck with no attempt running.
+            if let Some(retry) = self.retry.as_mut() {
+                retry.active = false;
+            }
+            self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+            cx.notify();
+            return;
+        }
+        let Some(retry) = self.retry.as_mut() else {
+            return;
+        };
+        if !retry.start_attempt() {
+            return;
+        }
+        let round = self
+            .session
+            .elements
+            .iter()
+            .filter_map(|element| element.round)
+            .max()
+            .unwrap_or(1);
+        let queue = self.input.read(cx).value().to_string();
+        let messages = build_chat_messages(&self.session);
+        self.clear_error();
+        if !self.send_chat(messages, round, queue, window, cx) {
+            let message = self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Cannot send the request".to_string());
+            self.on_request_failed(message, window, cx);
+            return;
+        }
+        self.save_current_session(cx);
+        cx.notify();
+    }
+
+    /// Stops pending automatic retries and leaves the error visible.
+    fn cancel_retry(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(retry) = self.retry.as_mut() {
+            retry.active = false;
+            retry.generation = retry.generation.wrapping_add(1);
+        }
+        self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+        cx.notify();
+    }
+
+    fn on_add_retries(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        let Some(retry) = self.retry.as_mut() else {
+            return;
+        };
+        retry.add(RETRY_ADD);
+        self.schedule_retry(window, cx);
     }
 
     fn needs_ai_title(&self) -> bool {
@@ -5446,6 +5627,7 @@ impl RinView {
         let Some(message) = self.error.as_deref() else {
             return div().into_any_element();
         };
+        let text = error_display(message, self.retry.as_ref());
         let dismiss = with_tooltip(
             Self::small_icon_button(s, "error-dismiss", icons::x(), tone(theme::FG, 0.6)),
             "Dismiss",
@@ -5453,6 +5635,18 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
             this.clear_error();
             cx.notify();
+        }));
+        let add_retries = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "error-add-retries",
+                icons::arrow_clockwise(),
+                tone(theme::FG, 0.7),
+            ),
+            "Add 3 retries",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.on_add_retries(window, cx);
         }));
         div()
             .flex()
@@ -5479,8 +5673,9 @@ impl RinView {
                     .min_w_0()
                     .text_size(s.px(11.5))
                     .text_color(tone(theme::RED, 0.95))
-                    .child(message.to_string()),
+                    .child(text),
             )
+            .when(self.retry.is_some(), |row| row.child(add_retries))
             .child(dismiss)
             .into_any_element()
     }
@@ -6763,7 +6958,7 @@ impl RinView {
 
     fn request_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
-        let playing = self.live.is_some() || self.compact_stream.is_some();
+        let playing = self.live.is_some() || self.compact_stream.is_some() || self.is_retrying();
         let can_request =
             !playing && self.pending_question.is_none() && self.conversation_len() > 0;
         let enabled = playing || can_request;
@@ -6771,6 +6966,8 @@ impl RinView {
             "Pause compacting"
         } else if self.live.is_some() {
             "Pause the request"
+        } else if self.is_retrying() {
+            "Stop retrying"
         } else if can_request {
             "Start a request"
         } else {
@@ -9053,6 +9250,19 @@ const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
     }
 }
 
+/// Text of the error bar, including how many retries ran for a failed request.
+fn error_display(message: &str, retry: Option<&RequestRetry>) -> String {
+    match retry {
+        Some(retry) if retry.active => format!(
+            "{message} (retrying {} of {})",
+            retry.tried.saturating_add(1).min(retry.limit),
+            retry.limit
+        ),
+        Some(retry) => format!("{message} (retried {} of {})", retry.tried, retry.limit),
+        None => message.to_string(),
+    }
+}
+
 /// Whether a half-folded preview holds enough text to fill its lines.
 ///
 /// Locking the height once it fills keeps streaming text from resizing the
@@ -9480,10 +9690,10 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX,
-        ZOOM_MIN, clean_title, clipboard_paths, compact_transcript, default_fold, drag_text_width,
-        near_handle, pinned_title_index, preview_fills_area, slash_candidates,
-        startup_session_path, zoom_after,
+        AUTO_RETRIES, FoldState, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
+        ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, clean_title, clipboard_paths,
+        compact_transcript, default_fold, drag_text_width, error_display, near_handle,
+        pinned_title_index, preview_fills_area, slash_candidates, startup_session_path, zoom_after,
     };
     use gpui::px;
     use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
@@ -9582,6 +9792,43 @@ mod tests {
         assert_eq!(FoldState::Half.next(), FoldState::Collapsed);
         assert_eq!(FoldState::Collapsed.next(), FoldState::Expanded);
         assert_eq!(FoldState::Expanded.next(), FoldState::Half);
+    }
+
+    #[test]
+    fn retries_requests_up_to_the_limit_and_adds_more() {
+        let mut retry = RequestRetry::new();
+        assert_eq!(retry.limit, AUTO_RETRIES);
+        assert!(retry.start_attempt());
+        assert!(retry.start_attempt());
+        assert!(retry.start_attempt());
+        assert!(!retry.start_attempt());
+        assert!(!retry.can_retry());
+        retry.active = false;
+        retry.add(RETRY_ADD);
+        assert!(retry.can_retry());
+        assert!(retry.start_attempt());
+        assert_eq!(retry.tried, 4);
+        assert_eq!(retry.limit, AUTO_RETRIES + RETRY_ADD);
+    }
+
+    #[test]
+    fn shows_retry_counts_in_the_error_line() {
+        let mut retry = RequestRetry::new();
+        assert_eq!(error_display("reset", None), "reset");
+        assert_eq!(
+            error_display("reset", Some(&retry)),
+            "reset (retrying 1 of 3)"
+        );
+        assert!(retry.start_attempt());
+        assert_eq!(
+            error_display("reset", Some(&retry)),
+            "reset (retrying 2 of 3)"
+        );
+        retry.active = false;
+        assert_eq!(
+            error_display("reset", Some(&retry)),
+            "reset (retried 1 of 3)"
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ macro_rules! icon_set {
 }
 
 icon_set!("regular";
+    arrow_clockwise => "arrow-clockwise",
     arrow_down => "arrow-down",
     arrows_in => "arrows-in",
     books => "books",
