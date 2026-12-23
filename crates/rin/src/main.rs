@@ -15,12 +15,16 @@ use std::process::ExitCode;
 use rin_backend::ServerConfig;
 use rin_core::WindowStyle;
 
-use crate::cli::{Cli, Frontend};
+use crate::cli::{Cli, Command, Frontend, USAGE};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    match Cli::parse(&args) {
-        Ok(cli) => dispatch(&cli),
+    match Command::parse(&args) {
+        Ok(Command::Run(cli)) => dispatch(&cli),
+        Ok(Command::Help) => {
+            eprint!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("rin: {error}");
             ExitCode::FAILURE

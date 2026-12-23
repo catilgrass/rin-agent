@@ -1,0 +1,43 @@
+Usage: rin [options]
+
+Starts the Rin backend and the selected frontend. With no options, Rin opens
+the GUI window and runs the backend alongside it.
+
+Options:
+  --frontend <gui|tui|disable>
+        Interface to open. `gui` is the window interface, `tui` is the
+        terminal interface and `disable` runs no frontend. Default: `gui`.
+
+  --backend[=<true|false>]
+        Run the backend. A bare `--backend` with no `--frontend` runs only the
+        backend. `--backend=false` leaves the backend out so the frontend
+        connects to one already running. Default: `true`.
+
+  --host <ip>
+        Address the backend listens on and the frontend connects to.
+        Default: `127.0.0.1`.
+
+  --port <port>
+        Port the backend listens on and the frontend connects to.
+        Default: `4797`.
+
+  --no-token-auth
+        Accept connections without the handshake token.
+
+  --window-style <windows|mac|tilingwm>
+        Window frame style for the GUI. Default: detected from this machine.
+
+  -h, --help
+        Print this usage text to stderr and exit.
+
+An option that takes a value accepts both `--name=value` and `--name value`.
+`--frontend=disable` together with `--backend=false` is rejected because
+nothing would run.
+
+Examples:
+  rin
+        Open the GUI window with the backend alongside it.
+  rin --backend
+        Run only the backend on 127.0.0.1:4797.
+  rin --backend=false
+        Open the GUI window against a backend that is already running.

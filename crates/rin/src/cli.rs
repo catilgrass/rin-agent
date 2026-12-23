@@ -40,6 +40,18 @@ pub struct Cli {
     pub window_style: Option<WindowStyle>,
 }
 
+/// Action the command line selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Run the program with the parsed settings.
+    Run(Cli),
+    /// Print the usage text and exit.
+    Help,
+}
+
+/// Usage text printed for `-h` and `--help`.
+pub const USAGE: &str = include_str!("usage.txt");
+
 /// A command line that cannot be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError(String);
@@ -132,7 +144,7 @@ impl<'a> Pickable<'a> for RawValue {
     }
 }
 
-impl Cli {
+impl Command {
     /// Parses the command line, excluding the program name.
     ///
     /// # Errors
@@ -142,7 +154,8 @@ impl Cli {
     pub fn parse(args: &[String]) -> Result<Self, CliError> {
         // UNWRAP: every option returns `Parsed`, whether given or absent, and none is required,
         // so the picker can only produce a value for each slot.
-        let (frontend, backend, host, port, no_token_auth, window_style, unmatched) = args
+        let (help, frontend, backend, host, port, no_token_auth, window_style, unmatched) = args
+            .pick(arg![help: Flag, 'h'])
             .pick(arg![frontend: RawValue])
             .pick(arg![backend: RawValue])
             .pick(arg![host: RawValue])
@@ -151,6 +164,11 @@ impl Cli {
             .pick(arg![window_style: RawValue])
             .pick(&UNMATCHED)
             .unwrap();
+
+        // Asking for help must not fail on the rest of the command line.
+        if help.bool() {
+            return Ok(Self::Help);
+        }
 
         if let Some(word) = unmatched.iter().next() {
             return Err(CliError::new(format!("no such argument: `{}`", word.raw)));
@@ -198,14 +216,14 @@ impl Cli {
 
         let (frontend, backend) = resolve(frontend, backend)?;
 
-        Ok(Self {
+        Ok(Self::Run(Cli {
             frontend,
             backend,
             host,
             port,
             token_auth: !no_token_auth.bool(),
             window_style,
-        })
+        }))
     }
 }
 
@@ -251,12 +269,19 @@ fn default_host() -> IpAddr {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliError, Frontend, WindowStyle};
+    use super::{Cli, CliError, Command, Frontend, WindowStyle};
     use std::net::{IpAddr, Ipv4Addr};
 
-    fn parse(args: &[&str]) -> Result<Cli, CliError> {
+    fn parse_command(args: &[&str]) -> Result<Command, CliError> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        Cli::parse(&args)
+        Command::parse(&args)
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, CliError> {
+        parse_command(args).map(|command| match command {
+            Command::Run(cli) => cli,
+            Command::Help => panic!("expected a run command"),
+        })
     }
 
     fn defaults(frontend: Frontend, backend: bool) -> Cli {
@@ -268,6 +293,16 @@ mod tests {
             token_auth: true,
             window_style: None,
         }
+    }
+
+    #[test]
+    fn help_selects_the_usage_text() {
+        assert_eq!(parse_command(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse_command(&["-h"]), Ok(Command::Help));
+        assert_eq!(
+            parse_command(&["--help", "--frontend=web"]),
+            Ok(Command::Help)
+        );
     }
 
     #[test]
