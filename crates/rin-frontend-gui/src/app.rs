@@ -17,8 +17,9 @@ use gpui::{
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
-    Subscription, Svg, UnderlineStyle, Window, WindowControlArea, canvas, div, ease_out_quint, img,
-    prelude::FluentBuilder as _, px, relative, rgb, svg,
+    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
+    WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px, relative,
+    rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -110,6 +111,16 @@ const RESIZE_FADE: Duration = Duration::from_millis(150);
 const SURFACE_FADE: Duration = Duration::from_millis(120);
 /// How far a popover travels up while it fades in, in logical pixels.
 const SURFACE_RISE: f32 = 4.;
+/// One turn of the preparing spinner.
+const PREPARING_SPIN: Duration = Duration::from_millis(900);
+/// One sweep of the metallic sheen across the preparing text.
+const PREPARING_SHEEN: Duration = Duration::from_millis(1800);
+/// Width of the metallic sheen band as a fraction of the preparing text.
+const PREPARING_SHEEN_WIDTH: f32 = 0.3;
+/// One cycle of the preparing trailing dots.
+const PREPARING_DOTS: Duration = Duration::from_millis(1600);
+/// Longest preparing status text kept before clipping.
+const PREPARING_CHARS_MAX: usize = 48;
 
 /// Identifies one question option: element index, question index, option index.
 type OptionKey = (usize, usize, usize);
@@ -405,13 +416,8 @@ struct LiveStream {
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
     streamed_result: Option<StreamedResult>,
-    active_tool: Option<LiveTool>,
-}
-
-/// Tool call whose execution has started but whose result has not arrived.
-struct LiveTool {
-    name: String,
-    summary: String,
+    /// Tool name the model is composing before execution starts.
+    preparing: Option<String>,
 }
 
 /// Provisional tool result element filled by live terminal output.
@@ -597,7 +603,16 @@ impl SessionTask {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
-            live.active_tool = None;
+            live.preparing = None;
+        }
+    }
+
+    fn on_preparing(&mut self, stream_id: u32, tool: &str) {
+        if !self.live_matches(stream_id) {
+            return;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.preparing = Some(tool.to_string());
         }
     }
 
@@ -622,10 +637,7 @@ impl SessionTask {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
-            live.active_tool = Some(LiveTool {
-                name: name.to_string(),
-                summary: summary.to_string(),
-            });
+            live.preparing = None;
         }
         if name == "terminal" {
             let running = format!("{head}, running");
@@ -699,7 +711,7 @@ impl SessionTask {
         }
         let body = tool_result_body(summary, output);
         if let Some(live) = self.live.as_mut() {
-            live.active_tool = None;
+            live.preparing = None;
         }
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
@@ -805,6 +817,7 @@ const fn backend_event_stream_id(event: &BackendEvent) -> Option<u32> {
         | BackendEvent::ToolOutput { stream_id, .. }
         | BackendEvent::Question { stream_id, .. }
         | BackendEvent::Round { stream_id }
+        | BackendEvent::Preparing { stream_id, .. }
         | BackendEvent::Queue { stream_id, .. }
         | BackendEvent::Confirm { stream_id, .. }
         | BackendEvent::Done { stream_id, .. }
@@ -4005,7 +4018,7 @@ impl RinView {
             thinking_index: None,
             assistant_index: None,
             streamed_result: None,
-            active_tool: None,
+            preparing: None,
         });
         self.clear_pending_confirm();
         self.resume = false;
@@ -4086,6 +4099,7 @@ impl RinView {
         let Some(live) = self.live.take() else {
             return;
         };
+        self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         self.resume = true;
         self.retry = None;
         if let Some(result) = live.streamed_result.as_ref() {
@@ -4193,6 +4207,9 @@ impl RinView {
                 self.on_live_question(stream_id, body, window, cx);
             }
             BackendEvent::Round { stream_id } => self.on_live_round(stream_id),
+            BackendEvent::Preparing { stream_id, tool } => {
+                self.on_live_preparing(stream_id, tool, cx);
+            }
             BackendEvent::Queue { stream_id, content } => {
                 self.on_live_queue(stream_id, &content, window, cx);
             }
@@ -4251,6 +4268,10 @@ impl RinView {
                 }
                 BackendEvent::Round { stream_id } => {
                     task.on_round(stream_id);
+                    false
+                }
+                BackendEvent::Preparing { stream_id, tool } => {
+                    task.on_preparing(stream_id, &tool);
                     false
                 }
                 BackendEvent::ToolCall {
@@ -4334,7 +4355,7 @@ impl RinView {
                 live.thinking_index = None;
                 live.assistant_index = None;
                 live.streamed_result = None;
-                live.active_tool = None;
+                live.preparing = None;
             }
             let parsed = content::parse_questions(&body);
             let index = task.session.elements.len();
@@ -4540,16 +4561,39 @@ impl RinView {
         self.finish_live_update(cx);
     }
 
+    fn on_live_preparing(&mut self, stream_id: u32, tool: String, cx: &mut Context<'_, Self>) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.id != stream_id || live.preparing.as_deref() == Some(tool.as_str()) {
+            return;
+        }
+        live.preparing = Some(tool);
+        self.refresh_tail_item(CONTEXT_TAIL_ITEM);
+        self.finish_live_update(cx);
+    }
+
+    fn clear_preparing(&mut self) {
+        if self
+            .live
+            .as_mut()
+            .and_then(|live| live.preparing.take())
+            .is_some()
+        {
+            self.refresh_tail_item(CONTEXT_TAIL_ITEM);
+        }
+    }
+
     fn on_live_round(&mut self, stream_id: u32) {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
+        self.clear_preparing();
         if let Some(live) = self.live.as_mut() {
             live.round_pending = true;
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
-            live.active_tool = None;
         }
     }
 
@@ -4577,6 +4621,7 @@ impl RinView {
         }
         let round = self.live_round();
         let summary = summary.trim();
+        self.clear_preparing();
         let head = if summary.is_empty() {
             name.to_string()
         } else {
@@ -4595,10 +4640,6 @@ impl RinView {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
-            live.active_tool = Some(LiveTool {
-                name: name.to_string(),
-                summary: summary.to_string(),
-            });
         }
         if name == "terminal" {
             // Create the running result element up front so its header shows
@@ -4713,9 +4754,7 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
-        if let Some(live) = self.live.as_mut() {
-            live.active_tool = None;
-        }
+        self.clear_preparing();
         let body = tool_result_body(live_result.summary, live_result.output);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
@@ -4755,13 +4794,13 @@ impl RinView {
             return;
         }
         let round = self.session.next_round();
+        self.clear_preparing();
         if let Some(live) = self.live.as_mut() {
             live.round = round;
             live.round_pending = false;
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
-            live.active_tool = None;
         }
         let parsed = content::parse_questions(&body);
         let index = self.session.elements.len();
@@ -4855,6 +4894,7 @@ impl RinView {
             return;
         }
         self.live = None;
+        self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         self.clear_pending_confirm();
         self.resume = false;
         self.retry = None;
@@ -4933,6 +4973,7 @@ impl RinView {
                 self.replace_context_body(result.index, body);
             }
             self.live = None;
+            self.refresh_tail_item(CONTEXT_TAIL_ITEM);
             self.clear_pending_confirm();
             self.resume = false;
             self.save_current_session(cx);
@@ -5259,6 +5300,7 @@ impl RinView {
             | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
             | BackendEvent::Round { .. }
+            | BackendEvent::Preparing { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
         }
@@ -5401,6 +5443,7 @@ impl RinView {
             buffer: String::new(),
             continue_after,
         });
+        self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         cx.notify();
     }
 
@@ -5429,10 +5472,12 @@ impl RinView {
                 let Some(stream) = self.compact_stream.take() else {
                     return;
                 };
+                self.refresh_tail_item(CONTEXT_TAIL_ITEM);
                 self.apply_compaction(&stream, window, cx);
             }
             BackendEvent::Error { message, .. } | BackendEvent::Closed { message, .. } => {
                 self.compact_stream = None;
+                self.refresh_tail_item(CONTEXT_TAIL_ITEM);
                 self.show_error(message, cx);
             }
             BackendEvent::Delta { .. }
@@ -5441,6 +5486,7 @@ impl RinView {
             | BackendEvent::ToolOutput { .. }
             | BackendEvent::Question { .. }
             | BackendEvent::Round { .. }
+            | BackendEvent::Preparing { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
         }
@@ -5450,6 +5496,7 @@ impl RinView {
         let Some(stream) = self.compact_stream.take() else {
             return;
         };
+        self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         let stop = Message::Stop(Stop {
             stream_id: stream.id,
         });
@@ -6076,50 +6123,13 @@ impl RinView {
             .unwrap_or_else(|| "rin".to_string())
     }
 
-    fn agent_activity(&self) -> Option<(Svg, String)> {
+    /// Text of the transient preparing hint shown above the tail divider.
+    fn preparing_status(&self) -> Option<String> {
         if self.compact_stream.is_some() {
-            return Some((icons::arrows_in(), "Compacting context".to_string()));
+            return Some("Compacting context".to_string());
         }
-        if let Some(live) = self.live.as_ref() {
-            if let Some(tool) = live.active_tool.as_ref() {
-                return Some(tool_activity(tool));
-            }
-            return Some((icons::brain(), "Thinking".to_string()));
-        }
-        if self.is_retrying() {
-            return Some((icons::arrow_clockwise(), "Retrying".to_string()));
-        }
-        if self.pending_question.is_some() {
-            return Some((icons::question(), "Waiting for answer".to_string()));
-        }
-        None
-    }
-
-    fn render_activity_status(&self, s: Scale) -> Option<AnyElement> {
-        let (icon, text) = self.agent_activity()?;
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(s.px(5.))
-                .h(s.px(22.))
-                .px(s.px(7.))
-                .rounded(s.px(4.))
-                .bg(tone(theme::ACCENT, 0.12))
-                .border_1()
-                .border_color(tone(theme::ACCENT, 0.22))
-                .child(icon.size(s.px(11.)).text_color(rgb(theme::ACCENT)))
-                .child(
-                    div()
-                        .max_w(s.px(220.))
-                        .truncate()
-                        .text_size(s.px(10.5))
-                        .text_color(rgb(theme::FG))
-                        .child(text),
-                )
-                .into_any_element(),
-        )
+        let tool = self.live.as_ref()?.preparing.as_deref()?;
+        preparing_label(tool)
     }
 
     fn render_top_bar(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
@@ -6157,7 +6167,6 @@ impl RinView {
             this.toggle_overlay(Overlay::Usage, window, cx);
         }));
         let reindex = Self::reindex_button(s, cx);
-        let activity = self.render_activity_status(s);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
@@ -6203,7 +6212,6 @@ impl RinView {
                     .items_center()
                     .gap(s.px(1.))
                     .flex_none()
-                    .when_some(activity, gpui::ParentElement::child)
                     .child(perm)
                     .child(reindex)
                     .child(usage)
@@ -6737,7 +6745,7 @@ impl RinView {
             return self.render_element(&mono, index, element, cx);
         }
         match index - element_count {
-            CONTEXT_TAIL_ITEM => Self::request_tail(Scale(self.zoom)),
+            CONTEXT_TAIL_ITEM => Self::request_tail(Scale(self.zoom), self.preparing_status()),
             CONTEXT_ERROR_ITEM => self.render_error(cx),
             CONTEXT_CONFIRM_ITEM => self.render_confirm_bar(&mono, cx),
             CONTEXT_INPUT_ITEM => self.render_input_box(window, cx),
@@ -7036,21 +7044,15 @@ impl RinView {
         }
     }
 
-    fn request_tail(s: Scale) -> AnyElement {
-        div()
-            .id("req-tail")
+    fn request_tail(s: Scale, status: Option<String>) -> AnyElement {
+        let divider = div()
             .group("req-tail")
             .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(6.))
-            .flex_none()
             .w_full()
-            .pt(s.px(10.))
-            .pb(s.px(6.))
-            .pl(s.px(8.))
-            .pr(s.px(16.))
             .child(div().flex_1().h(px(1.)).bg(rgb(theme::LINE)))
             .child(
                 icons::plugs_connected()
@@ -7062,8 +7064,8 @@ impl RinView {
             .child(
                 div()
                     .absolute()
-                    .left(s.px(14.))
-                    .right(s.px(14.))
+                    .left(px(0.))
+                    .right(px(0.))
                     .bottom_full()
                     .mb(s.px(2.))
                     .p(s.px(6.))
@@ -7078,7 +7080,134 @@ impl RinView {
                     .opacity(0.)
                     .group_hover("req-tail", |style| style.opacity(1.))
                     .child(sample::TAIL_NOTE),
+            );
+        div()
+            .id("req-tail")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .pt(s.px(10.))
+            .pb(s.px(6.))
+            .pl(s.px(8.))
+            .pr(s.px(16.))
+            .when_some(status, |tail, text| {
+                tail.child(div().mb(s.px(6.)).child(Self::preparing_row(s, &text)))
+            })
+            .child(divider)
+            .into_any_element()
+    }
+
+    /// Builds the collapsed-row preparing hint shown above the tail divider.
+    fn preparing_row(s: Scale, text: &str) -> AnyElement {
+        let spinner = icons::circle_notch()
+            .size(s.px(11.))
+            .text_color(rgb(theme::ACCENT))
+            .with_timed_transformation(
+                TimedTransformation::rotation(PREPARING_SPIN, Transformation::default())
+                    .with_max_fps(30.),
+            );
+        let chevron = icons::caret_right()
+            .size(s.px(9.))
+            .text_color(tone(theme::FG, 0.45));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
+            .w_full()
+            .min_w_0()
+            .h(s.px(18.))
+            .child(spinner)
+            .child(chevron)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Self::preparing_text(s, text))
+                    .child(Self::preparing_dots(s)),
             )
+            .into_any_element()
+    }
+
+    fn preparing_text(s: Scale, text: &str) -> AnyElement {
+        let chars: Vec<char> = text.chars().take(PREPARING_CHARS_MAX).collect();
+        let count = f32::from(u16::try_from(chars.len().max(1)).unwrap_or(u16::MAX));
+        let base = tone(theme::FG, 0.55);
+        let highlight = Hsla::from(rgb(theme::FG_STRONG));
+        let animation = Animation::new(PREPARING_SHEEN)
+            .repeat_synced()
+            .with_max_fps(30.);
+        let glyphs = chars.into_iter().enumerate().map(move |(index, ch)| {
+            let offset = f32::from(u16::try_from(index).unwrap_or(u16::MAX)) / count;
+            let text = if ch == ' ' {
+                "\u{a0}".to_string()
+            } else {
+                ch.to_string()
+            };
+            let glyph = div()
+                .flex_none()
+                .text_size(s.px(11.5))
+                .line_height(s.px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(base)
+                .child(text);
+            glyph.with_animation(
+                ("preparing-glyph", index),
+                animation.clone(),
+                move |glyph, value| {
+                    let phase = (value - offset).rem_euclid(1.0);
+                    let glow = if phase < PREPARING_SHEEN_WIDTH {
+                        (std::f32::consts::PI * phase / PREPARING_SHEEN_WIDTH).sin()
+                    } else {
+                        0.0
+                    };
+                    glyph.text_color(base.blend(highlight.opacity(glow * 0.85)))
+                },
+            )
+        });
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .children(glyphs)
+            .into_any_element()
+    }
+
+    fn preparing_dots(s: Scale) -> AnyElement {
+        let base = tone(theme::FG, 0.55);
+        let animation = Animation::new(PREPARING_DOTS).repeat_synced().with_steps(4);
+        let dot = |index: usize, threshold: f32| {
+            let dot = div()
+                .flex_none()
+                .text_size(s.px(11.5))
+                .line_height(s.px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(base)
+                .child(".");
+            if index == 0 {
+                return dot.into_any_element();
+            }
+            dot.with_animation(
+                ("preparing-dot", index),
+                animation.clone(),
+                move |dot, value| dot.opacity(if value + 0.01 >= threshold { 1.0 } else { 0.0 }),
+            )
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .child(dot(0, 0.0))
+            .child(dot(1, 0.25))
+            .child(dot(2, 0.5))
             .into_any_element()
     }
 
@@ -11562,36 +11691,15 @@ const fn mcp_status_tip(status: McpStatus) -> &'static str {
     }
 }
 
-fn tool_activity(tool: &LiveTool) -> (Svg, String) {
-    let detail = tool
-        .summary
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let with_detail = |verb: &str| {
-        if detail.is_empty() {
-            verb.to_string()
-        } else {
-            format!("{verb} {detail}")
-        }
-    };
-    match tool.name.as_str() {
-        "edit_file" | "write_file" => (icons::pencil_simple(), with_detail("Editing")),
-        "terminal" => (icons::terminal_window(), with_detail("Executing")),
-        "read_file" => (icons::eye(), with_detail("Reading")),
-        "search" => (icons::eye(), with_detail("Searching")),
-        "queue_read" | "queue_write" => (icons::list_checks(), "Updating queue".to_string()),
-        _ => {
-            let mut text = format!("Running {}", tool.name);
-            if !detail.is_empty() {
-                text.push(' ');
-                text.push_str(&detail);
-            }
-            (icons::wrench(), text)
-        }
+fn preparing_label(tool: &str) -> Option<String> {
+    match tool {
+        "edit_file" | "write_file" => Some("Preparing edit".to_string()),
+        "terminal" => Some("Preparing command".to_string()),
+        "read_file" => Some("Preparing read".to_string()),
+        "search" => Some("Preparing search".to_string()),
+        "queue_read" | "queue_write" => Some("Preparing queue update".to_string()),
+        "question" => None,
+        other => Some(format!("Preparing {other}")),
     }
 }
 
@@ -11677,11 +11785,11 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RETRIES, FoldState, LiveStream, LiveTool, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD,
-        RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN,
+        AUTO_RETRIES, FoldState, LiveStream, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
+        ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN,
         ansi_highlight_lines, clean_title, clipboard_paths, compact_transcript, default_fold,
         drag_text_width, error_display, format_elapsed, near_handle, pinned_title_index,
-        preview_fills_area, slash_candidates, startup_session_path, tool_activity, zoom_after,
+        preparing_label, preview_fills_area, slash_candidates, startup_session_path, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
@@ -11781,7 +11889,7 @@ mod tests {
                 thinking_index: None,
                 assistant_index: None,
                 streamed_result: None,
-                active_tool: None,
+                preparing: None,
             }),
             pending_confirm: None,
             pending_question: None,
@@ -12111,35 +12219,32 @@ mod tests {
     }
 
     #[test]
-    fn labels_live_tool_activity() {
-        let tool = |name: &str, summary: &str| LiveTool {
-            name: name.to_string(),
-            summary: summary.to_string(),
-        };
+    fn labels_tool_preparation() {
         assert_eq!(
-            tool_activity(&tool("edit_file", "src/main.rs")).1,
-            "Editing src/main.rs"
+            preparing_label("edit_file"),
+            Some("Preparing edit".to_string())
         );
         assert_eq!(
-            tool_activity(&tool("write_file", "src/lib.rs")).1,
-            "Editing src/lib.rs"
+            preparing_label("write_file"),
+            Some("Preparing edit".to_string())
         );
         assert_eq!(
-            tool_activity(&tool("terminal", "cargo test\nmore")).1,
-            "Executing cargo test"
+            preparing_label("terminal"),
+            Some("Preparing command".to_string())
         );
         assert_eq!(
-            tool_activity(&tool("search", "Agent status")).1,
-            "Searching Agent status"
+            preparing_label("search"),
+            Some("Preparing search".to_string())
         );
         assert_eq!(
-            tool_activity(&tool("queue_write", "queue")).1,
-            "Updating queue"
+            preparing_label("queue_write"),
+            Some("Preparing queue update".to_string())
         );
         assert_eq!(
-            tool_activity(&tool("mcp__ssh-mcp__bash", "")).1,
-            "Running mcp__ssh-mcp__bash"
+            preparing_label("mcp__ssh-mcp__bash"),
+            Some("Preparing mcp__ssh-mcp__bash".to_string())
         );
+        assert_eq!(preparing_label("question"), None);
     }
 
     #[test]

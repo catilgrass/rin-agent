@@ -166,7 +166,7 @@ pub fn complete(
             match event {
                 StreamEvent::Text(text) => emitter.delta(DeltaKind::Text, &text),
                 StreamEvent::Thinking(text) => emitter.delta(DeltaKind::Thinking, &text),
-                StreamEvent::ToolCallDelta { .. } => Ok(()),
+                StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => Ok(()),
             }
         };
         provider::stream_completion(
@@ -407,25 +407,33 @@ fn stream_round(
                     reasoning_content.push_str(&text);
                     emitter.delta(DeltaKind::Thinking, &text)
                 }
+                StreamEvent::ToolCallStart { name } => emitter.preparing(&name),
                 StreamEvent::ToolCallDelta {
                     index,
                     id,
                     name,
                     arguments,
                 } => {
-                    let call = calls.entry(index).or_insert_with(|| ProviderToolCall {
-                        id: String::new(),
-                        name: String::new(),
-                        arguments: String::new(),
-                    });
-                    if let Some(id) = id {
-                        call.id = id;
+                    let mut announced = None;
+                    {
+                        let call = calls.entry(index).or_insert_with(|| ProviderToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            arguments: String::new(),
+                        });
+                        if let Some(id) = id {
+                            call.id = id;
+                        }
+                        if let Some(name) = name.filter(|name| !name.is_empty()) {
+                            call.name.push_str(&name);
+                            announced = Some(call.name.clone());
+                        }
+                        if let Some(arguments) = arguments {
+                            call.arguments.push_str(&arguments);
+                        }
                     }
-                    if let Some(name) = name {
-                        call.name.push_str(&name);
-                    }
-                    if let Some(arguments) = arguments {
-                        call.arguments.push_str(&arguments);
+                    if let Some(tool) = announced {
+                        emitter.preparing(&tool)?;
                     }
                     Ok(())
                 }

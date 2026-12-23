@@ -12,6 +12,11 @@ const CLOSE: &str = "</\u{ff5c}DSML\u{ff5c}";
 pub enum DsmlEvent {
     /// Plain text that is safe to show or send to the model.
     Text(String),
+    /// A tool call whose invoke block opened, announced before its arguments finish.
+    ToolCallStart {
+        /// Tool name from the `invoke` tag.
+        name: String,
+    },
     /// A complete tool call recovered from DSML markup.
     ToolCall {
         /// Tool name from the `invoke` tag.
@@ -26,6 +31,8 @@ pub struct DsmlFilter {
     pending: String,
     parse_tool_calls: bool,
     saw_markup: bool,
+    /// Whether the invoke block at the pending cursor already announced its start.
+    announced_invoke: bool,
 }
 
 impl DsmlFilter {
@@ -37,6 +44,7 @@ impl DsmlFilter {
             pending: String::new(),
             parse_tool_calls,
             saw_markup: false,
+            announced_invoke: false,
         }
     }
 
@@ -113,7 +121,7 @@ impl DsmlFilter {
     }
 
     fn finish_invoke(
-        &self,
+        &mut self,
         cursor: &mut usize,
         tag_start: usize,
         tag: &DsmlTag,
@@ -125,12 +133,18 @@ impl DsmlFilter {
         else {
             return true;
         };
+        if self.parse_tool_calls && !self.announced_invoke {
+            flush_text(text, events);
+            events.push(DsmlEvent::ToolCallStart { name: name.clone() });
+            self.announced_invoke = true;
+        }
         let inner_start = *cursor;
         if let Some((close_start, close_len)) =
             find_closing_tag(&self.pending[inner_start..], "invoke")
         {
             let inner = &self.pending[inner_start..inner_start + close_start];
             *cursor = inner_start + close_start + close_len;
+            self.announced_invoke = false;
             if self.parse_tool_calls {
                 flush_text(text, events);
                 events.push(DsmlEvent::ToolCall {
@@ -143,6 +157,7 @@ impl DsmlFilter {
             let remainder = &self.pending[inner_start..];
             push_text(text, &strip_tags(remainder), true);
             *cursor = self.pending.len();
+            self.announced_invoke = false;
             true
         } else {
             *cursor = tag_start;
@@ -407,6 +422,7 @@ mod tests {
         for event in events {
             match event {
                 DsmlEvent::Text(chunk) => text.push_str(&chunk),
+                DsmlEvent::ToolCallStart { .. } => {}
                 DsmlEvent::ToolCall { name, arguments } => {
                     let parsed = serde_json::from_str(&arguments).expect("valid arguments");
                     calls.push((name, parsed));
@@ -434,6 +450,31 @@ mod tests {
                 "edit_file".to_string(),
                 json!({"path": "src/a.rs", "limit": 5})
             )]
+        );
+    }
+
+    #[test]
+    fn announces_a_tool_call_before_its_arguments_finish() {
+        let mut filter = DsmlFilter::new(true);
+        let head = concat!(
+            "<\u{ff5c}DSML\u{ff5c}invoke name=\"edit_file\">\n",
+            "<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">src/a.rs</\u{ff5c}DSML\u{ff5c}parameter>"
+        );
+        assert_eq!(
+            filter.push(head),
+            vec![DsmlEvent::ToolCallStart {
+                name: "edit_file".to_string(),
+            }]
+        );
+        let tail = "</\u{ff5c}DSML\u{ff5c}invoke>";
+        let events = filter.push(tail);
+        assert!(events.iter().any(|event| {
+            matches!(event, DsmlEvent::ToolCall { name, .. } if name == "edit_file")
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DsmlEvent::ToolCallStart { .. }))
         );
     }
 

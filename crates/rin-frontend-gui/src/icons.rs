@@ -32,6 +32,7 @@ icon_set!("regular";
     check => "check",
     check_square => "check-square",
     checks => "checks",
+    circle_notch => "circle-notch",
     clock => "clock",
     database => "database",
     desktop => "desktop",

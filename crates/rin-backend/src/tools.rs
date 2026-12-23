@@ -74,6 +74,8 @@ pub trait Emitter {
     fn delta(&mut self, kind: DeltaKind, text: &str) -> Result<(), String>;
     /// Announces the start of one model round.
     fn round(&mut self, index: u32) -> Result<(), String>;
+    /// Announces that the model started composing a tool call.
+    fn preparing(&mut self, tool: &str) -> Result<(), String>;
     /// Sends a tool call element.
     fn tool_call(&mut self, name: &str, summary: &str, arguments: &str) -> Result<(), String>;
     /// Sends a tool result element.
@@ -1787,6 +1789,10 @@ mod tests {
         }
 
         fn round(&mut self, _index: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn preparing(&mut self, _tool: &str) -> Result<(), String> {
             Ok(())
         }
 

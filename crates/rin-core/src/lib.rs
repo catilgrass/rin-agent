@@ -56,8 +56,9 @@ pub use paths::{cas_dir, config_dir, home_dir, sessions_dir};
 pub use protocol::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
     DeltaKind, Done, FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode,
-    PROTOCOL_VERSION, QuestionEvent, QueueEvent, ReindexRequest, RoundEvent, ServerError, Stop,
-    ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+    PROTOCOL_VERSION, PreparingEvent, QuestionEvent, QueueEvent, ReindexRequest, RoundEvent,
+    ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message,
+    write_message,
 };
 pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
 pub use request::{

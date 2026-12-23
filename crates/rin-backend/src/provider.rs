@@ -147,6 +147,11 @@ pub enum StreamEvent {
     Text(String),
     /// Model reasoning text.
     Thinking(String),
+    /// Tool call whose name arrived before its arguments finish.
+    ToolCallStart {
+        /// Tool name being composed.
+        name: String,
+    },
     /// Incremental tool call fragment.
     ToolCallDelta {
         /// Provider call index within the reply.
@@ -397,6 +402,9 @@ pub fn emit_dsml(
             } else {
                 StreamEvent::Text(text)
             })?,
+            DsmlEvent::ToolCallStart { name } => {
+                emit(StreamEvent::ToolCallStart { name })?;
+            }
             DsmlEvent::ToolCall { name, arguments } => {
                 emit(StreamEvent::ToolCallDelta {
                     index: DSML_TOOL_INDEX_BASE + *dsml_calls,
@@ -570,6 +578,7 @@ mod tests {
         match event {
             StreamEvent::Text(text) => format!("text:{text}"),
             StreamEvent::Thinking(text) => format!("thinking:{text}"),
+            StreamEvent::ToolCallStart { name } => format!("start:{name}"),
             StreamEvent::ToolCallDelta {
                 index,
                 id,
@@ -739,6 +748,15 @@ mod tests {
                 .any(|event| event.contains("edit_file") && event.contains("a.rs")),
             "events: {events:?}"
         );
+        let start = events
+            .iter()
+            .position(|event| event == "start:edit_file")
+            .expect("announces the tool call");
+        let call = events
+            .iter()
+            .position(|event| event.starts_with("tool:"))
+            .expect("emits the tool call");
+        assert!(start < call, "events: {events:?}");
     }
 
     #[test]
@@ -756,6 +774,10 @@ mod tests {
         );
         assert!(
             !events.iter().any(|event| event.starts_with("tool:")),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| event.starts_with("start:")),
             "{events:?}"
         );
         let text: String = events

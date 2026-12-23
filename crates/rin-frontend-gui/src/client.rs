@@ -42,6 +42,8 @@ pub enum BackendEvent {
     Question { stream_id: u32, body: String },
     /// Model round boundary.
     Round { stream_id: u32 },
+    /// Notice that the model is composing a tool call.
+    Preparing { stream_id: u32, tool: String },
     /// Input queue replacement.
     Queue { stream_id: u32, content: String },
     /// Blocking confirmation request.
@@ -156,78 +158,10 @@ pub fn spawn_reader(
         let mut reader = BufReader::new(stream);
         loop {
             let (event, terminal) = match read_message(&mut reader) {
-                Ok(Some(Message::Delta(delta))) if delta.stream_id == stream_id => (
-                    BackendEvent::Delta {
-                        stream_id,
-                        kind: delta.kind,
-                        text: delta.text,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::ToolCall(call))) if call.stream_id == stream_id => (
-                    BackendEvent::ToolCall {
-                        stream_id,
-                        name: call.name,
-                        summary: call.summary,
-                        arguments: call.arguments,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::ToolResult(result))) if result.stream_id == stream_id => {
-                    (BackendEvent::tool_result(stream_id, result), false)
-                }
-                Ok(Some(Message::ToolOutput(output))) if output.stream_id == stream_id => (
-                    BackendEvent::ToolOutput {
-                        stream_id,
-                        text: output.text,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::Question(question))) if question.stream_id == stream_id => (
-                    BackendEvent::Question {
-                        stream_id,
-                        body: question.body,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::Round(round))) if round.stream_id == stream_id => {
-                    (BackendEvent::Round { stream_id }, false)
-                }
-                Ok(Some(Message::Queue(queue))) if queue.stream_id == stream_id => (
-                    BackendEvent::Queue {
-                        stream_id,
-                        content: queue.content,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::Confirm(confirm))) if confirm.stream_id == stream_id => (
-                    BackendEvent::Confirm {
-                        stream_id,
-                        id: confirm.id,
-                        title: confirm.title,
-                        detail: confirm.detail,
-                    },
-                    false,
-                ),
-                Ok(Some(Message::Done(done))) if done.stream_id == stream_id => (
-                    BackendEvent::Done {
-                        stream_id,
-                        finish: done.finish,
-                    },
-                    true,
-                ),
-                Ok(Some(Message::Error(error)))
-                    if error.stream_id.is_none() || error.stream_id == Some(stream_id) =>
-                {
-                    (
-                        BackendEvent::Error {
-                            stream_id: Some(stream_id),
-                            message: error.message,
-                        },
-                        true,
-                    )
-                }
-                Ok(Some(_)) => continue,
+                Ok(Some(message)) => match stream_event(stream_id, message) {
+                    Some(event) => event,
+                    None => continue,
+                },
                 Ok(None) => (
                     BackendEvent::Closed {
                         stream_id,
@@ -249,6 +183,91 @@ pub fn spawn_reader(
             }
         }
     });
+}
+
+fn stream_event(stream_id: u32, message: Message) -> Option<(BackendEvent, bool)> {
+    let event = match message {
+        Message::Delta(delta) if delta.stream_id == stream_id => (
+            BackendEvent::Delta {
+                stream_id,
+                kind: delta.kind,
+                text: delta.text,
+            },
+            false,
+        ),
+        Message::ToolCall(call) if call.stream_id == stream_id => (
+            BackendEvent::ToolCall {
+                stream_id,
+                name: call.name,
+                summary: call.summary,
+                arguments: call.arguments,
+            },
+            false,
+        ),
+        Message::ToolResult(result) if result.stream_id == stream_id => {
+            (BackendEvent::tool_result(stream_id, result), false)
+        }
+        Message::ToolOutput(output) if output.stream_id == stream_id => (
+            BackendEvent::ToolOutput {
+                stream_id,
+                text: output.text,
+            },
+            false,
+        ),
+        Message::Question(question) if question.stream_id == stream_id => (
+            BackendEvent::Question {
+                stream_id,
+                body: question.body,
+            },
+            false,
+        ),
+        Message::Round(round) if round.stream_id == stream_id => {
+            (BackendEvent::Round { stream_id }, false)
+        }
+        Message::Preparing(preparing) if preparing.stream_id == stream_id => (
+            BackendEvent::Preparing {
+                stream_id,
+                tool: preparing.tool,
+            },
+            false,
+        ),
+        Message::Queue(queue) if queue.stream_id == stream_id => (
+            BackendEvent::Queue {
+                stream_id,
+                content: queue.content,
+            },
+            false,
+        ),
+        Message::Confirm(confirm) if confirm.stream_id == stream_id => (
+            BackendEvent::Confirm {
+                stream_id,
+                id: confirm.id,
+                title: confirm.title,
+                detail: confirm.detail,
+            },
+            false,
+        ),
+        Message::Done(done) if done.stream_id == stream_id => (
+            BackendEvent::Done {
+                stream_id,
+                finish: done.finish,
+            },
+            true,
+        ),
+        Message::Error(error)
+            if error.stream_id.is_none() || error.stream_id == Some(stream_id) =>
+        {
+            (
+                BackendEvent::Error {
+                    stream_id: Some(stream_id),
+                    message: error.message,
+                },
+                true,
+            )
+        }
+        _ => return None,
+    };
+    Some(event)
 }
 
 fn read_token() -> Result<Option<String>, String> {

@@ -412,6 +412,7 @@ mod tests {
         match event {
             StreamEvent::Text(text) => format!("text:{text}"),
             StreamEvent::Thinking(text) => format!("thinking:{text}"),
+            StreamEvent::ToolCallStart { name } => format!("start:{name}"),
             StreamEvent::ToolCallDelta {
                 index,
                 id,

@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -56,6 +56,8 @@ pub enum Opcode {
     ToolOutput = 15,
     /// Server model round boundary.
     Round = 16,
+    /// Server notice that the model is composing a tool call.
+    Preparing = 17,
 }
 
 impl Opcode {
@@ -86,6 +88,7 @@ impl Opcode {
             14 => Some(Self::Complete),
             15 => Some(Self::ToolOutput),
             16 => Some(Self::Round),
+            17 => Some(Self::Preparing),
             _ => None,
         }
     }
@@ -198,6 +201,15 @@ pub struct Done {
     pub stream_id: u32,
     /// Why the stream ended.
     pub finish: FinishReason,
+}
+
+/// Streamed notice that the model started composing a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparingEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Tool name being composed.
+    pub tool: String,
 }
 
 /// Error reported by the server for a connection or a stream.
@@ -351,6 +363,8 @@ pub enum Message {
     Question(QuestionEvent),
     /// Server model round boundary.
     Round(RoundEvent),
+    /// Server notice that the model is composing a tool call.
+    Preparing(PreparingEvent),
     /// Server input queue replacement.
     Queue(QueueEvent),
     /// Server blocking confirmation request.
@@ -428,6 +442,7 @@ impl Message {
             Self::ToolOutput(_) => Opcode::ToolOutput,
             Self::Question(_) => Opcode::Question,
             Self::Round(_) => Opcode::Round,
+            Self::Preparing(_) => Opcode::Preparing,
             Self::Queue(_) => Opcode::Queue,
             Self::Confirm(_) => Opcode::Confirm,
             Self::ConfirmReply(_) => Opcode::ConfirmReply,
@@ -456,6 +471,7 @@ impl Message {
             Self::ToolOutput(payload) => encode_payload(Opcode::ToolOutput, payload),
             Self::Question(payload) => encode_payload(Opcode::Question, payload),
             Self::Round(payload) => encode_payload(Opcode::Round, payload),
+            Self::Preparing(payload) => encode_payload(Opcode::Preparing, payload),
             Self::Queue(payload) => encode_payload(Opcode::Queue, payload),
             Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
             Self::ConfirmReply(payload) => encode_payload(Opcode::ConfirmReply, payload),
@@ -512,6 +528,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::ToolOutput => Message::ToolOutput(decode_payload(payload)?),
         Opcode::Question => Message::Question(decode_payload(payload)?),
         Opcode::Round => Message::Round(decode_payload(payload)?),
+        Opcode::Preparing => Message::Preparing(decode_payload(payload)?),
         Opcode::Queue => Message::Queue(decode_payload(payload)?),
         Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
         Opcode::ConfirmReply => Message::ConfirmReply(decode_payload(payload)?),
@@ -583,8 +600,9 @@ mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
         FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
-        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent, ServerError, Stop,
-        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+        PreparingEvent, QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent,
+        ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message,
+        write_message,
     };
     use crate::attachments::{Attachment, AttachmentKind};
     use crate::document::{FileStamp, InputLock, Permission};
@@ -627,6 +645,14 @@ mod tests {
         assert!(!FinishReason::NeedsDiscussed.allows_auto_send());
         assert!(!FinishReason::UnexpectedTermination.allows_auto_send());
         assert_eq!(FinishReason::default(), FinishReason::UnexpectedTermination);
+    }
+
+    #[test]
+    fn round_trips_preparing_message() {
+        round_trip(&Message::Preparing(PreparingEvent {
+            stream_id: 7,
+            tool: "edit_file".to_string(),
+        }));
     }
 
     #[test]
