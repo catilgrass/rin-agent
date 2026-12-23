@@ -7,8 +7,8 @@
 <p align="center"><b>- A simple, boring AI Agent in a single binary. -</b></p>
 
 <p align="center">
-  <a href="https://github.com/catilgrass/rin-agent/releases/download/v0.1.1/rin.exe"><img src="https://img.shields.io/badge/Download-Windows-78b393?style=for-the-badge" alt="Download for Windows" /></a>
-  <a href="https://github.com/catilgrass/rin-agent/releases/download/v0.1.1/rin"><img src="https://img.shields.io/badge/Download-Linux-78b393?style=for-the-badge" alt="Download for Linux" /></a>
+  <a href="https://github.com/catilgrass/rin-agent/releases/download/v0.2.0/rin.exe"><img src="https://img.shields.io/badge/Download-Windows-78b393?style=for-the-badge" alt="Download for Windows" /></a>
+  <a href="https://github.com/catilgrass/rin-agent/releases/download/v0.2.0/rin"><img src="https://img.shields.io/badge/Download-Linux-78b393?style=for-the-badge" alt="Download for Linux" /></a>
   <a href="https://github.com/catilgrass/rin-agent/releases"><img src="https://img.shields.io/badge/Release-History-e5c47d?style=for-the-badge" alt="Release History" /></a>
 </p>
 
