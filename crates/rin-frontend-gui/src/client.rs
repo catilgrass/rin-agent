@@ -5,8 +5,8 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rin_core::{
-    DeltaKind, FileStamp, Hello, Message, PROTOCOL_VERSION, ToolResultEvent, read_message,
-    write_message,
+    DeltaKind, FileStamp, FinishReason, Hello, Message, PROTOCOL_VERSION, ToolResultEvent,
+    read_message, write_message,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -52,7 +52,10 @@ pub enum BackendEvent {
         detail: String,
     },
     /// Stream completion.
-    Done { stream_id: u32 },
+    Done {
+        stream_id: u32,
+        finish: FinishReason,
+    },
     /// Error reported by the backend.
     Error {
         stream_id: Option<u32>,
@@ -206,9 +209,13 @@ pub fn spawn_reader(
                     },
                     false,
                 ),
-                Ok(Some(Message::Done(done))) if done.stream_id == stream_id => {
-                    (BackendEvent::Done { stream_id }, true)
-                }
+                Ok(Some(Message::Done(done))) if done.stream_id == stream_id => (
+                    BackendEvent::Done {
+                        stream_id,
+                        finish: done.finish,
+                    },
+                    true,
+                ),
                 Ok(Some(Message::Error(error)))
                     if error.stream_id.is_none() || error.stream_id == Some(stream_id) =>
                 {

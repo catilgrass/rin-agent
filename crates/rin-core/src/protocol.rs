@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -170,16 +170,25 @@ pub struct Delta {
     pub text: String,
 }
 
-/// Why a stream ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How a model stream ended and whether the queue may continue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
-    /// The model finished normally.
-    Stop,
-    /// The model hit its length limit.
-    Length,
-    /// The client cancelled the stream.
-    Stopped,
+    /// The assistant paused to discuss a question with the user.
+    NeedsDiscussed,
+    /// The assistant finished its turn normally.
+    Done,
+    /// The stream ended without an explicit completion status.
+    #[default]
+    UnexpectedTermination,
+}
+
+impl FinishReason {
+    /// Returns whether queued input may be sent after this finish.
+    #[must_use]
+    pub const fn allows_auto_send(self) -> bool {
+        matches!(self, Self::Done)
+    }
 }
 
 /// Stream completion frame.
@@ -603,6 +612,24 @@ mod tests {
     }
 
     #[test]
+    fn finish_reasons_allow_only_done_to_auto_send() {
+        for finish in [
+            FinishReason::NeedsDiscussed,
+            FinishReason::Done,
+            FinishReason::UnexpectedTermination,
+        ] {
+            round_trip(&Message::Done(Done {
+                stream_id: 7,
+                finish,
+            }));
+        }
+        assert!(FinishReason::Done.allows_auto_send());
+        assert!(!FinishReason::NeedsDiscussed.allows_auto_send());
+        assert!(!FinishReason::UnexpectedTermination.allows_auto_send());
+        assert_eq!(FinishReason::default(), FinishReason::UnexpectedTermination);
+    }
+
+    #[test]
     fn round_trips_every_message() {
         round_trip(&Message::Hello(Hello {
             version: PROTOCOL_VERSION,
@@ -639,7 +666,7 @@ mod tests {
         }
         round_trip(&Message::Done(Done {
             stream_id: 7,
-            finish: FinishReason::Stop,
+            finish: FinishReason::Done,
         }));
         round_trip(&Message::Error(ServerError {
             stream_id: Some(7),

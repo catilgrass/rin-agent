@@ -142,8 +142,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// How one agent stream ended.
 pub enum RunOutcome {
-    /// The assistant finished its turn.
+    /// The assistant finished its turn normally.
     Done,
+    /// The assistant paused to discuss a question with the user.
+    NeedsDiscussed,
     /// The stream was cancelled.
     Stopped,
 }
@@ -273,7 +275,7 @@ pub fn run(
         if let Some(question) = ordered.iter().find(|call| call.name == "question") {
             let body = tools::format_question(&question.arguments)?;
             emitter.question(&body)?;
-            return Ok(RunOutcome::Done);
+            return Ok(RunOutcome::NeedsDiscussed);
         }
         messages.push(ProviderMessage::assistant_tool_calls(
             &assistant_text,

@@ -236,26 +236,34 @@ fn run_complete(
     );
 }
 
+fn finish_message(stream_id: u32, result: Result<RunOutcome, String>) -> Message {
+    match result {
+        Ok(RunOutcome::Done) => Message::Done(Done {
+            stream_id,
+            finish: FinishReason::Done,
+        }),
+        Ok(RunOutcome::NeedsDiscussed) => Message::Done(Done {
+            stream_id,
+            finish: FinishReason::NeedsDiscussed,
+        }),
+        Ok(RunOutcome::Stopped) => Message::Done(Done {
+            stream_id,
+            finish: FinishReason::UnexpectedTermination,
+        }),
+        Err(message) => Message::Error(ServerError {
+            stream_id: Some(stream_id),
+            message,
+        }),
+    }
+}
+
 fn finish_stream(
     stream_id: u32,
     result: Result<RunOutcome, String>,
     writer: &Arc<Mutex<TcpStream>>,
     active: &ActiveStreams,
 ) {
-    let message = match result {
-        Ok(RunOutcome::Done) => Message::Done(Done {
-            stream_id,
-            finish: FinishReason::Stop,
-        }),
-        Ok(RunOutcome::Stopped) => Message::Done(Done {
-            stream_id,
-            finish: FinishReason::Stopped,
-        }),
-        Err(message) => Message::Error(ServerError {
-            stream_id: Some(stream_id),
-            message,
-        }),
-    };
+    let message = finish_message(stream_id, result);
     if let Err(error) = send(writer, &message) {
         eprintln!("rin: backend send failed: {error}");
     }
@@ -408,8 +416,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_connection, handle_connection_with_timeout};
-    use rin_core::{Hello, Message, PROTOCOL_VERSION, read_message, write_message};
+    use super::{finish_message, handle_connection, handle_connection_with_timeout};
+    use crate::agent::RunOutcome;
+    use rin_core::{
+        Done, FinishReason, Hello, Message, PROTOCOL_VERSION, read_message, write_message,
+    };
     use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::Duration;
@@ -440,6 +451,32 @@ mod tests {
         drop(client);
         server.join().expect("joins the server thread");
         reply
+    }
+
+    #[test]
+    fn maps_run_outcomes_to_finish_statuses() {
+        let done = |outcome, finish| {
+            matches!(
+                finish_message(1, Ok(outcome)),
+                Message::Done(Done {
+                    stream_id: 1,
+                    finish: actual,
+                }) if actual == finish
+            )
+        };
+        assert!(done(RunOutcome::Done, FinishReason::Done));
+        assert!(done(
+            RunOutcome::NeedsDiscussed,
+            FinishReason::NeedsDiscussed
+        ));
+        assert!(done(
+            RunOutcome::Stopped,
+            FinishReason::UnexpectedTermination
+        ));
+        assert!(matches!(
+            finish_message(1, Err("failed".to_string())),
+            Message::Error(error) if error.stream_id == Some(1)
+        ));
     }
 
     #[test]

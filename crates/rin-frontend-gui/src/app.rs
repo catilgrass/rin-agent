@@ -36,15 +36,15 @@ use rin_core::models::{
 };
 use rin_core::{
     AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
-    DeltaKind, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, McpConfig,
-    McpRef, McpStatus, Message, Permission, ReindexRequest, Session, SessionFile, SessionNode,
-    Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
-    add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages, build_opening,
-    build_project_opening, create_config, delete_config, delete_session, home_dir, internal_mcps,
-    is_ssh_directory, list_sessions, list_skills, load_pinned_directories, mcp, move_session,
-    new_session_path, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
-    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
-    take_lead, tool_result_body, update_config, write_message,
+    DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, InputLock,
+    McpConfig, McpRef, McpStatus, Message, Permission, ReindexRequest, Session, SessionFile,
+    SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX,
+    ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages,
+    build_opening, build_project_opening, create_config, delete_config, delete_session, home_dir,
+    internal_mcps, is_ssh_directory, list_sessions, list_skills, load_pinned_directories, mcp,
+    move_session, new_session_path, parse_ansi, rename_session, save_pinned_directories,
+    save_ui_state, session_relative_path, sessions_dir, should_auto_send, strip_ansi,
+    strip_dsml_markup, take_lead, tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -3784,7 +3784,9 @@ impl RinView {
                 title,
                 detail,
             } => self.on_live_confirm(stream_id, id, title, detail, cx),
-            BackendEvent::Done { stream_id } => self.on_live_done(stream_id, window, cx),
+            BackendEvent::Done { stream_id, finish } => {
+                self.on_live_done(stream_id, finish, window, cx);
+            }
             BackendEvent::Error { stream_id, message } => {
                 self.fail_stream(stream_id, message, window, cx);
             }
@@ -4115,7 +4117,13 @@ impl RinView {
         self.finish_live_update(cx);
     }
 
-    fn on_live_done(&mut self, stream_id: u32, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn on_live_done(
+        &mut self,
+        stream_id: u32,
+        finish: FinishReason,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
@@ -4129,7 +4137,7 @@ impl RinView {
         }
         cx.notify();
         self.maybe_start_title_stream(window, cx);
-        if self.pending_question.is_some() {
+        if !finish.allows_auto_send() || self.pending_question.is_some() {
             return;
         }
         if self.should_auto_compact() {
@@ -4414,7 +4422,7 @@ impl RinView {
                     title.buffer.push_str(&text);
                 }
             }
-            BackendEvent::Done { stream_id } if stream_id == active => {
+            BackendEvent::Done { stream_id, .. } if stream_id == active => {
                 let Some(title) = self.title_stream.take() else {
                     return;
                 };
