@@ -11,5 +11,8 @@ rin-core = { workspace = true }
 rin-frontend-gui = { workspace = true }
 rin-frontend-tui = { workspace = true }
 
+[build-dependencies]
+embed-resource = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

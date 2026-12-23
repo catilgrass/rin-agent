@@ -25,6 +25,7 @@ arg-picker = "0.4"
 async-channel = "2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+embed-resource = "3.0"
 getrandom = "0.4"
 gpui = "0.3.0"
 notify = "6"
