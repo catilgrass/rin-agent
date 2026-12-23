@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - Organize sessions into folders by naming them `folder/name`, drag sessions between folders, rename by full path, and open the session folder from the sessions sheet
 - Render terminal output with ANSI colors and attributes in the timeline while stripping escape sequences from model context, compaction and title input
 - Add MCP server management with drag-in MCP usage elements, configurable HTTP servers, sidebar status lights, process stop controls and embedded rin-mcp-manager
+- Show the current agent activity in the top bar before edits, during tool execution and while compacting
 
 ### Changed
 

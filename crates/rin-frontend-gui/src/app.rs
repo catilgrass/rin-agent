@@ -404,6 +404,13 @@ struct LiveStream {
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
     streamed_result: Option<StreamedResult>,
+    active_tool: Option<LiveTool>,
+}
+
+/// Tool call whose execution has started but whose result has not arrived.
+struct LiveTool {
+    name: String,
+    summary: String,
 }
 
 /// Provisional tool result element filled by live terminal output.
@@ -3594,6 +3601,7 @@ impl RinView {
             thinking_index: None,
             assistant_index: None,
             streamed_result: None,
+            active_tool: None,
         });
         self.clear_pending_confirm();
         self.resume = false;
@@ -3831,6 +3839,7 @@ impl RinView {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
+            live.active_tool = None;
         }
     }
 
@@ -3876,6 +3885,10 @@ impl RinView {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
+            live.active_tool = Some(LiveTool {
+                name: name.to_string(),
+                summary: summary.to_string(),
+            });
         }
         if name == "terminal" {
             // Create the running result element up front so its header shows
@@ -3990,6 +4003,9 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
+        if let Some(live) = self.live.as_mut() {
+            live.active_tool = None;
+        }
         let body = tool_result_body(live_result.summary, live_result.output);
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
@@ -4035,6 +4051,7 @@ impl RinView {
             live.thinking_index = None;
             live.assistant_index = None;
             live.streamed_result = None;
+            live.active_tool = None;
         }
         let parsed = content::parse_questions(&body);
         let index = self.session.elements.len();
@@ -5164,6 +5181,52 @@ impl RinView {
             .unwrap_or_else(|| "rin".to_string())
     }
 
+    fn agent_activity(&self) -> Option<(Svg, String)> {
+        if self.compact_stream.is_some() {
+            return Some((icons::arrows_in(), "Compacting context".to_string()));
+        }
+        if let Some(live) = self.live.as_ref() {
+            if let Some(tool) = live.active_tool.as_ref() {
+                return Some(tool_activity(tool));
+            }
+            return Some((icons::brain(), "Thinking".to_string()));
+        }
+        if self.is_retrying() {
+            return Some((icons::arrow_clockwise(), "Retrying".to_string()));
+        }
+        if self.pending_question.is_some() {
+            return Some((icons::question(), "Waiting for answer".to_string()));
+        }
+        None
+    }
+
+    fn render_activity_status(&self, s: Scale) -> Option<AnyElement> {
+        let (icon, text) = self.agent_activity()?;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(s.px(5.))
+                .h(s.px(22.))
+                .px(s.px(7.))
+                .rounded(s.px(4.))
+                .bg(tone(theme::ACCENT, 0.12))
+                .border_1()
+                .border_color(tone(theme::ACCENT, 0.22))
+                .child(icon.size(s.px(11.)).text_color(rgb(theme::ACCENT)))
+                .child(
+                    div()
+                        .max_w(s.px(220.))
+                        .truncate()
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::FG))
+                        .child(text),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_top_bar(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let title = self.session_title();
@@ -5199,6 +5262,7 @@ impl RinView {
             this.toggle_overlay(Overlay::Usage, window, cx);
         }));
         let reindex = Self::reindex_button(s, cx);
+        let activity = self.render_activity_status(s);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
@@ -5244,6 +5308,7 @@ impl RinView {
                     .items_center()
                     .gap(s.px(1.))
                     .flex_none()
+                    .when_some(activity, gpui::ParentElement::child)
                     .child(perm)
                     .child(reindex)
                     .child(usage)
@@ -10584,6 +10649,39 @@ const fn mcp_status_tip(status: McpStatus) -> &'static str {
     }
 }
 
+fn tool_activity(tool: &LiveTool) -> (Svg, String) {
+    let detail = tool
+        .summary
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let with_detail = |verb: &str| {
+        if detail.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{verb} {detail}")
+        }
+    };
+    match tool.name.as_str() {
+        "edit_file" | "write_file" => (icons::pencil_simple(), with_detail("Editing")),
+        "terminal" => (icons::terminal_window(), with_detail("Executing")),
+        "read_file" => (icons::eye(), with_detail("Reading")),
+        "search" => (icons::eye(), with_detail("Searching")),
+        "queue_read" | "queue_write" => (icons::list_checks(), "Updating queue".to_string()),
+        _ => {
+            let mut text = format!("Running {}", tool.name);
+            if !detail.is_empty() {
+                text.push(' ');
+                text.push_str(&detail);
+            }
+            (icons::wrench(), text)
+        }
+    }
+}
+
 fn custom_models_from_fetched(fetched: Vec<models::FetchedModel>) -> Vec<CustomModel> {
     fetched
         .into_iter()
@@ -10666,11 +10764,11 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RETRIES, FoldState, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
-        ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, clean_title,
-        clipboard_paths, compact_transcript, default_fold, drag_text_width, error_display,
-        format_elapsed, near_handle, pinned_title_index, preview_fills_area, slash_candidates,
-        startup_session_path, zoom_after,
+        AUTO_RETRIES, FoldState, LiveTool, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
+        ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines,
+        clean_title, clipboard_paths, compact_transcript, default_fold, drag_text_width,
+        error_display, format_elapsed, near_handle, pinned_title_index, preview_fills_area,
+        slash_candidates, startup_session_path, tool_activity, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
@@ -11000,6 +11098,38 @@ mod tests {
         assert_eq!(clipboard_paths("not a path"), None);
         assert_eq!(clipboard_paths("relative/file.txt"), None);
         assert_eq!(clipboard_paths(&root.path().display().to_string()), None);
+    }
+
+    #[test]
+    fn labels_live_tool_activity() {
+        let tool = |name: &str, summary: &str| LiveTool {
+            name: name.to_string(),
+            summary: summary.to_string(),
+        };
+        assert_eq!(
+            tool_activity(&tool("edit_file", "src/main.rs")).1,
+            "Editing src/main.rs"
+        );
+        assert_eq!(
+            tool_activity(&tool("write_file", "src/lib.rs")).1,
+            "Editing src/lib.rs"
+        );
+        assert_eq!(
+            tool_activity(&tool("terminal", "cargo test\nmore")).1,
+            "Executing cargo test"
+        );
+        assert_eq!(
+            tool_activity(&tool("search", "Agent status")).1,
+            "Searching Agent status"
+        );
+        assert_eq!(
+            tool_activity(&tool("queue_write", "queue")).1,
+            "Updating queue"
+        );
+        assert_eq!(
+            tool_activity(&tool("mcp__ssh-mcp__bash", "")).1,
+            "Running mcp__ssh-mcp__bash"
+        );
     }
 
     #[test]
