@@ -292,14 +292,6 @@ impl ScrollSpeed {
         }
     }
 
-    const fn page_factor(self) -> f32 {
-        match self {
-            Self::Slow => 0.55,
-            Self::Medium => 0.85,
-            Self::Fast => 1.25,
-        }
-    }
-
     const fn smooth_px(self) -> f32 {
         match self {
             Self::Slow => 24.,
@@ -486,7 +478,7 @@ struct ProviderRefresh {
 }
 
 /// How long two up/down presses count as a jump to the top or bottom.
-const CONTEXT_DOUBLE_PRESS: Duration = Duration::from_millis(450);
+const CONTEXT_DOUBLE_PRESS: Duration = Duration::from_millis(600);
 /// How long two f presses count as a fork key sequence.
 const CONTEXT_FORK_PRESS: Duration = Duration::from_millis(600);
 
@@ -630,9 +622,36 @@ enum ManagementDeletePending {
 struct ManagementState {
     region: ManagementRegion,
     indices: [usize; 3],
+    input_mode: ManagementInputMode,
     scroll: ScrollHandle,
     scroll_pending: bool,
     delete_pending: Option<ManagementDeletePending>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagementInputMode {
+    Keyboard,
+    Mouse,
+}
+
+impl ManagementState {
+    fn use_mouse(&mut self) -> bool {
+        let changed =
+            self.input_mode != ManagementInputMode::Mouse || self.delete_pending.is_some();
+        self.input_mode = ManagementInputMode::Mouse;
+        self.scroll_pending = false;
+        self.delete_pending = None;
+        changed
+    }
+
+    fn use_keyboard(&mut self) -> bool {
+        let changed = self.input_mode != ManagementInputMode::Keyboard;
+        self.input_mode = ManagementInputMode::Keyboard;
+        if changed {
+            self.scroll_pending = true;
+        }
+        changed
+    }
 }
 
 impl Default for ManagementState {
@@ -640,6 +659,7 @@ impl Default for ManagementState {
         Self {
             region: ManagementRegion::Directories,
             indices: [0; 3],
+            input_mode: ManagementInputMode::Keyboard,
             scroll: ScrollHandle::new(),
             scroll_pending: false,
             delete_pending: None,
@@ -742,6 +762,7 @@ struct SheetForm {
     kind: SheetFormKind,
     target: Option<PathBuf>,
     input: Entity<TextareaState>,
+    path_candidates: Vec<String>,
     error: Option<String>,
     _subscription: Subscription,
 }
@@ -1909,7 +1930,6 @@ impl RinView {
                 this.on_input_event(input, window, event, cx);
             },
         );
-        input.update(cx, |state, cx| state.focus(window, cx));
         (input, subscription)
     }
 
@@ -2055,6 +2075,7 @@ impl RinView {
     ) {
         Self::start_mcp_status_poll(cx);
         Self::start_index_status_poll(cx);
+        self.focus.focus(window, cx);
         self.sync_window_state(window, cx);
         if start_minimized {
             self.window.minimized = true;
@@ -2239,6 +2260,7 @@ impl RinView {
                 cx.notify();
             }
             InputEvent::Focus => {
+                self.command_line = None;
                 self.slash.dismissed = false;
                 cx.notify();
             }
@@ -2436,6 +2458,24 @@ impl RinView {
     }
 
     fn execute_command_line(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let typed = self
+            .command_line
+            .as_ref()
+            .map_or_else(String::new, |line| line.input.read(cx).value().to_string());
+        match parse_threshold_command(&typed) {
+            Ok(ThresholdCommand::Valid(value)) => {
+                self.run_command(CommandAction::AutoCompactThreshold(value), window, cx);
+                return;
+            }
+            Err(message) => {
+                if let Some(line) = self.command_line.as_mut() {
+                    line.error = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+            Ok(ThresholdCommand::MissingArgument | ThresholdCommand::NotThreshold) => {}
+        }
         let candidates = self.command_candidates(cx);
         let selected = self.command_line.as_ref().map_or(0, |line| line.selected);
         let Some(candidate) = candidates
@@ -2593,7 +2633,7 @@ impl RinView {
             }
         }
         if self.overlay != Overlay::None && !modifiers.modified() && key == "escape" {
-            self.dismiss_overlay(true, window, cx);
+            self.dismiss_overlay(window, cx);
             return true;
         }
         if modifiers.modified() {
@@ -2642,6 +2682,21 @@ impl RinView {
                 self.submit_sheet_form(window, cx);
                 if self.sheet_form.is_none() && self.overlay == Overlay::Sessions {
                     self.focus.focus(window, cx);
+                }
+                true
+            }
+            "tab"
+                if self
+                    .sheet_form
+                    .as_ref()
+                    .is_some_and(|form| form.kind == SheetFormKind::NewDirectory) =>
+            {
+                if let Some(candidate) = self
+                    .sheet_form
+                    .as_ref()
+                    .and_then(|form| form.path_candidates.first().cloned())
+                {
+                    self.accept_directory_candidate(&candidate, window, cx);
                 }
                 true
             }
@@ -2736,6 +2791,9 @@ impl RinView {
         let Some(command) = management_command(key) else {
             return false;
         };
+        if self.management.use_keyboard() {
+            cx.notify();
+        }
         match command {
             ManagementCommand::Up => self.move_management_selection(-1, cx),
             ManagementCommand::Down => self.move_management_selection(1, cx),
@@ -2797,6 +2855,7 @@ impl RinView {
     }
 
     fn open_management_create(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.management.use_keyboard();
         self.management.delete_pending = None;
         let kind = match self.management.region {
             ManagementRegion::Directories => SheetFormKind::NewDirectory,
@@ -2841,6 +2900,7 @@ impl RinView {
     }
 
     fn enter_multi_select_all(&mut self, cx: &mut Context<'_, Self>) {
+        let _ = self.management.use_keyboard();
         self.multi_select = true;
         self.management.region = ManagementRegion::Sessions;
         self.management.scroll_pending = true;
@@ -2957,13 +3017,18 @@ impl RinView {
     }
 
     fn is_management_row_selected(&self, region: ManagementRegion, index: usize) -> bool {
-        self.management_selection(region) == Some(index)
+        self.management.input_mode == ManagementInputMode::Keyboard
+            && self.management_selection(region) == Some(index)
     }
 
     fn activate_management_region(&mut self, region: ManagementRegion, cx: &mut Context<'_, Self>) {
-        if self.overlay == Overlay::Sessions && self.management.region != region {
-            self.management.region = region;
-            self.management.delete_pending = None;
+        if self.overlay != Overlay::Sessions {
+            return;
+        }
+        let region_changed = self.management.region != region;
+        let mode_changed = self.management.use_mouse();
+        self.management.region = region;
+        if region_changed || mode_changed {
             cx.notify();
         }
     }
@@ -2971,6 +3036,7 @@ impl RinView {
     fn switch_management_region(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
         let next = self.management.region.step(delta);
         if next != self.management.region {
+            let _ = self.management.use_keyboard();
             self.management.region = next;
             self.management.scroll_pending = true;
             self.management.delete_pending = None;
@@ -2992,12 +3058,19 @@ impl RinView {
         ) else {
             return false;
         };
+        let _ = self.management.use_keyboard();
         self.management.region = region;
         self.management.indices = indices;
         self.management.scroll_pending = true;
         self.management.delete_pending = None;
         cx.notify();
         true
+    }
+
+    fn note_management_mouse_activity(&mut self, cx: &mut Context<'_, Self>) {
+        if self.overlay == Overlay::Sessions && self.management.use_mouse() {
+            cx.notify();
+        }
     }
 
     fn toggle_overlay_from_navigation(
@@ -3008,6 +3081,10 @@ impl RinView {
     ) {
         let closing = self.overlay == overlay;
         self.toggle_overlay(overlay, window, cx);
+        if self.overlay == Overlay::Sessions {
+            let _ = self.management.use_keyboard();
+            self.management.scroll_pending = true;
+        }
         if closing && self.overlay == Overlay::None {
             self.focus.focus(window, cx);
         }
@@ -3291,7 +3368,7 @@ impl RinView {
 
     fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.delete_confirm.take().is_some() {
-            self.input.update(cx, |state, cx| state.focus(window, cx));
+            self.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -3317,7 +3394,7 @@ impl RinView {
             }
         }
         self.editing = None;
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.focus.focus(window, cx);
         if self.stick {
             self.context_list.scroll_to_end();
         }
@@ -4013,29 +4090,19 @@ impl RinView {
             self.provider_refresh = None;
         }
         if self.overlay == Overlay::Sessions {
-            self.management.scroll_pending = true;
+            let _ = self.management.use_mouse();
             self.refresh_sessions(cx);
             self.refresh_mcps();
-            self.focus.focus(window, cx);
-        } else if self.overlay == Overlay::Models {
-            self.focus.focus(window, cx);
-        } else {
-            self.input.update(cx, |state, cx| state.focus(window, cx));
         }
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.dismiss_overlay(false, window, cx);
+        self.dismiss_overlay(window, cx);
     }
 
-    fn dismiss_overlay(
-        &mut self,
-        focus_root: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let was_help = self.overlay == Overlay::Help;
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
             self.command_line = None;
@@ -4049,11 +4116,7 @@ impl RinView {
             self.effort_menu = MenuState::Closed;
             self.multi_select = false;
             self.checked_sessions.clear();
-            if focus_root || was_help {
-                self.focus.focus(window, cx);
-            } else {
-                self.input.update(cx, |state, cx| state.focus(window, cx));
-            }
+            self.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -4111,6 +4174,7 @@ impl RinView {
             self.overlay = Overlay::None;
             self.sheet_form = None;
             self.mcp_form = None;
+            self.focus.focus(window, cx);
             cx.notify();
             return;
         }
@@ -4158,7 +4222,6 @@ impl RinView {
         let queue = task.session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
-            state.focus(window, cx);
         });
         self.set_session(task.session);
         self.current_session = Some(path);
@@ -4196,6 +4259,7 @@ impl RinView {
             self.start_terminal_clock(index, cx);
         }
         self.context_list.scroll_to_end();
+        self.focus.focus(window, cx);
         self.request_reindex();
         cx.on_next_frame(window, |this, _window, cx| {
             if this.stick {
@@ -4362,6 +4426,7 @@ impl RinView {
             kind,
             target: None,
             input,
+            path_candidates: Vec::new(),
             error: None,
             _subscription: subscription,
         });
@@ -4379,11 +4444,39 @@ impl RinView {
             InputEvent::Change => {
                 if let Some(form) = self.sheet_form.as_mut() {
                     form.error = None;
+                    if form.kind == SheetFormKind::NewDirectory {
+                        let text = form.input.read(cx).value().to_string();
+                        form.path_candidates = directory_candidates(&text, home_dir().as_deref());
+                    }
                 }
                 cx.notify();
             }
             InputEvent::Focus | InputEvent::Blur => cx.notify(),
         }
+    }
+
+    fn accept_directory_candidate(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(input) = self.sheet_form.as_ref().map(|form| form.input.clone()) else {
+            return;
+        };
+        let cursor = path.len();
+        let value = path.to_string();
+        input.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+            state.focus(window, cx);
+        });
+        let candidates = directory_candidates(path, home_dir().as_deref());
+        if let Some(form) = self.sheet_form.as_mut() {
+            form.path_candidates = candidates;
+            form.error = None;
+        }
+        cx.notify();
     }
 
     fn submit_sheet_form(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -4751,7 +4844,6 @@ impl RinView {
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
-            state.focus(window, cx);
         });
         self.set_session(session);
         self.current_session = Some(path);
@@ -4768,6 +4860,7 @@ impl RinView {
         self.request_reindex();
         self.stick = true;
         self.context_list.scroll_to_end();
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -4995,6 +5088,7 @@ impl RinView {
             kind: SheetFormKind::RenameSession,
             target: Some(path),
             input,
+            path_candidates: Vec::new(),
             error: None,
             _subscription: subscription,
         });
@@ -5192,12 +5286,15 @@ impl RinView {
     }
 
     fn on_toggle_multi_select(&mut self, cx: &mut Context<'_, Self>) {
+        let keyboard = self.management.input_mode == ManagementInputMode::Keyboard;
         self.multi_select = !self.multi_select;
         self.management.delete_pending = None;
         if self.multi_select {
             self.sheet_form = None;
             self.management.region = ManagementRegion::Sessions;
-            self.management.scroll_pending = true;
+            if keyboard {
+                self.management.scroll_pending = true;
+            }
         } else {
             self.checked_sessions.clear();
         }
@@ -5239,6 +5336,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.command_line = None;
         if self.live.is_some()
             || self
                 .editing
@@ -7168,7 +7266,7 @@ impl RinView {
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.focus.focus(window, cx);
         self.context_list.scroll_to_end();
         self.request_reindex();
         cx.notify();
@@ -7489,14 +7587,12 @@ impl RinView {
     ) -> bool {
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
-        if modifiers.control
-            && !modifiers.alt
-            && !modifiers.shift
-            && !modifiers.platform
-            && !modifiers.function
-            && key == "c"
-        {
-            self.stop_terminal_task(cx);
+        if is_context_interrupt_shortcut(
+            &key,
+            modifiers.control,
+            modifiers.alt || modifiers.shift || modifiers.platform || modifiers.function,
+        ) {
+            self.interrupt_current_session(cx);
             return true;
         }
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
@@ -7515,11 +7611,15 @@ impl RinView {
                 self.cycle_context_scroll_speed(cx);
                 return true;
             }
-            if key == "i" {
+            if is_context_input_edit_shortcut(&key, true) {
                 self.focus_input_editor(window, cx);
                 return true;
             }
             return false;
+        }
+        if is_context_element_edit_key(&key) {
+            self.edit_selected_context_element(window, cx);
+            return true;
         }
         match key.as_str() {
             "up" => self.handle_context_direction(ScrollDirection::Up, event.is_held, cx),
@@ -7534,10 +7634,6 @@ impl RinView {
             }
             "enter" => {
                 self.continue_playback(window, cx);
-                true
-            }
-            "i" | "f2" => {
-                self.edit_selected_context_element(window, cx);
                 true
             }
             "space" => {
@@ -7562,14 +7658,16 @@ impl RinView {
         cx.notify();
     }
 
-    fn stop_terminal_task(&mut self, cx: &mut Context<'_, Self>) {
-        if self
-            .live
-            .as_ref()
-            .and_then(|live| live.streamed_result.as_ref())
-            .is_some()
-        {
+    fn interrupt_current_session(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(path) = self.current_session.clone() {
+            self.pause_session(&path, cx);
+        } else if self.live.is_some() {
             self.stop_stream(cx);
+        } else if self.compact_stream.is_some() {
+            self.cancel_compact_stream();
+            cx.notify();
+        } else if self.is_retrying() {
+            self.cancel_retry(cx);
         }
     }
 
@@ -7577,6 +7675,9 @@ impl RinView {
         self.clear_context_transient();
         self.context_view.last_jump = None;
         if self.live.is_none() && self.compact_stream.is_none() && !self.is_retrying() {
+            if self.input.read(cx).value().trim().is_empty() && self.conversation_len() > 0 {
+                self.resume = true;
+            }
             self.toggle_play(window, cx);
         }
     }
@@ -7600,18 +7701,28 @@ impl RinView {
             self.jump_context_extreme(direction, cx);
         } else {
             self.context_view.last_jump = Some((direction, now));
-            let viewport = self.context_list.viewport_bounds().size.height;
-            let distance = context_page_distance(viewport, self.context_view.speed);
-            self.scroll_context_by(direction, distance, cx);
+            self.step_context_selection(direction, cx);
         }
         true
+    }
+
+    fn step_context_selection(&mut self, direction: ScrollDirection, cx: &mut Context<'_, Self>) {
+        let len = self.session.elements.len();
+        let Some(next) = step_context_index(self.context_view.selected, len, direction) else {
+            self.set_context_selection(None);
+            cx.notify();
+            return;
+        };
+        self.set_context_selection(Some(next));
+        self.context_list.scroll_to_reveal_item(next);
+        cx.notify();
     }
 
     fn page_context_scroll(&mut self, direction: ScrollDirection, cx: &mut Context<'_, Self>) {
         self.clear_context_transient();
         self.context_view.last_jump = None;
         let viewport = self.context_list.viewport_bounds().size.height;
-        let distance = context_page_distance(viewport, self.context_view.speed);
+        let distance = context_page_distance(viewport);
         self.scroll_context_by(direction, distance, cx);
     }
 
@@ -7729,6 +7840,7 @@ impl RinView {
     }
 
     fn focus_input_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.command_line = None;
         self.clear_context_transient();
         self.context_view.last_jump = None;
         self.input.update(cx, |state, cx| state.focus(window, cx));
@@ -12689,7 +12801,9 @@ impl RinView {
                 .as_ref()
                 .is_some_and(|form| form.kind == kind),
         };
-        let focused = self.overlay == Overlay::Sessions && self.management.region == section.region;
+        let focused = self.overlay == Overlay::Sessions
+            && self.management.input_mode == ManagementInputMode::Keyboard
+            && self.management.region == section.region;
         let region = section.region;
         let kind = section.kind;
         let new_button = with_tooltip(
@@ -12784,7 +12898,7 @@ impl RinView {
             .appearance(false)
             .bordered(false)
             .w_full()
-            .font_family(mono)
+            .font_family(mono.clone())
             .text_size(s.px(11.))
             .line_height(s.px(20.))
             .text_color(rgb(theme::fg_strong()));
@@ -12831,20 +12945,23 @@ impl RinView {
             .bg(rgb(theme::bg_editor()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
-            .child(field)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(s.px(2.))
-                    .when(form.kind == SheetFormKind::NewDirectory, |row| {
-                        row.child(browse)
-                    })
-                    .child(cancel)
-                    .child(confirm),
-            );
+            .child(field);
+        if form.kind == SheetFormKind::NewDirectory && !form.path_candidates.is_empty() {
+            column = column.child(self.render_directory_candidates(s, &mono, cx));
+        }
+        column = column.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(s.px(2.))
+                .when(form.kind == SheetFormKind::NewDirectory, |row| {
+                    row.child(browse)
+                })
+                .child(cancel)
+                .child(confirm),
+        );
         if let Some(error) = form.error.as_deref() {
             column = column.child(
                 div()
@@ -12854,6 +12971,50 @@ impl RinView {
             );
         }
         column.into_any_element()
+    }
+
+    fn render_directory_candidates(
+        &self,
+        s: Scale,
+        mono: &SharedString,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let Some(form) = self.sheet_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let rows = form
+            .path_candidates
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let candidate = path.clone();
+                div()
+                    .id(("sheet-path-candidate", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(4.))
+                    .px(s.px(4.))
+                    .py(s.px(3.))
+                    .rounded(s.px(3.))
+                    .cursor_pointer()
+                    .when(index == 0, |row| row.bg(tone(theme::accent(), 0.10)))
+                    .hover(|style| style.bg(rgb(theme::bg_hover())))
+                    .font_family(mono.clone())
+                    .text_size(s.px(10.))
+                    .text_color(rgb(theme::fg_dim()))
+                    .child(div().min_w_0().truncate().child(path.clone()))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                        this.accept_directory_candidate(&candidate, window, cx);
+                    }))
+            });
+        div()
+            .id("sheet-path-candidates")
+            .flex()
+            .flex_col()
+            .gap(s.px(1.))
+            .children(rows)
+            .into_any_element()
     }
 
     fn render_mcp_form(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
@@ -13842,6 +14003,12 @@ impl Render for RinView {
             .id("root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .capture_any_mouse_down(cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                this.note_management_mouse_activity(cx);
+            }))
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, _window, cx| {
+                this.note_management_mouse_activity(cx);
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.attach_paths(paths.paths(), cx);
             }))
@@ -13976,7 +14143,7 @@ fn command_candidates_for(models: &[CommandModel]) -> Vec<CommandCandidate> {
         "Disable automatic context compaction".to_string(),
         CommandAction::AutoCompact { enabled: false },
     );
-    for percent in 50..=95 {
+    for percent in [50_u8, 75, 95] {
         push(
             format!(":auto-compact-threshold {percent}"),
             format!("Compact at {percent}% context usage"),
@@ -13984,6 +14151,39 @@ fn command_candidates_for(models: &[CommandModel]) -> Vec<CommandCandidate> {
         );
     }
     candidates
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThresholdCommand {
+    NotThreshold,
+    MissingArgument,
+    Valid(u8),
+}
+
+fn parse_threshold_command(text: &str) -> Result<ThresholdCommand, String> {
+    let Some(rest) = text.trim().strip_prefix(':') else {
+        return Ok(ThresholdCommand::NotThreshold);
+    };
+    let mut parts = rest.split_whitespace();
+    let Some(command) = parts.next() else {
+        return Ok(ThresholdCommand::NotThreshold);
+    };
+    if !command.eq_ignore_ascii_case("auto-compact-threshold") {
+        return Ok(ThresholdCommand::NotThreshold);
+    }
+    let Some(argument) = parts.next() else {
+        return Ok(ThresholdCommand::MissingArgument);
+    };
+    if parts.next().is_some() {
+        return Err("Threshold must be a single integer from 50 to 95".to_string());
+    }
+    let Ok(value) = argument.parse::<u8>() else {
+        return Err("Threshold must be an integer from 50 to 95".to_string());
+    };
+    if !(50..=95).contains(&value) {
+        return Err("Threshold must be between 50 and 95".to_string());
+    }
+    Ok(ThresholdCommand::Valid(value))
 }
 
 fn filter_command_candidates(
@@ -14781,12 +14981,183 @@ fn session_depth_px(s: Scale, depth: usize) -> Pixels {
     s.px(depth.mul_add(14., 4.))
 }
 
-fn context_page_distance(viewport: Pixels, speed: ScrollSpeed) -> Pixels {
-    px(viewport.as_f32().max(120.) * speed.page_factor())
+const DIRECTORY_CANDIDATE_LIMIT: usize = 8;
+
+const fn path_separators() -> &'static [char] {
+    #[cfg(windows)]
+    {
+        &['/', '\\']
+    }
+    #[cfg(not(windows))]
+    {
+        &['/']
+    }
+}
+
+fn split_directory_prefix(input: &str, separators: &[char]) -> Option<(String, String, char)> {
+    let (index, separator) = input
+        .char_indices()
+        .rev()
+        .find(|(_, character)| separators.contains(character))?;
+    let split = index + separator.len_utf8();
+    Some((
+        input[..split].to_string(),
+        input[split..].to_string(),
+        separator,
+    ))
+}
+
+fn normalize_path_separators(text: &str, separator: char, separators: &[char]) -> String {
+    text.chars()
+        .map(|character| {
+            if separators.contains(&character) {
+                separator
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn directory_name_matches(name: &str, prefix: &str, case_insensitive: bool) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if case_insensitive {
+        name.to_lowercase().starts_with(&prefix.to_lowercase())
+    } else {
+        name.starts_with(prefix)
+    }
+}
+
+fn filter_directory_candidates(
+    entries: &[String],
+    parent: &str,
+    prefix: &str,
+    separator: char,
+    case_insensitive: bool,
+    limit: usize,
+) -> Vec<String> {
+    let show_hidden = prefix.starts_with('.');
+    let mut names: Vec<&String> = entries
+        .iter()
+        .filter(|name| !name.is_empty() && (show_hidden || !name.starts_with('.')))
+        .filter(|name| directory_name_matches(name, prefix, case_insensitive))
+        .collect();
+    names.sort_by(|left, right| {
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    names
+        .into_iter()
+        .take(limit)
+        .map(|name| format!("{parent}{name}{separator}"))
+        .collect()
+}
+
+fn home_path_input<'a>(input: &'a str, separators: &[char]) -> Option<(char, &'a str)> {
+    let prefixes: &[(&str, char)] = if separators.contains(&'\\') {
+        &[("~/", '/'), ("~\\", '\\')]
+    } else {
+        &[("~/", '/')]
+    };
+    prefixes
+        .iter()
+        .find_map(|&(prefix, separator)| input.strip_prefix(prefix).map(|rest| (separator, rest)))
+}
+
+fn directory_candidates(input: &str, home: Option<&Path>) -> Vec<String> {
+    if input.is_empty() || is_ssh_directory(input.trim_start()) {
+        return Vec::new();
+    }
+    let separators = path_separators();
+    let main_separator = std::path::MAIN_SEPARATOR;
+    let (parent, prefix, separator) = if input == "~" {
+        let Some(home) = home else {
+            return Vec::new();
+        };
+        if !home.is_dir() {
+            return Vec::new();
+        }
+        let home_text =
+            normalize_path_separators(&home.to_string_lossy(), main_separator, separators);
+        let trimmed = home_text.trim_end_matches(main_separator);
+        return vec![format!("{trimmed}{main_separator}")];
+    } else if let Some((separator, rest)) = home_path_input(input, separators) {
+        let Some(home) = home else {
+            return Vec::new();
+        };
+        let home_text = normalize_path_separators(&home.to_string_lossy(), separator, separators);
+        let trimmed = home_text.trim_end_matches(separator);
+        let combined = format!("{trimmed}{separator}{rest}");
+        let Some(parts) = split_directory_prefix(&combined, separators) else {
+            return Vec::new();
+        };
+        parts
+    } else {
+        let Some(parts) = split_directory_prefix(input, separators) else {
+            return Vec::new();
+        };
+        parts
+    };
+    let Ok(entries) = fs::read_dir(Path::new(&parent)) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    filter_directory_candidates(
+        &names,
+        &parent,
+        &prefix,
+        separator,
+        cfg!(windows),
+        DIRECTORY_CANDIDATE_LIMIT,
+    )
+}
+
+fn context_page_distance(viewport: Pixels) -> Pixels {
+    px(viewport.as_f32().max(120.))
+}
+
+fn step_context_index(
+    current: Option<usize>,
+    len: usize,
+    direction: ScrollDirection,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(current) = current else {
+        return Some(match direction {
+            ScrollDirection::Up => len - 1,
+            ScrollDirection::Down => 0,
+        });
+    };
+    let current = current.min(len - 1);
+    Some(match direction {
+        ScrollDirection::Up => current.saturating_sub(1),
+        ScrollDirection::Down => (current + 1).min(len - 1),
+    })
 }
 
 const fn context_smooth_distance(speed: ScrollSpeed) -> Pixels {
     px(speed.smooth_px())
+}
+
+const fn is_context_element_edit_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("f2")
+}
+
+const fn is_context_input_edit_shortcut(key: &str, shift: bool) -> bool {
+    shift && key.eq_ignore_ascii_case("i")
+}
+
+const fn is_context_interrupt_shortcut(key: &str, control: bool, other_modifiers: bool) -> bool {
+    control && !other_modifiers && key.eq_ignore_ascii_case("c")
 }
 
 const HELP_NAVIGATION: &[(&str, &str)] = &[
@@ -14799,7 +15170,10 @@ const HELP_NAVIGATION: &[(&str, &str)] = &[
         "Switch the active management region",
     ),
     ("Hover", "Activate the hovered management region"),
-    ("Esc", "Close popups, cancel forms, or leave the editor"),
+    (
+        "Esc",
+        "Close popups, the command bar, forms, or leave the editor",
+    ),
     (":", "Open the bottom command bar"),
 ];
 
@@ -14821,21 +15195,24 @@ const HELP_MANAGEMENT: &[(&str, &str)] = &[
 const HELP_SCROLLING: &[(&str, &str)] = &[
     (
         "Up, Down",
-        "Page once; double press jumps to the top or bottom",
+        "Select the previous or next element; double press jumps to the top or bottom",
     ),
-    ("Hold Up or Down", "Smooth scroll continuously"),
-    ("PageUp, PageDown", "Page up or down"),
+    (
+        "Hold Up or Down",
+        "Smooth scroll and step the focused element",
+    ),
+    ("PageUp, PageDown", "Page the session scrollview up or down"),
     ("Shift", "Cycle slow, medium, and fast scroll speed"),
     ("Shift + I", "Focus the user input box"),
-    ("Ctrl+C", "Stop the current terminal task"),
-    ("Enter", "Continue playback"),
+    ("Ctrl+C", "Interrupt the current session"),
+    ("Enter", "Continue playback of the current session"),
 ];
 
 const HELP_ELEMENTS: &[(&str, &str)] = &[
     ("Space", "Fold or unfold the selected element"),
     ("d d", "Delete the selected element after red confirmation"),
     ("f f", "Fork the session at the selected element"),
-    ("i, F2", "Edit the selected element"),
+    ("F2", "Edit the selected element"),
 ];
 
 const HELP_COMMANDS: &[(&str, &str)] = &[
@@ -14854,7 +15231,7 @@ const HELP_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         ":auto-compact-threshold <50-95>",
-        "Set the compaction threshold",
+        "Set the compaction threshold; 50, 75, and 95 are suggested",
     ),
     ("Up, Down in command bar", "Choose a candidate"),
     ("Tab in command bar", "Complete the selected candidate"),
@@ -15191,19 +15568,22 @@ fn animate_popover(
 mod tests {
     use super::{
         AUTO_RETRIES, CONTEXT_FORK_PRESS, CommandAction, CommandModel, ContextViewState, FoldState,
-        LiveStream, LiveToolResult, ManagementCommand, ManagementDeletePending, ManagementItem,
-        ManagementRegion, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
-        ResizeSide, ScrollDirection, ScrollSpeed, SessionTask, TITLE_MAX_CHARS, WindowMetrics,
-        ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, arm_or_confirm_delete, build_index_tree,
-        clean_title, clipboard_paths, command_candidates_for, context_page_distance,
-        context_smooth_distance, cycle_index, default_fold, delete_pending_matches_item,
-        drag_text_width, error_display, filter_command_candidates, format_elapsed,
-        format_index_bytes, hint_title, initial_window_state, is_context_double_press,
-        is_context_fork_second, management_command, management_item_deletable,
-        management_item_editable, near_handle, pinned_title_index, preparing_label,
-        preview_fills_area, slash_candidates, startup_session_path, step_management_selection,
-        task_time_hint, time_gap_hint, visible_session_items, visible_session_node_count,
-        zoom_after,
+        LiveStream, LiveToolResult, ManagementCommand, ManagementDeletePending,
+        ManagementInputMode, ManagementItem, ManagementRegion, ManagementState, PREVIEW_CHARS,
+        PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag, ResizeSide, ScrollDirection,
+        ScrollSpeed, SessionTask, TITLE_MAX_CHARS, ThresholdCommand, WindowMetrics, ZOOM_MAX,
+        ZOOM_MIN, ansi_highlight_lines, arm_or_confirm_delete, build_index_tree, clean_title,
+        clipboard_paths, command_candidates_for, context_page_distance, context_smooth_distance,
+        cycle_index, default_fold, delete_pending_matches_item, directory_candidates,
+        directory_name_matches, drag_text_width, error_display, filter_command_candidates,
+        filter_directory_candidates, format_elapsed, format_index_bytes, hint_title,
+        initial_window_state, is_context_double_press, is_context_element_edit_key,
+        is_context_fork_second, is_context_input_edit_shortcut, is_context_interrupt_shortcut,
+        management_command, management_item_deletable, management_item_editable, near_handle,
+        parse_threshold_command, pinned_title_index, preparing_label, preview_fills_area,
+        slash_candidates, split_directory_prefix, startup_session_path, step_context_index,
+        step_management_selection, task_time_hint, time_gap_hint, visible_session_items,
+        visible_session_node_count, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
@@ -15218,6 +15598,27 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    #[test]
+    fn management_input_mode_clears_and_restores_keyboard_state() {
+        let mut state = ManagementState::default();
+        assert_eq!(state.input_mode, ManagementInputMode::Keyboard);
+        assert!(!state.use_keyboard());
+        state.scroll_pending = true;
+        state.delete_pending = Some(ManagementDeletePending::Item(ManagementItem::Directory(
+            "a".to_string(),
+        )));
+        assert!(state.use_mouse());
+        assert_eq!(state.input_mode, ManagementInputMode::Mouse);
+        assert!(!state.scroll_pending);
+        assert_eq!(state.delete_pending, None);
+        assert!(!state.use_mouse());
+        state.scroll_pending = false;
+        assert!(state.use_keyboard());
+        assert_eq!(state.input_mode, ManagementInputMode::Keyboard);
+        assert!(state.scroll_pending);
+        assert!(!state.use_keyboard());
+    }
 
     #[test]
     fn management_region_steps_wrap_in_order() {
@@ -15430,8 +15831,6 @@ mod tests {
         assert_eq!(ScrollSpeed::Slow.next(), ScrollSpeed::Medium);
         assert_eq!(ScrollSpeed::Medium.next(), ScrollSpeed::Fast);
         assert_eq!(ScrollSpeed::Fast.next(), ScrollSpeed::Slow);
-        assert!(ScrollSpeed::Slow.page_factor() < ScrollSpeed::Medium.page_factor());
-        assert!(ScrollSpeed::Medium.page_factor() < ScrollSpeed::Fast.page_factor());
         assert!(
             context_smooth_distance(ScrollSpeed::Slow).as_f32()
                 < context_smooth_distance(ScrollSpeed::Medium).as_f32()
@@ -15440,11 +15839,8 @@ mod tests {
             context_smooth_distance(ScrollSpeed::Medium).as_f32()
                 < context_smooth_distance(ScrollSpeed::Fast).as_f32()
         );
-        let viewport = px(400.);
-        assert!(
-            context_page_distance(viewport, ScrollSpeed::Slow).as_f32()
-                < context_page_distance(viewport, ScrollSpeed::Medium).as_f32()
-        );
+        assert_eq!(context_page_distance(px(400.)).as_f32(), 400.);
+        assert_eq!(context_page_distance(px(40.)).as_f32(), 120.);
     }
 
     #[test]
@@ -15456,6 +15852,11 @@ mod tests {
             ScrollDirection::Up,
             now + Duration::from_millis(100)
         ));
+        assert!(is_context_double_press(
+            Some((ScrollDirection::Up, now)),
+            ScrollDirection::Up,
+            now + Duration::from_millis(500)
+        ));
         assert!(!is_context_double_press(
             Some((ScrollDirection::Up, now)),
             ScrollDirection::Down,
@@ -15464,8 +15865,37 @@ mod tests {
         assert!(!is_context_double_press(
             Some((ScrollDirection::Up, now)),
             ScrollDirection::Up,
-            now + Duration::from_millis(500)
+            now + Duration::from_millis(700)
         ));
+    }
+
+    #[test]
+    fn context_key_conflicts_and_interrupt_shortcut() {
+        assert!(is_context_element_edit_key("f2"));
+        assert!(!is_context_element_edit_key("i"));
+        assert!(is_context_input_edit_shortcut("i", true));
+        assert!(!is_context_input_edit_shortcut("i", false));
+        assert!(!is_context_input_edit_shortcut("f2", true));
+        assert!(is_context_interrupt_shortcut("c", true, false));
+        assert!(!is_context_interrupt_shortcut("c", true, true));
+        assert!(!is_context_interrupt_shortcut("c", false, false));
+    }
+
+    #[test]
+    fn context_single_step_moves_by_element_and_clamps() {
+        assert_eq!(step_context_index(None, 0, ScrollDirection::Up), None);
+        assert_eq!(step_context_index(None, 3, ScrollDirection::Up), Some(2));
+        assert_eq!(step_context_index(None, 3, ScrollDirection::Down), Some(0));
+        assert_eq!(step_context_index(Some(1), 3, ScrollDirection::Up), Some(0));
+        assert_eq!(
+            step_context_index(Some(1), 3, ScrollDirection::Down),
+            Some(2)
+        );
+        assert_eq!(step_context_index(Some(0), 3, ScrollDirection::Up), Some(0));
+        assert_eq!(
+            step_context_index(Some(2), 3, ScrollDirection::Down),
+            Some(2)
+        );
     }
 
     #[test]
@@ -15526,9 +15956,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(thresholds.len(), 46);
-        assert_eq!(thresholds.first(), Some(&50));
-        assert_eq!(thresholds.last(), Some(&95));
+        assert_eq!(thresholds, vec![50, 75, 95]);
         assert_eq!(filter_command_candidates(all.clone(), "").len(), 0);
 
         let theme = filter_command_candidates(all.clone(), ":theme d");
@@ -15572,10 +16000,144 @@ mod tests {
         assert_eq!(threshold.len(), 1);
         assert_eq!(threshold[0].action, CommandAction::AutoCompactThreshold(95));
         assert_eq!(
+            filter_command_candidates(all.clone(), ":auto-compact-threshold 80").len(),
+            0
+        );
+        assert_eq!(
             filter_command_candidates(all.clone(), ":auto-compact-threshold 99").len(),
             0
         );
         assert_eq!(filter_command_candidates(all, ":unknown").len(), 0);
+    }
+
+    #[test]
+    fn threshold_command_parses_manual_values_and_rejects_invalid() {
+        assert_eq!(
+            parse_threshold_command(":auto-compact-threshold 50"),
+            Ok(ThresholdCommand::Valid(50))
+        );
+        assert_eq!(
+            parse_threshold_command(":auto-compact-threshold 80"),
+            Ok(ThresholdCommand::Valid(80))
+        );
+        assert_eq!(
+            parse_threshold_command(":auto-compact-threshold 95"),
+            Ok(ThresholdCommand::Valid(95))
+        );
+        assert_eq!(
+            parse_threshold_command(":auto-compact-threshold"),
+            Ok(ThresholdCommand::MissingArgument)
+        );
+        assert_eq!(
+            parse_threshold_command(":compact"),
+            Ok(ThresholdCommand::NotThreshold)
+        );
+        assert!(parse_threshold_command(":auto-compact-threshold 49").is_err());
+        assert!(parse_threshold_command(":auto-compact-threshold 96").is_err());
+        assert!(parse_threshold_command(":auto-compact-threshold abc").is_err());
+        assert!(parse_threshold_command(":auto-compact-threshold 80.5").is_err());
+        assert!(parse_threshold_command(":auto-compact-threshold 80 extra").is_err());
+    }
+
+    #[test]
+    fn directory_prefix_splitting_handles_windows_and_linux_separators() {
+        let windows = ['/', '\\'];
+        assert_eq!(
+            split_directory_prefix("C:\\Users\\ri", &windows),
+            Some(("C:\\Users\\".to_string(), "ri".to_string(), '\\'))
+        );
+        assert_eq!(
+            split_directory_prefix("C:/Users/ri", &windows),
+            Some(("C:/Users/".to_string(), "ri".to_string(), '/'))
+        );
+        assert_eq!(
+            split_directory_prefix("C:\\Users\\", &windows),
+            Some(("C:\\Users\\".to_string(), String::new(), '\\'))
+        );
+        let linux = ['/'];
+        assert_eq!(
+            split_directory_prefix("/home/us", &linux),
+            Some(("/home/".to_string(), "us".to_string(), '/'))
+        );
+        assert_eq!(
+            split_directory_prefix("/", &linux),
+            Some(("/".to_string(), String::new(), '/'))
+        );
+        assert_eq!(split_directory_prefix("Documents", &linux), None);
+    }
+
+    #[test]
+    fn directory_candidates_filter_names_for_both_separator_styles() {
+        let entries = vec![
+            "Documents".to_string(),
+            "Downloads".to_string(),
+            "desktop".to_string(),
+            ".config".to_string(),
+        ];
+        assert_eq!(
+            filter_directory_candidates(&entries, "C:\\Users\\me\\", "do", '\\', true, 8),
+            vec!["C:\\Users\\me\\Documents\\", "C:\\Users\\me\\Downloads\\",]
+        );
+        assert_eq!(
+            filter_directory_candidates(&entries, "C:/Users/me/", "Do", '/', true, 8),
+            vec!["C:/Users/me/Documents/", "C:/Users/me/Downloads/"]
+        );
+        assert!(directory_name_matches("Documents", "doc", true));
+        assert!(!directory_name_matches("Documents", "doc", false));
+        let unix = vec![
+            "Users".to_string(),
+            "usr".to_string(),
+            "var".to_string(),
+            ".hidden".to_string(),
+        ];
+        assert_eq!(
+            filter_directory_candidates(&unix, "/", "us", '/', false, 8),
+            vec!["/usr/"]
+        );
+        assert_eq!(
+            filter_directory_candidates(&unix, "/", "", '/', false, 8),
+            vec!["/Users/", "/usr/", "/var/"]
+        );
+        assert_eq!(
+            filter_directory_candidates(&unix, "/", ".", '/', false, 8),
+            vec!["/.hidden/"]
+        );
+        assert_eq!(
+            filter_directory_candidates(&unix, "/", "", '/', false, 2),
+            vec!["/Users/", "/usr/"]
+        );
+    }
+
+    #[test]
+    fn directory_candidates_handle_home_existing_and_missing_paths() {
+        let root = tempdir().expect("temp dir");
+        fs::create_dir_all(root.path().join("alpha")).expect("creates alpha");
+        fs::create_dir_all(root.path().join("alpine")).expect("creates alpine");
+        fs::create_dir_all(root.path().join("beta")).expect("creates beta");
+        fs::write(root.path().join("alphabet.txt"), "x").expect("creates file");
+        let separator = std::path::MAIN_SEPARATOR;
+        let prefix = root.path().join("al").to_string_lossy().into_owned();
+        let candidates = directory_candidates(&prefix, Some(root.path()));
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].contains("alpha"));
+        assert!(candidates[1].contains("alpine"));
+        assert!(candidates.iter().all(|path| path.ends_with(separator)));
+        assert_eq!(
+            directory_candidates("ssh://example.com/dir", Some(root.path())).len(),
+            0
+        );
+        let missing = root.path().join("missing").join("dir");
+        assert_eq!(
+            directory_candidates(&missing.to_string_lossy(), Some(root.path())).len(),
+            0
+        );
+        let home = directory_candidates("~", Some(root.path()));
+        assert_eq!(home.len(), 1);
+        assert!(home[0].ends_with(separator));
+        let tilde_prefix = format!("~{separator}al");
+        let tilde = directory_candidates(&tilde_prefix, Some(root.path()));
+        assert_eq!(tilde.len(), 2);
+        assert!(tilde[0].contains("alpha"));
     }
 
     #[test]
