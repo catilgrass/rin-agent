@@ -1,6 +1,6 @@
 ---
 name: update-model-provider
-description: Use when maintaining Rin's built-in model provider catalog in `crates/rin-core/src/models.catalog.json`: periodic model refreshes, adding or removing providers, updating endpoints, environment variables, icons, or context windows, and validating the catalog before committing.
+description: Use when maintaining Rin's built-in model provider catalog in `crates/rin-core/src/models.catalog.json`, periodic model refreshes, adding or removing providers, updating endpoints, environment variables, icons, or context windows, and validating the catalog before committing.
 ---
 
 # Update the Built-in Provider Catalog
