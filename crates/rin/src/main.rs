@@ -7,6 +7,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
+#[cfg(windows)]
+mod console;
 
 use std::env;
 use std::net::IpAddr;
@@ -22,10 +24,14 @@ fn main() -> ExitCode {
     match Command::parse(&args) {
         Ok(Command::Run(cli)) => dispatch(&cli),
         Ok(Command::Help) => {
+            #[cfg(windows)]
+            console::attach_parent_console();
             eprint!("{USAGE}");
             ExitCode::SUCCESS
         }
         Err(error) => {
+            #[cfg(windows)]
+            console::attach_parent_console();
             eprintln!("rin: {error}");
             ExitCode::FAILURE
         }
@@ -44,6 +50,8 @@ fn dispatch(cli: &Cli) -> ExitCode {
             return match rin_backend::serve(config) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
+                    #[cfg(windows)]
+                    console::attach_parent_console();
                     eprintln!("rin: backend: {error}");
                     ExitCode::FAILURE
                 }
@@ -52,6 +60,8 @@ fn dispatch(cli: &Cli) -> ExitCode {
         // The frontend keeps the main thread, so the backend has to run beside it on a worker.
         std::thread::spawn(move || {
             if let Err(error) = rin_backend::serve(config) {
+                #[cfg(windows)]
+                console::attach_parent_console();
                 eprintln!("rin: backend: {error}");
                 std::process::exit(1);
             }
