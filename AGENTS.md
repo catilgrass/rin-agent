@@ -51,20 +51,6 @@ Mark every escape with the table's marker; state why it holds, what it bypasses,
 | `// PANIC:`      | panic paths                 | why panic here                   |
 | `// WORKAROUND:` | detours                     | what it bypasses, when it can go |
 
-## Search
-
-- **Required:** use `git grep` by default. It only reads tracked files, so it skips heavy dirs (`.git`, `target`, `THIRD_PARTY`, `docs/.tmp`).
-- **Untracked only:** name a narrow root (heavy dirs sit outside it) and exclude the same dirs; never start from the repo root.
-- Set the tool timeout to 20s or less. A search that needs more is too broad: narrow it.
-
-```sh
-git grep -n -e 'fn main' -- ':(glob)crates/**/*.rs'
-```
-
-```sh
-rg -g '*.rs' -g '!{.git,target,THIRD_PARTY,docs/.tmp,__*}' 'fn main' crates/
-```
-
 ## Text and punctuation
 
 Runtime text (anything the program prints or draws) uses only the sentence punctuation listed below. Code, comments and developer docs are outside the closed list, but the banned symbols apply to every new sentence anywhere.
