@@ -10228,11 +10228,11 @@ impl RinView {
                     .size(s.px(10.))
                     .text_color(tone(theme::FG, 0.35)),
             )
-            .child(
-                icons::hard_drives()
-                    .size(s.px(12.))
-                    .text_color(tone(theme::FG, 0.55)),
-            )
+            .child(mcp_status_icon(
+                s,
+                icons::hard_drives(),
+                McpStatus::Connected,
+            ))
             .child(
                 div()
                     .flex()
@@ -10253,23 +10253,18 @@ impl RinView {
                     .child(
                         div()
                             .flex_none()
-                            .px(s.px(4.))
-                            .py(s.px(1.))
-                            .rounded(s.px(3.))
+                            .px(s.px(3.))
+                            .py(px(0.))
+                            .rounded(s.px(2.))
                             .border_1()
                             .border_color(tone(theme::FG, 0.16))
                             .font_family(mono)
-                            .text_size(s.px(8.))
+                            .text_size(s.px(7.))
+                            .line_height(s.px(9.))
                             .text_color(tone(theme::FG, 0.5))
                             .child("INTERNAL"),
                     ),
-            )
-            .child(
-                icons::lock_simple()
-                    .size(s.px(10.))
-                    .text_color(tone(theme::FG, 0.3)),
-            )
-            .child(mcp_status_dot(s, McpStatus::Connected));
+            );
         let name = server.name.to_string();
         let row = row.on_drag(McpDrag { name }, |drag, _offset, _window, cx| {
             let name = drag.name.clone();
@@ -10363,11 +10358,7 @@ impl RinView {
                             .size(s.px(10.))
                             .text_color(tone(theme::FG, 0.35)),
                     )
-                    .child(
-                        icons::hard_drives()
-                            .size(s.px(12.))
-                            .text_color(tone(theme::FG, 0.55)),
-                    )
+                    .child(mcp_status_icon(s, icons::hard_drives(), status))
                     .child(
                         div()
                             .flex_1()
@@ -10381,8 +10372,7 @@ impl RinView {
             )
             .child(edit)
             .child(remove)
-            .when_some(stop, gpui::ParentElement::child)
-            .child(mcp_status_dot(s, status));
+            .when_some(stop, gpui::ParentElement::child);
         let drag_name = config.name.clone();
         let row = row.on_drag(McpDrag { name: drag_name }, |drag, _offset, _window, cx| {
             let name = drag.name.clone();
@@ -10524,12 +10514,14 @@ impl RinView {
                     .flex_row()
                     .items_center()
                     .gap(s.px(6.))
-                    .h(s.px(26.))
-                    .px(s.px(6.))
+                    .h(s.px(30.))
+                    .pl(s.px(4.))
+                    .pr(s.px(4.))
                     .rounded(s.px(4.))
                     .cursor_pointer()
-                    .text_size(s.px(12.))
-                    .text_color(rgb(theme::FG))
+                    .font_family(theme::mono(cx))
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::FG_DIM))
                     .hover(|style| style.bg(rgb(theme::BG_HOVER)))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.on_toggle_folder(path.clone(), cx);
@@ -10675,16 +10667,14 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(6.))
-            .h(s.px(26.))
-            .px(s.px(6.))
+            .h(s.px(30.))
+            .pl(s.px(4.))
+            .pr(s.px(4.))
             .rounded(s.px(4.))
             .cursor_pointer()
-            .text_size(s.px(12.))
-            .text_color(rgb(if active || checked {
-                theme::FG_STRONG
-            } else {
-                theme::FG
-            }))
+            .font_family(theme::mono(cx))
+            .text_size(s.px(10.5))
+            .text_color(rgb(theme::FG_DIM))
             .when(self.multi_select && checked, |row| {
                 row.bg(tone(theme::ACCENT, 0.16))
             })
@@ -10716,12 +10706,8 @@ impl RinView {
                 .child(div().min_w_0().truncate().child(file.name.clone()))
                 .into_any_element();
         }
-        let icon_color: Hsla = if active {
-            rgb(theme::ACCENT).into()
-        } else {
-            tone(theme::FG, 0.55)
-        };
-        let actions = self.session_row_actions(s, file, group, cx);
+        let actions = Self::session_row_actions(s, file, group, cx);
+        let leading = self.session_row_leading(s, file, cx);
         let drop_dir = file.path.parent().map(Path::to_path_buf);
         let row = row
             .on_drag(
@@ -10744,35 +10730,56 @@ impl RinView {
                     style.bg(tone(theme::ACCENT, 0.12))
                 })
             });
-        row.child(icons::chat_dots().size(s.px(12.)).text_color(icon_color))
+        row.child(leading)
             .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
             .child(actions)
             .into_any_element()
     }
 
-    fn session_row_actions(
+    fn session_row_leading(
         &self,
+        s: Scale,
+        file: &SessionFile,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        if self.session_is_running(&file.path) {
+            let pause_path = file.path.clone();
+            return with_tooltip(
+                div()
+                    .id(SharedString::from(format!(
+                        "session-pause-{}",
+                        file.path.display()
+                    )))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.pause_session(&pause_path, cx);
+                    }))
+                    .child(
+                        icons::pause_fill()
+                            .size(s.px(12.))
+                            .text_color(rgb(theme::RED)),
+                    ),
+                "Pause session",
+            )
+            .into_any_element();
+        }
+        icons::chat_dots()
+            .size(s.px(12.))
+            .text_color(tone(theme::FG, 0.55))
+            .into_any_element()
+    }
+
+    fn session_row_actions(
         s: Scale,
         file: &SessionFile,
         group: SharedString,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        let pause_path = file.path.clone();
-        let pause = with_tooltip(
-            Self::small_icon_button(
-                s,
-                SharedString::from(format!("session-pause-{}", file.path.display())),
-                icons::pause_fill(),
-                rgb(theme::RED).into(),
-            )
-            .size(s.px(18.)),
-            "Pause session",
-        )
-        .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-            cx.stop_propagation();
-            this.pause_session(&pause_path, cx);
-        }));
-        let running = self.session_is_running(&file.path);
         let rename_path = file.path.clone();
         let delete_path = file.path.clone();
         let rename = with_tooltip(
@@ -10812,7 +10819,6 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(1.))
-            .when(running, |row| row.child(pause))
             .child(rename)
             .child(delete)
             .into_any_element()
@@ -11691,6 +11697,22 @@ fn mcp_status_dot(s: Scale, status: McpStatus) -> Div {
         .size(s.px(6.))
         .rounded_full()
         .bg(mcp_status_color(status))
+}
+
+fn mcp_status_icon(s: Scale, icon: Svg, status: McpStatus) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(s.px(12.))
+        .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+        .child(
+            mcp_status_dot(s, status)
+                .absolute()
+                .bottom(px(-1.))
+                .right(px(-1.))
+                .border_1()
+                .border_color(rgb(theme::BG_CHROME)),
+        )
 }
 
 const fn mcp_status_tip(status: McpStatus) -> &'static str {

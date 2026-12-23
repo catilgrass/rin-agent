@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Move the context usage ring from the title bar to the Assistant row
+- Pause a running session from its icon in the session list
+- Show MCP server status on the server icon and drop the lock and trailing status dot
+- Match session rows in the Sessions sidebar to the rows above and shrink the INTERNAL badge
 
 ### Fixed
 
