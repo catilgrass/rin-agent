@@ -75,6 +75,16 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: rustfmt, clippy
+          # Keep the Cargo registry and target directory warm across runs.
+          cache: true
+
+      - name: Cache fetched icons
+        uses: actions/cache@v6
+        with:
+          path: |
+            THIRD_PARTY/phosphor-icons
+            THIRD_PARTY/provider-icons
+          key: third-party-icons-${{ runner.os }}-${{ hashFiles('crates/rin-frontend-gui/build.rs') }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -101,6 +111,17 @@ jobs:
 
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # Keep the Cargo registry and target directory warm across runs.
+          cache: true
+
+      - name: Cache fetched icons
+        uses: actions/cache@v6
+        with:
+          path: |
+            THIRD_PARTY/phosphor-icons
+            THIRD_PARTY/provider-icons
+          key: third-party-icons-${{ runner.os }}-${{ hashFiles('crates/rin-frontend-gui/build.rs') }}
 
       - name: Build the release program
         run: cargo build --release --locked -p rin
@@ -148,6 +169,17 @@ jobs:
 
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # Keep the Cargo registry and target directory warm across runs.
+          cache: true
+
+      - name: Cache fetched icons
+        uses: actions/cache@v6
+        with:
+          path: |
+            THIRD_PARTY/phosphor-icons
+            THIRD_PARTY/provider-icons
+          key: third-party-icons-${{ runner.os }}-${{ hashFiles('crates/rin-frontend-gui/build.rs') }}
 
       - name: Build the release program
         run: cargo build --release --locked -p rin
