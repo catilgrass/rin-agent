@@ -1296,7 +1296,7 @@ impl RinView {
         (threshold, subscription)
     }
 
-    fn quit_subscription(cx: &mut Context<'_, Self>) -> Subscription {
+    fn quit_subscription(cx: &Context<'_, Self>) -> Subscription {
         cx.on_app_quit(|this, cx| {
             this.persist_session(cx, false);
             this.persist_ui_state();
