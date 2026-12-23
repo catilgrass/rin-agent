@@ -38,7 +38,8 @@ pub use directories::{
 };
 pub use document::{
     DocumentError, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Permission,
-    Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, tool_result_body, truncate_tool_result,
+    READ_BEFORE_WRITE_HINT, Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, hint_body,
+    is_read_before_write_failure, split_hint_body, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{
@@ -71,7 +72,10 @@ pub use sessions::{
     fork_session_path, list_sessions, move_session, new_session_draft_path, new_session_path,
     rename_session, session_relative_path,
 };
-pub use timing::{Timing, format_elapsed_ms, format_local, format_since_ms, format_utc, now_ms};
+pub use timing::{
+    Timing, format_duration_ms, format_elapsed_ms, format_local, format_since_ms, format_utc,
+    now_ms,
+};
 pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
     TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, UI_STATE_FILE, UiState,

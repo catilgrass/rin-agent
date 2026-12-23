@@ -35,32 +35,6 @@ impl Timing {
         self.took_ms = Some(took_ms);
         self
     }
-
-    /// Appends the timing annotation to model-visible text.
-    #[must_use]
-    pub fn append_to(&self, text: &str, since_label: &str) -> String {
-        let note = self.note(since_label);
-        if text.trim().is_empty() {
-            note
-        } else {
-            format!("{text}\n\n{note}")
-        }
-    }
-
-    /// Formats the timing as one bracketed annotation.
-    #[must_use]
-    pub fn note(&self, since_label: &str) -> String {
-        let since = self
-            .since_ms
-            .map_or_else(|| "none".to_string(), format_elapsed_ms);
-        let took = self.took_ms.map_or_else(String::new, |ms| {
-            format!(", took {}", format_elapsed_ms(ms))
-        });
-        format!(
-            "[at {}, since {since_label}: {since}{took}]",
-            format_local(self.at_ms)
-        )
-    }
 }
 
 /// Returns the current wall-clock time in milliseconds since the Unix epoch.
@@ -96,6 +70,18 @@ pub fn format_utc(at_ms: u64) -> String {
     let minute = day_seconds % 3_600 / 60;
     let second = day_seconds % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Formats elapsed milliseconds as `HHh MMm SSs`.
+#[must_use]
+pub fn format_duration_ms(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    format!(
+        "{:02}h {:02}m {:02}s",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
 }
 
 /// Formats elapsed milliseconds as a compact duration.
@@ -147,7 +133,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Timing, format_elapsed_ms, format_since_ms, format_utc};
+    use super::{format_duration_ms, format_elapsed_ms, format_since_ms, format_utc};
 
     #[test]
     fn formats_epoch_timestamps_in_utc() {
@@ -157,16 +143,15 @@ mod tests {
     }
 
     #[test]
-    fn formats_elapsed_and_timing_notes() {
+    fn formats_elapsed_and_since_durations() {
+        assert_eq!(format_duration_ms(0), "00h 00m 00s");
+        assert_eq!(format_duration_ms(65_000), "00h 01m 05s");
+        assert_eq!(format_duration_ms(3_665_000), "01h 01m 05s");
         assert_eq!(format_elapsed_ms(0), "0s");
         assert_eq!(format_elapsed_ms(65_000), "1m 5s");
         assert_eq!(format_elapsed_ms(3_661_000), "1h 1m");
         assert_eq!(format_since_ms(5_000), "05s");
         assert_eq!(format_since_ms(65_000), "01:05");
         assert_eq!(format_since_ms(3_665_000), "01:01:05");
-        let timing = Timing::at(1_700_000_000_000, Some(12_000)).with_took(3_500);
-        let note = timing.note("last command");
-        assert!(note.starts_with("[at "));
-        assert!(note.ends_with(", since last command: 12s, took 3s]"));
     }
 }

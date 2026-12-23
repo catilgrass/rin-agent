@@ -39,15 +39,16 @@ use rin_core::{
     AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
     DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, IndexReport,
     InputLock, McpConfig, McpRef, McpStatus, Message, Permission, ProjectIndexReport,
-    ProjectIndexState, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop,
-    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, Timing, UiState, WindowStyle, ZOOM_MAX,
-    ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
+    ProjectIndexState, READ_BEFORE_WRITE_HINT, ReindexRequest, Session, SessionFile, SessionNode,
+    Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, Timing, UiState, WindowStyle,
+    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
     build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
-    delete_session, fork_session_path, format_since_ms, home_dir, internal_mcps, is_ssh_directory,
-    list_sessions, list_skills, load_pinned_directories, mcp, move_session, new_session_draft_path,
-    new_session_path, now_ms, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
-    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
-    take_lead, tool_result_body, update_config, write_message,
+    delete_session, fork_session_path, format_duration_ms, format_since_ms, hint_body, home_dir,
+    internal_mcps, is_read_before_write_failure, is_ssh_directory, list_sessions, list_skills,
+    load_pinned_directories, mcp, move_session, new_session_draft_path, new_session_path, now_ms,
+    parse_ansi, rename_session, save_pinned_directories, save_ui_state, session_relative_path,
+    sessions_dir, should_auto_send, split_hint_body, strip_ansi, strip_dsml_markup, take_lead,
+    tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -88,6 +89,10 @@ const PREVIEW_HEIGHT: f32 = PREVIEW_LINE_HEIGHT * PREVIEW_COUNT as f32;
 const AUTO_RETRIES: u32 = 3;
 /// Retries granted by one click of the error bar retry button.
 const RETRY_ADD: u32 = 3;
+/// Task duration above which a Time hint is recorded.
+const TASK_TIME_HINT_MS: u64 = 30_000;
+/// Idle gap above which a Time hint precedes a new user message.
+const IDLE_TIME_HINT_MS: u64 = 300_000;
 /// Delay before an automatic retry starts.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How often the sidebar probes configured MCP servers for reachability.
@@ -422,6 +427,8 @@ struct LiveStream {
     id: u32,
     round: u32,
     round_pending: bool,
+    /// When the task behind this stream began, for the Time hint.
+    started: Instant,
     stop_stream: TcpStream,
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
@@ -711,18 +718,18 @@ impl SessionTask {
         self.replace_body(index, body);
     }
 
-    fn on_tool_result(
-        &mut self,
-        stream_id: u32,
-        summary: &str,
-        output: &str,
-        file: Option<FileStamp>,
-        timing: Option<Timing>,
-    ) -> bool {
+    fn on_tool_result(&mut self, stream_id: u32, result: &LiveToolResult<'_>) -> bool {
         if !self.live_matches(stream_id) {
             return false;
         }
-        let body = tool_result_body(summary, output);
+        let file = result.file.cloned();
+        let timing = result.timing;
+        let read_hint = !result.ok && is_read_before_write_failure(result.name, result.output);
+        let body = if read_hint {
+            hint_body(READ_BEFORE_WRITE_HINT, &strip_ansi(result.output))
+        } else {
+            tool_result_body(result.summary, result.output)
+        };
         if let Some(live) = self.live.as_mut() {
             live.preparing = None;
         }
@@ -745,7 +752,12 @@ impl SessionTask {
             }
         } else {
             let round = self.next_round();
-            let mut element = Element::new(ElementKind::ToolResult, round, body);
+            let kind = if read_hint {
+                ElementKind::Hint
+            } else {
+                ElementKind::ToolResult
+            };
+            let mut element = Element::new(kind, round, body);
             if let Some(stamp) = file {
                 element.file = Some(stamp);
             }
@@ -782,7 +794,16 @@ impl SessionTask {
         if !self.live_matches(stream_id) {
             return (false, None);
         }
+        let time_hint = self
+            .live
+            .as_ref()
+            .and_then(|live| task_time_hint(live.started));
         self.live = None;
+        if let Some(body) = time_hint {
+            let mut element = Element::new(ElementKind::Hint, None, body);
+            stamp_element_timing(&self.session.elements, &mut element);
+            self.session.elements.push(element);
+        }
         self.pending_confirm = None;
         self.resume = false;
         self.retry = None;
@@ -1028,6 +1049,7 @@ impl Render for SessionDragPreview {
 
 /// One live tool result waiting to be written into the context document.
 struct LiveToolResult<'a> {
+    name: &'a str,
     ok: bool,
     summary: &'a str,
     output: &'a str,
@@ -1595,7 +1617,7 @@ impl RinView {
             }
         }
         if self.current_session.is_some() {
-            self.append_context_element(ElementKind::User, None, "Reloaded");
+            self.append_context_element(ElementKind::Hint, None, "Reloaded");
             self.persist_session(cx, false);
             if self.stick {
                 self.context_list.scroll_to_end();
@@ -4015,12 +4037,18 @@ impl RinView {
             .and_then(|element| element.round)
             .unwrap_or_else(|| self.session.next_round());
         let timing = self.next_user_timing();
+        let gap_hint = time_gap_hint(timing);
         let answer_body = answer;
-        let answer_message = timing.append_to(&answer_body, "last element");
         let mut messages = build_chat_messages(&self.session);
-        messages.push(ChatMessage::user(&answer_message, &[]));
+        if let Some(hint) = &gap_hint {
+            messages.push(ChatMessage::system(hint));
+        }
+        messages.push(ChatMessage::user(&answer_body, &[]));
         let queue = self.input.read(cx).value().to_string();
         if self.send_chat(messages, round, queue, window, cx) {
+            if let Some(hint) = gap_hint {
+                self.append_context_element(ElementKind::Hint, None, hint);
+            }
             self.append_context_element_with(
                 Element::new(ElementKind::Answer, Some(round), answer_body).with_timing(timing),
             );
@@ -4076,11 +4104,17 @@ impl RinView {
                 let round = self.session.next_round();
                 let attachments = self.pending_attachments.clone();
                 let timing = self.next_user_timing();
-                let attachment_message = timing.append_to("", "last element");
+                let gap_hint = time_gap_hint(timing);
                 let mut messages = build_chat_messages(&self.session);
-                messages.push(ChatMessage::user(&attachment_message, &attachments));
+                if let Some(hint) = &gap_hint {
+                    messages.push(ChatMessage::system(hint));
+                }
+                messages.push(ChatMessage::user("", &attachments));
                 if self.send_chat(messages, round, queue, window, cx) {
                     self.pending_attachments.clear();
+                    if let Some(hint) = gap_hint {
+                        self.append_context_element(ElementKind::Hint, None, hint);
+                    }
                     self.append_context_element_with(
                         Element::new(ElementKind::User, Some(round), String::new())
                             .with_attachments(attachments)
@@ -4101,12 +4135,18 @@ impl RinView {
         let round = self.session.next_round();
         let attachments = self.pending_attachments.clone();
         let timing = self.next_user_timing();
+        let gap_hint = time_gap_hint(timing);
         let user_body = segment.text;
-        let user_message = timing.append_to(&user_body, "last element");
         let mut messages = build_chat_messages(&self.session);
-        messages.push(ChatMessage::user(&user_message, &attachments));
+        if let Some(hint) = &gap_hint {
+            messages.push(ChatMessage::system(hint));
+        }
+        messages.push(ChatMessage::user(&user_body, &attachments));
         if self.send_chat(messages, round, rest.clone(), window, cx) {
             self.pending_attachments.clear();
+            if let Some(hint) = gap_hint {
+                self.append_context_element(ElementKind::Hint, None, hint);
+            }
             self.append_context_element_with(
                 Element::new(ElementKind::User, Some(round), user_body)
                     .with_attachments(attachments)
@@ -4185,13 +4225,19 @@ impl RinView {
         let attachments = self.pending_attachments.clone();
         self.retry = None;
         let timing = self.next_user_timing();
-        let user_message = timing.append_to(message, "last element");
+        let gap_hint = time_gap_hint(timing);
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage::system(&body));
-        messages.push(ChatMessage::user(&user_message, &attachments));
+        if let Some(hint) = &gap_hint {
+            messages.push(ChatMessage::system(hint));
+        }
+        messages.push(ChatMessage::user(message, &attachments));
         if self.send_chat(messages, round, rest.to_string(), window, cx) {
             self.pending_attachments.clear();
             self.append_context_element(ElementKind::Skills, Some(round), body);
+            if let Some(hint) = gap_hint {
+                self.append_context_element(ElementKind::Hint, None, hint);
+            }
             self.append_context_element_with(
                 Element::new(ElementKind::User, Some(round), message)
                     .with_attachments(attachments)
@@ -4269,6 +4315,7 @@ impl RinView {
             id: stream_id,
             round,
             round_pending: false,
+            started: Instant::now(),
             stop_stream: stream,
             thinking_index: None,
             assistant_index: None,
@@ -4441,6 +4488,7 @@ impl RinView {
             } => self.on_live_tool_call(stream_id, &name, &summary, &arguments, cx),
             BackendEvent::ToolResult {
                 stream_id,
+                name,
                 ok,
                 summary,
                 output,
@@ -4449,6 +4497,7 @@ impl RinView {
             } => self.on_live_tool_result(
                 stream_id,
                 &LiveToolResult {
+                    name: &name,
                     ok,
                     summary: &summary,
                     output: &output,
@@ -4543,12 +4592,23 @@ impl RinView {
                 }
                 BackendEvent::ToolResult {
                     stream_id,
-                    ok: _,
+                    name,
+                    ok,
                     summary,
                     output,
                     file,
                     timing,
-                } => task.on_tool_result(stream_id, &summary, &output, file, timing),
+                } => task.on_tool_result(
+                    stream_id,
+                    &LiveToolResult {
+                        name: &name,
+                        ok,
+                        summary: &summary,
+                        output: &output,
+                        file: file.as_ref(),
+                        timing,
+                    },
+                ),
                 BackendEvent::Queue { stream_id, content } => task.on_queue(stream_id, content),
                 BackendEvent::Confirm {
                     stream_id,
@@ -5013,7 +5073,13 @@ impl RinView {
             return;
         }
         self.clear_preparing();
-        let body = tool_result_body(live_result.summary, live_result.output);
+        let read_hint =
+            !live_result.ok && is_read_before_write_failure(live_result.name, live_result.output);
+        let body = if read_hint {
+            hint_body(READ_BEFORE_WRITE_HINT, &strip_ansi(live_result.output))
+        } else {
+            tool_result_body(live_result.summary, live_result.output)
+        };
         let streamed = self.live.as_mut().and_then(|live| {
             live.thinking_index = None;
             live.assistant_index = None;
@@ -5035,7 +5101,12 @@ impl RinView {
             return;
         }
         let round = self.live_round();
-        let mut element = Element::new(ElementKind::ToolResult, round, body);
+        let kind = if read_hint {
+            ElementKind::Hint
+        } else {
+            ElementKind::ToolResult
+        };
+        let mut element = Element::new(kind, round, body);
         if let Some(stamp) = live_result.file {
             element.file = Some(stamp.clone());
         }
@@ -5043,7 +5114,7 @@ impl RinView {
             element.timing = Some(timing);
         }
         let index = self.append_context_element_with(element);
-        if !live_result.ok {
+        if !live_result.ok && !read_hint {
             self.folds.insert(index, FoldState::Expanded);
         }
         self.finish_live_update(cx);
@@ -5159,7 +5230,14 @@ impl RinView {
         if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
             return;
         }
+        let time_hint = self
+            .live
+            .as_ref()
+            .and_then(|live| task_time_hint(live.started));
         self.live = None;
+        if let Some(body) = time_hint {
+            self.append_context_element(ElementKind::Hint, None, body);
+        }
         self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         self.clear_pending_confirm();
         self.resume = false;
@@ -5824,9 +5902,9 @@ impl RinView {
         compacted.front.fork = Some(ForkInfo { parent, round });
         compacted.elements = opening;
         compacted.push(
-            ElementKind::User,
+            ElementKind::Hint,
             Some(1),
-            format!("Context summary of the previous conversation:\n\n{summary}"),
+            hint_body("Compacted Context", summary),
         );
         let archived = match archive_session(&path) {
             Ok(archived) => archived,
@@ -7075,10 +7153,15 @@ impl RinView {
         let header = if is_tool {
             self.tool_header(mono, index, element, fold, ("pinned-fold", index), cx)
         } else {
+            let label = if element.kind == ElementKind::Hint {
+                hint_title(&element.body).to_owned()
+            } else {
+                Self::element_label(element.kind).to_owned()
+            };
             Self::fold_title(
                 s,
                 index,
-                Self::element_label(element.kind),
+                &label,
                 fold,
                 element.timing.and_then(|timing| timing.since_ms),
                 ("pinned-fold-head", index),
@@ -7120,7 +7203,11 @@ impl RinView {
             .as_ref()
             .is_some_and(|editor| editor.target == EditTarget::Element(index));
         let icon = Self::element_icon(element.kind);
-        let label = Self::element_label(element.kind);
+        let label = if element.kind == ElementKind::Hint {
+            hint_title(&element.body).to_owned()
+        } else {
+            Self::element_label(element.kind).to_owned()
+        };
         let fold = self.fold_state(index, element);
         let is_tool = matches!(
             element.kind,
@@ -7131,7 +7218,7 @@ impl RinView {
         } else if is_tool {
             self.element_body(mono, index, element, fold, cx)
         } else {
-            self.folded_body(mono, index, element, label, fold, cx)
+            self.folded_body(mono, index, element, &label, fold, cx)
         };
         let target = DeleteTarget::Element(index);
         let tip = SharedString::from(format!("{label}: {}. Click to fold.", fold.name()));
@@ -7201,6 +7288,10 @@ impl RinView {
                 .italic()
                 .child(md(0, &element.body, thinking_fade))
                 .into_any_element(),
+            ElementKind::Hint => {
+                let (_, detail) = split_hint_body(&element.body);
+                md(0, detail, false)
+            }
             ElementKind::Assistant => {
                 self.assistant_body(mono, index, &element.body, assistant_fade)
             }
@@ -7228,7 +7319,7 @@ impl RinView {
         mono: &SharedString,
         index: usize,
         element: &Element,
-        label: &'static str,
+        label: &str,
         fold: FoldState,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
@@ -7246,8 +7337,13 @@ impl RinView {
         match fold {
             FoldState::Collapsed => {}
             FoldState::Half => {
+                let preview_body = if element.kind == ElementKind::Hint {
+                    split_hint_body(&element.body).1
+                } else {
+                    element.body.as_str()
+                };
                 let text = content::preview(
-                    &element.body,
+                    preview_body,
                     preview_edge(element.kind),
                     PREVIEW_LINES,
                     PREVIEW_CHARS,
@@ -7264,7 +7360,7 @@ impl RinView {
                         .text_color(tone(theme::fg(), 0.58));
                     // A filled preview keeps a fixed height so streaming text
                     // reflow does not resize the row on every delta.
-                    let preview = if preview_fills_area(&element.body, &text) {
+                    let preview = if preview_fills_area(preview_body, &text) {
                         preview.h(s.px(PREVIEW_HEIGHT))
                     } else {
                         preview
@@ -7282,7 +7378,7 @@ impl RinView {
     fn fold_title(
         s: Scale,
         index: usize,
-        label: &'static str,
+        label: &str,
         fold: FoldState,
         since_ms: Option<u64>,
         id: impl Into<ElementId>,
@@ -7311,7 +7407,7 @@ impl RinView {
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tone(theme::fg(), 0.6))
-                    .child(label),
+                    .child(label.to_owned()),
             )
             .when_some(since_ms, |row, since_ms| {
                 row.child(div().flex_1())
@@ -7342,6 +7438,7 @@ impl RinView {
             ElementKind::ToolResult => icons::file_text(),
             ElementKind::Question => icons::question(),
             ElementKind::Answer => icons::check_square(),
+            ElementKind::Hint => icons::info(),
         }
     }
 
@@ -7357,6 +7454,7 @@ impl RinView {
             ElementKind::ToolResult => "Tool result",
             ElementKind::Question => "Question",
             ElementKind::Answer => "Answer",
+            ElementKind::Hint => "Hint",
         }
     }
 
@@ -12153,6 +12251,7 @@ fn compact_transcript(session: &Session) -> String {
             ElementKind::Thinking => "Thinking",
             ElementKind::Question => "Agent question",
             ElementKind::Answer => "User answer",
+            ElementKind::Hint => "Hint",
             ElementKind::ToolCall
             | ElementKind::ToolResult
             | ElementKind::System
@@ -12288,6 +12387,34 @@ struct WindowMetrics {
     y: Option<f32>,
     display: Option<String>,
     maximized: bool,
+}
+
+fn task_time_hint(started: Instant) -> Option<String> {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    (ms > TASK_TIME_HINT_MS).then(|| {
+        hint_body(
+            "Time",
+            &format!("The task took {}.", format_duration_ms(ms)),
+        )
+    })
+}
+
+fn time_gap_hint(timing: Timing) -> Option<String> {
+    let gap = timing.since_ms?;
+    (gap > IDLE_TIME_HINT_MS).then(|| {
+        hint_body(
+            "Time",
+            &format!(
+                "The user started a new session {} after the previous session ended.",
+                format_duration_ms(gap)
+            ),
+        )
+    })
+}
+
+fn hint_title(body: &str) -> &str {
+    let (title, _) = split_hint_body(body);
+    if title.is_empty() { "Hint" } else { title }
 }
 
 fn stamp_element_timing(elements: &[Element], element: &mut Element) {
@@ -12462,9 +12589,9 @@ const fn permission_tip(permission: Permission) -> &'static str {
 fn usage_kind_icon(kind: sample::UsageKind) -> Svg {
     match kind {
         sample::UsageKind::Knowledge => icons::books(),
-        sample::UsageKind::Assistant => icons::sparkle(),
+        sample::UsageKind::Chat => icons::chat_dots(),
         sample::UsageKind::Thinking => icons::brain(),
-        sample::UsageKind::User => icons::user(),
+        sample::UsageKind::Hint => icons::info(),
         sample::UsageKind::Read => icons::eye(),
         sample::UsageKind::Terminal => icons::terminal_window(),
         sample::UsageKind::Mcp => icons::hard_drives(),
@@ -12785,18 +12912,19 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RETRIES, FoldState, LiveStream, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
-        ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, WindowMetrics, ZOOM_MAX, ZOOM_MIN,
-        ansi_highlight_lines, build_index_tree, clean_title, clipboard_paths, compact_transcript,
-        default_fold, drag_text_width, error_display, format_elapsed, format_index_bytes,
-        initial_window_state, near_handle, pinned_title_index, preparing_label, preview_fills_area,
-        slash_candidates, startup_session_path, zoom_after,
+        AUTO_RETRIES, FoldState, LiveStream, LiveToolResult, PREVIEW_CHARS, PREVIEW_LINES,
+        RETRY_ADD, RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS,
+        WindowMetrics, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, build_index_tree, clean_title,
+        clipboard_paths, compact_transcript, default_fold, drag_text_width, error_display,
+        format_elapsed, format_index_bytes, hint_title, initial_window_state, near_handle,
+        pinned_title_index, preparing_label, preview_fills_area, slash_candidates,
+        startup_session_path, task_time_hint, time_gap_hint, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
     use rin_core::{
-        DeltaKind, Element, ElementKind, Session, Skill, UiState, WindowStyle, list_sessions,
-        new_session_draft_path, tool_result_body,
+        DeltaKind, Element, ElementKind, Session, Skill, Timing, UiState, WindowStyle,
+        list_sessions, new_session_draft_path, tool_result_body,
     };
     use std::fs;
     use std::net::{TcpListener, TcpStream};
@@ -12932,6 +13060,7 @@ mod tests {
                 id: 7,
                 round: 1,
                 round_pending: false,
+                started: std::time::Instant::now(),
                 stop_stream: stream,
                 thinking_index: None,
                 assistant_index: None,
@@ -12986,7 +13115,17 @@ mod tests {
         assert!(task.session.elements.iter().any(|element| {
             element.kind == ElementKind::ToolResult && element.body.contains("ok")
         }));
-        assert!(task.on_tool_result(7, "terminal, done", "ok", None, None));
+        assert!(task.on_tool_result(
+            7,
+            &LiveToolResult {
+                name: "terminal",
+                ok: true,
+                summary: "terminal, done",
+                output: "ok",
+                file: None,
+                timing: None,
+            }
+        ));
         assert!(
             task.live
                 .as_ref()
@@ -13145,6 +13284,37 @@ mod tests {
             "read src/main.rs, FAILED\nerror",
         );
         assert_eq!(default_fold(&failed), FoldState::Expanded);
+        assert_eq!(
+            default_fold(&Element::new(
+                ElementKind::Hint,
+                None,
+                "Time\n\nThe task took 00h 00m 31s."
+            )),
+            FoldState::Collapsed
+        );
+    }
+
+    #[test]
+    fn builds_time_hints_at_the_thresholds() {
+        assert!(time_gap_hint(Timing::at(0, Some(300_000))).is_none());
+        let gap = time_gap_hint(Timing::at(0, Some(301_000))).expect("gap hint");
+        assert_eq!(hint_title(&gap), "Time");
+        assert!(gap.contains(
+            "The user started a new session 00h 05m 01s after the previous session ended."
+        ));
+        assert!(task_time_hint(std::time::Instant::now()).is_none());
+        let long = task_time_hint(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(31))
+                .expect("instant in the past"),
+        )
+        .expect("task hint");
+        assert_eq!(hint_title(&long), "Time");
+        assert!(long.contains("The task took 00h 00m 3"));
+        assert_eq!(
+            hint_title("Compacted Context\n\nSummary"),
+            "Compacted Context"
+        );
     }
 
     #[test]

@@ -134,6 +134,41 @@ pub fn truncate_tool_result(body: &str) -> String {
     out
 }
 
+/// Title of the hint shown when a file tool requires a fresh read first.
+pub const READ_BEFORE_WRITE_HINT: &str = "Please read before write";
+
+/// Builds a hint element body from its title and detail text.
+///
+/// The first line carries the title shown in the collapsed row; the remaining
+/// text is the detail shown after expanding.
+#[must_use]
+pub fn hint_body(title: &str, detail: &str) -> String {
+    let title = title.trim();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n\n{detail}")
+    }
+}
+
+/// Splits a hint element body into its title and detail text.
+#[must_use]
+pub fn split_hint_body(body: &str) -> (&str, &str) {
+    body.split_once('\n').map_or_else(
+        || (body.trim(), ""),
+        |(title, detail)| (title.trim(), detail.trim()),
+    )
+}
+
+/// Returns whether a file tool failed because it requires a fresh read first.
+#[must_use]
+pub fn is_read_before_write_failure(tool: &str, output: &str) -> bool {
+    matches!(tool, "write_file" | "edit_file")
+        && (output.contains("has not been read in this session")
+            || output.contains("has changed since it was last read"))
+}
+
 /// Kind of context element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +193,8 @@ pub enum ElementKind {
     Question,
     /// User answer to a question.
     Answer,
+    /// Context note injected by Rin rather than said by either side.
+    Hint,
 }
 
 impl ElementKind {
@@ -175,6 +212,7 @@ impl ElementKind {
             Self::ToolResult => "tool_result",
             Self::Question => "question",
             Self::Answer => "answer",
+            Self::Hint => "hint",
         }
     }
 
@@ -198,6 +236,7 @@ impl ElementKind {
             "tool_result" => Some(Self::ToolResult),
             "question" => Some(Self::Question),
             "answer" => Some(Self::Answer),
+            "hint" => Some(Self::Hint),
             _ => None,
         }
     }
@@ -1316,6 +1355,25 @@ read
         let parsed = Session::parse(&text).expect("parses");
         assert_eq!(parsed.front, front);
         assert!(parsed.render().contains("custom: kept"));
+    }
+
+    #[test]
+    fn accepts_the_hint_kind_and_splits_its_title() {
+        let body = super::hint_body("Compacted Context", "Summary text");
+        let session = Session::parse(&format!("<!-- rin:hint -->\n\n{body}\n")).expect("parses");
+        assert_eq!(session.elements[0].kind, ElementKind::Hint);
+        assert_eq!(
+            super::split_hint_body(&session.elements[0].body),
+            ("Compacted Context", "Summary text")
+        );
+        assert!(super::is_read_before_write_failure(
+            "write_file",
+            "File `a` has not been read in this session. Read it with read_file before you write it."
+        ));
+        assert!(!super::is_read_before_write_failure(
+            "terminal",
+            "File `a` has not been read in this session."
+        ));
     }
 
     #[test]

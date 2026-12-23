@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Connect the frontend to an external backend with `--backend=<ip>` and `--port`
+- Add Hint context elements for reload notes, Time hints, read-before-write rejections and compaction summaries
+
+### Changed
+
+- Merge the User and Assistant context usage slices into Chat and count Hints separately
+- Replace inline timing notes with Time hints for tasks over 30 seconds and messages sent over 5 minutes after a session ends
 
 ### Fixed
 

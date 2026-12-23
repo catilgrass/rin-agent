@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
-    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp, Timing,
-    canonical_tool_arguments, mcp, now_ms, tool_result_body, visible_assistant_text,
+    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp,
+    READ_BEFORE_WRITE_HINT, Timing, canonical_tool_arguments, hint_body,
+    is_read_before_write_failure, mcp, now_ms, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
 
@@ -287,9 +288,8 @@ pub fn run(
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);
             }
-            let (outcome, timing) =
-                execute_call(call, &mut ctx, emitter, control, &mut last_command_ms)?;
-            let content = provider_tool_content(&outcome, timing);
+            let outcome = execute_call(call, &mut ctx, emitter, control, &mut last_command_ms)?;
+            let content = provider_tool_content(&call.name, &outcome);
             messages.push(ProviderMessage::tool(&call.id, &content));
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);
@@ -484,7 +484,7 @@ fn execute_call(
     emitter: &mut dyn Emitter,
     control: &StreamControl,
     last_command_ms: &mut Option<u64>,
-) -> Result<(tools::ToolOutcome, Option<Timing>), String> {
+) -> Result<tools::ToolOutcome, String> {
     let started = Instant::now();
     let parsed: Result<Value, String> = serde_json::from_str(&call.arguments)
         .map_err(|error| format!("invalid tool arguments: {error}"));
@@ -513,16 +513,15 @@ fn execute_call(
         outcome.file.as_ref(),
         timing,
     )?;
-    Ok((outcome, timing))
+    Ok(outcome)
 }
 
-fn provider_tool_content(outcome: &tools::ToolOutcome, timing: Option<Timing>) -> String {
+fn provider_tool_content(tool: &str, outcome: &tools::ToolOutcome) -> String {
     let output = rin_core::ansi::strip_ansi(&outcome.output);
-    let body = tool_result_body(&outcome.summary, &output);
-    match timing {
-        Some(timing) => timing.append_to(&body, "last command"),
-        None => body,
+    if !outcome.ok && is_read_before_write_failure(tool, &output) {
+        return hint_body(READ_BEFORE_WRITE_HINT, &output);
     }
+    tool_result_body(&outcome.summary, &output)
 }
 
 fn terminal_timing(
@@ -542,7 +541,7 @@ fn terminal_timing(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_calls, provider_messages, with_workspace_note};
+    use super::{collect_calls, provider_messages, provider_tool_content, with_workspace_note};
     use crate::provider::{ProviderMessage, ProviderToolCall};
     use base64::Engine as _;
     use rin_core::{Attachment, AttachmentKind, ChatMessage, ChatRole, ChatToolCall};
@@ -596,6 +595,30 @@ mod tests {
         );
         assert_eq!(messages[1].content.as_deref(), Some("rules"));
         assert_eq!(messages[2].content.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn formats_read_before_write_failure_as_a_hint() {
+        let outcome = crate::tools::ToolOutcome {
+            ok: false,
+            summary: "edit_file a.rs, FAILED".to_string(),
+            output: "File `a.rs` has not been read in this session. Read it with read_file before you edit it.".to_string(),
+            file: None,
+        };
+        assert_eq!(
+            provider_tool_content("edit_file", &outcome),
+            "Please read before write\n\nFile `a.rs` has not been read in this session. Read it with read_file before you edit it."
+        );
+        let terminal = crate::tools::ToolOutcome {
+            ok: false,
+            summary: "terminal grep, FAILED".to_string(),
+            output: "File `a.rs` has not been read in this session.".to_string(),
+            file: None,
+        };
+        assert_eq!(
+            provider_tool_content("terminal", &terminal),
+            "terminal grep, FAILED\nFile `a.rs` has not been read in this session."
+        );
     }
 
     #[test]

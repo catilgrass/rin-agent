@@ -222,16 +222,12 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
             ElementKind::User | ElementKind::Answer => {
                 flush_reasoning(&mut messages, &mut reasoning);
                 open_assistant = None;
-                let raw = element.body.trim();
-                let text = element.timing.map_or_else(
-                    || raw.to_string(),
-                    |timing| timing.append_to(raw, "last element"),
-                );
+                let text = element.body.trim();
                 if !text.is_empty() || !element.attachments.is_empty() {
-                    messages.push(ChatMessage::user(&text, &element.attachments));
+                    messages.push(ChatMessage::user(text, &element.attachments));
                 }
             }
-            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
+            ElementKind::Hint | ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
                 flush_reasoning(&mut messages, &mut reasoning);
                 open_assistant = None;
                 let text = element.body.trim();
@@ -240,11 +236,7 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                 }
             }
             ElementKind::ToolCall | ElementKind::ToolResult => {
-                let end = index
-                    + session.elements[index..]
-                        .iter()
-                        .take_while(|element| element.kind.is_tool_trace())
-                        .count();
+                let end = tool_group_end(&session.elements, index);
                 emit_tool_group(
                     &session.elements[index..end],
                     &mut messages,
@@ -262,13 +254,27 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     messages
 }
 
-fn is_terminal_result(element: &Element) -> bool {
-    element.kind == ElementKind::ToolResult
-        && element.body.lines().next().is_some_and(|line| {
-            line.split_whitespace()
-                .next()
-                .is_some_and(|word| word.trim_end_matches(',') == "terminal")
-        })
+fn tool_group_end(elements: &[Element], start: usize) -> usize {
+    let mut end = start;
+    let mut pending_calls = 0_usize;
+    while let Some(element) = elements.get(end) {
+        match element.kind {
+            ElementKind::ToolCall => {
+                pending_calls += 1;
+                end += 1;
+            }
+            ElementKind::ToolResult => {
+                pending_calls = pending_calls.saturating_sub(1);
+                end += 1;
+            }
+            ElementKind::Hint if pending_calls > 0 => {
+                pending_calls -= 1;
+                end += 1;
+            }
+            _ => break,
+        }
+    }
+    end
 }
 
 fn emit_tool_group(
@@ -297,12 +303,13 @@ fn emit_tool_group(
                 results.push(None);
             }
             ElementKind::ToolResult => {
-                let mut content = truncate_tool_result(&strip_ansi(element.body.trim()));
-                if is_terminal_result(element)
-                    && let Some(timing) = element.timing
-                {
-                    content = timing.append_to(&content, "last command");
+                let content = truncate_tool_result(&strip_ansi(element.body.trim()));
+                if let Some(slot) = results.iter_mut().find(|result| result.is_none()) {
+                    *slot = Some(content);
                 }
+            }
+            ElementKind::Hint => {
+                let content = strip_ansi(element.body.trim());
                 if let Some(slot) = results.iter_mut().find(|result| result.is_none()) {
                     *slot = Some(content);
                 }
@@ -627,6 +634,35 @@ mod tests {
                 plain(ChatRole::User, "Do the thing", None),
                 plain(ChatRole::Assistant, "", Some("Partial reasoning")),
             ]
+        );
+    }
+
+    #[test]
+    fn renders_hints_as_system_messages_and_tool_results() {
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "Hi");
+        session.push(
+            ElementKind::Hint,
+            None,
+            "Time\n\nThe task took 00h 00m 31s.",
+        );
+        session.push(ElementKind::ToolCall, Some(1), "write_file a.rs\n{}");
+        session.push(
+            ElementKind::Hint,
+            Some(1),
+            "Please read before write\n\nFile `a.rs` has not been read.",
+        );
+        let messages = build_chat_messages(&session);
+        assert_eq!(
+            messages[1],
+            plain(ChatRole::System, "Time\n\nThe task took 00h 00m 31s.", None)
+        );
+        assert_eq!(messages[2].role, ChatRole::Assistant);
+        assert_eq!(messages[2].tool_calls.len(), 1);
+        assert_eq!(messages[3].role, ChatRole::Tool);
+        assert_eq!(
+            messages[3].text,
+            "Please read before write\n\nFile `a.rs` has not been read."
         );
     }
 
