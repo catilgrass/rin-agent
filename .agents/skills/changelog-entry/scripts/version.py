@@ -27,7 +27,7 @@ ARCHIVE_LINK_FILES: tuple[str, ...] = (README,)
 
 
 def link_readme(root: Path, version: str) -> bool:
-    """Retarget the release download links in the README heading to ``version``.
+    """Retarget the release download links in the README to ``version``.
 
     Returns whether the README changed.
     """
@@ -36,20 +36,14 @@ def link_readme(root: Path, version: str) -> bool:
         text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    lines = text.splitlines(keepends=True)
-    for index, line in enumerate(lines):
-        if not line.startswith("# "):
-            continue
-        updated = _RELEASE_DOWNLOAD.sub(rf"\g<1>v{version}/", line)
-        if updated == line:
-            return False
-        lines[index] = updated
-        try:
-            path.write_bytes("".join(lines).encode("utf-8"))
-        except OSError as error:
-            raise ChangelogError(f"writing {path}: {error}") from error
-        return True
-    return False
+    updated = _RELEASE_DOWNLOAD.sub(rf"\g<1>v{version}/", text)
+    if updated == text:
+        return False
+    try:
+        path.write_bytes(updated.encode("utf-8"))
+    except OSError as error:
+        raise ChangelogError(f"writing {path}: {error}") from error
+    return True
 
 
 

@@ -144,8 +144,8 @@ off: one short line per entry; a draft body is refused.
 
 The file is source and result. `write` adds a bullet under the matching category
 of `## [Unreleased]`; `archive` replaces `## [Unreleased]` with
-`## [<version>] - YYYY-MM-DD` using `scripts/version.py` and points the release
-download links in the README heading at the archived version; `render-summary`
+`## [<version>] - YYYY-MM-DD` using `scripts/version.py` and points the README
+release download links at the archived version; `render-summary`
 re-renders categories in order and folds duplicate sections and bullets.
 
 Categories in fixed order: `added` (Added, new), `changed` (Changed, existing
