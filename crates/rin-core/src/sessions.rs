@@ -70,6 +70,68 @@ pub fn new_session_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(unique_session_path(&dir, &leaf))
 }
 
+/// Returns a non-existing sibling path for a fork of the session at `path`.
+///
+/// The fork stays in the folder of `path` and receives a `_fork1`, `_fork2`,
+/// and so on suffix on its file stem when a fork already exists.
+///
+/// # Errors
+///
+/// Returns an error message when the session has no parent folder or file
+/// stem.
+pub fn fork_session_path(path: &Path) -> Result<PathBuf, String> {
+    let (dir, stem) = session_dir_and_stem(path)?;
+    let mut index = 1_u32;
+    loop {
+        let candidate = dir.join(format!("{stem}_fork{index}.{SESSION_EXTENSION}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+/// Moves the session at `path` into an `Archived` folder beside it.
+///
+/// The archived file keeps the session stem and receives a `_1`, `_2`, and so
+/// on suffix when that name is already taken. Returns the archived path.
+///
+/// # Errors
+///
+/// Returns an error message when the session has no parent folder or file
+/// stem or when creating the folder or moving the file fails.
+pub fn archive_session(path: &Path) -> Result<PathBuf, String> {
+    let (dir, stem) = session_dir_and_stem(path)?;
+    let archive_dir = dir.join("Archived");
+    fs::create_dir_all(&archive_dir).map_err(|error| {
+        format!(
+            "Cannot create archive folder `{}`: {error}",
+            archive_dir.display()
+        )
+    })?;
+    let mut index = 0_u32;
+    let target = loop {
+        let name = if index == 0 {
+            stem.clone()
+        } else {
+            format!("{stem}_{index}")
+        };
+        let candidate = archive_dir.join(format!("{name}.{SESSION_EXTENSION}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        index = index.saturating_add(1);
+    };
+    fs::rename(path, &target).map_err(|error| {
+        format!(
+            "Cannot archive session `{}` to `{}`: {error}",
+            path.display(),
+            target.display()
+        )
+    })?;
+    Ok(target)
+}
+
 /// Renames or moves a session file to `name`, relative to `root`.
 ///
 /// `name` may contain `/` folder separators, so `parser/fix` moves the session
@@ -166,6 +228,19 @@ fn parse_session_name(name: &str) -> Result<(Vec<String>, String), String> {
     Ok((parts, leaf))
 }
 
+fn session_dir_and_stem(path: &Path) -> Result<(PathBuf, String), String> {
+    let Some(dir) = path.parent() else {
+        return Err(format!("Session path `{}` has no folder", path.display()));
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Err(format!(
+            "Session path `{}` has no file name",
+            path.display()
+        ));
+    };
+    Ok((dir.to_path_buf(), stem.to_string()))
+}
+
 fn folders_dir(root: &Path, folders: &[String]) -> PathBuf {
     folders
         .iter()
@@ -257,8 +332,8 @@ fn is_session_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionNode, delete_session, list_sessions, move_session, new_session_path, rename_session,
-        session_relative_path,
+        SessionNode, archive_session, delete_session, fork_session_path, list_sessions,
+        move_session, new_session_path, rename_session, session_relative_path,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -321,6 +396,63 @@ mod tests {
             new_session_path(&PathBuf::from("root"), "name").expect("builds relative root path"),
             PathBuf::from("root").join("name.md")
         );
+    }
+
+    #[test]
+    fn pins_forks_beside_the_session_with_rolling_numbers() {
+        let root = tempdir().expect("temp dir");
+        let folder = root.path().join("parser");
+        fs::create_dir_all(&folder).expect("creates folder");
+        let session = folder.join("fix.md");
+        fs::write(&session, "body").expect("writes session");
+
+        assert_eq!(
+            fork_session_path(&session).expect("builds first fork path"),
+            folder.join("fix_fork1.md")
+        );
+        fs::write(folder.join("fix_fork1.md"), "fork").expect("writes first fork");
+        assert_eq!(
+            fork_session_path(&session).expect("builds second fork path"),
+            folder.join("fix_fork2.md")
+        );
+        fs::write(folder.join("fix_fork2.md"), "fork").expect("writes second fork");
+        assert_eq!(
+            fork_session_path(&session).expect("builds third fork path"),
+            folder.join("fix_fork3.md")
+        );
+    }
+
+    #[test]
+    fn archives_sessions_beside_them_with_rolling_numbers() {
+        let root = tempdir().expect("temp dir");
+        let folder = root.path().join("parser");
+        fs::create_dir_all(&folder).expect("creates folder");
+        let session = folder.join("fix.md");
+        fs::write(&session, "original").expect("writes session");
+
+        let first = archive_session(&session).expect("archives first copy");
+        assert_eq!(first, folder.join("Archived").join("fix.md"));
+        assert!(!session.exists());
+        assert_eq!(
+            fs::read_to_string(&first).expect("reads archive"),
+            "original"
+        );
+
+        fs::write(&session, "second").expect("writes second session");
+        let second = archive_session(&session).expect("archives second copy");
+        assert_eq!(second, folder.join("Archived").join("fix_1.md"));
+        assert_eq!(
+            fs::read_to_string(&second).expect("reads archive"),
+            "second"
+        );
+
+        fs::write(&session, "third").expect("writes third session");
+        let third = archive_session(&session).expect("archives third copy");
+        assert_eq!(third, folder.join("Archived").join("fix_2.md"));
+        assert_eq!(fs::read_to_string(&third).expect("reads archive"), "third");
+
+        let broken = root.path().join("missing").join("gone.md");
+        assert!(archive_session(&broken).is_err());
     }
 
     #[test]

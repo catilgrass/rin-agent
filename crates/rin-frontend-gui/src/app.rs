@@ -39,12 +39,13 @@ use rin_core::{
     DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, InputLock,
     McpConfig, McpRef, McpStatus, Message, Permission, ReindexRequest, Session, SessionFile,
     SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX,
-    ZOOM_MIN, add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages,
-    build_opening, build_project_opening, create_config, delete_config, delete_session, home_dir,
-    internal_mcps, is_ssh_directory, list_sessions, list_skills, load_pinned_directories, mcp,
-    move_session, new_session_path, parse_ansi, rename_session, save_pinned_directories,
-    save_ui_state, session_relative_path, sessions_dir, should_auto_send, strip_ansi,
-    strip_dsml_markup, take_lead, tool_result_body, update_config, write_message,
+    ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
+    build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
+    delete_session, fork_session_path, home_dir, internal_mcps, is_ssh_directory, list_sessions,
+    list_skills, load_pinned_directories, mcp, move_session, new_session_path, parse_ansi,
+    rename_session, save_pinned_directories, save_ui_state, session_relative_path, sessions_dir,
+    should_auto_send, strip_ansi, strip_dsml_markup, take_lead, tool_result_body, update_config,
+    write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -4648,8 +4649,18 @@ impl RinView {
             self.show_error("Compaction returned an empty summary".to_string(), cx);
             return;
         }
-        let Some(root) = sessions_dir() else {
-            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+        let Some(path) = self.current_session.clone() else {
+            self.show_error("Cannot determine the current session".to_string(), cx);
+            return;
+        };
+        let Some(name) = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            self.show_error(
+                format!("Session path `{}` has no file name", path.display()),
+                cx,
+            );
             return;
         };
         let parent = self.parent_session_name();
@@ -4660,14 +4671,6 @@ impl RinView {
             .filter_map(|element| element.round)
             .max()
             .unwrap_or(0);
-        let name = format!("{} compacted", self.session_title());
-        let path = match new_session_path(&root, &name) {
-            Ok(path) => path,
-            Err(message) => {
-                self.show_error(message, cx);
-                return;
-            }
-        };
         let opening: Vec<Element> = self
             .session
             .elements
@@ -4690,7 +4693,20 @@ impl RinView {
             Some(1),
             format!("Context summary of the previous conversation:\n\n{summary}"),
         );
+        let archived = match archive_session(&path) {
+            Ok(archived) => archived,
+            Err(message) => {
+                self.show_error(message, cx);
+                return;
+            }
+        };
         if let Err(error) = compacted.save(&path) {
+            if let Err(restore) = fs::rename(&archived, &path) {
+                eprintln!(
+                    "rin: cannot restore session `{}`: {restore}",
+                    path.display()
+                );
+            }
             self.show_error(
                 format!("Cannot save session `{}`: {error}", path.display()),
                 cx,
@@ -4698,7 +4714,23 @@ impl RinView {
             return;
         }
         self.refresh_sessions(cx);
-        self.open_session(path, window, cx);
+        self.set_session(compacted);
+        self.editing = None;
+        self.folds.clear();
+        self.selected_options.clear();
+        self.pending_question = None;
+        self.pending_confirm = None;
+        self.resume = false;
+        self.sheet_form = None;
+        self.delete_confirm = None;
+        self.multi_select = false;
+        self.checked_sessions.clear();
+        self.overlay = Overlay::None;
+        self.stick = true;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.context_list.scroll_to_end();
+        self.request_reindex();
+        cx.notify();
         if stream.continue_after {
             let queue = self.input.read(cx).value().to_string();
             if should_auto_send(&queue) {
@@ -4727,19 +4759,22 @@ impl RinView {
         }
         self.commit_edit(cx);
         self.persist_session(cx, true);
-        let Some(root) = sessions_dir() else {
-            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+        let Some(current) = self.current_session.clone() else {
+            self.show_error("Cannot determine the current session".to_string(), cx);
             return;
         };
         let parent = self.parent_session_name();
-        let name = format!("{} fork", self.session_title());
-        let path = match new_session_path(&root, &name) {
+        let path = match fork_session_path(&current) {
             Ok(path) => path,
             Err(message) => {
                 self.show_error(message, cx);
                 return;
             }
         };
+        let name = path.file_stem().map_or_else(
+            || self.session_title(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
         let mut fork = self.session.clone();
         if let Some(index) = index {
             fork.elements.truncate(index + 1);

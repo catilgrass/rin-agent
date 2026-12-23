@@ -38,6 +38,7 @@ All notable changes to this project will be documented in this file.
 - Retry failed requests automatically three times, show the retry count in the error bar, add retries from a button there, and keep the retry phase in the playing state
 - Collapse terminal output by default and show its elapsed time with a red pause button in the tool header; pausing marks the task cancelled by the user
 - Send `needs_discussed` or `done` when an agent stream ends, fall back to `unexpected_termination` when no status arrives, and only auto-send queued input after `done`
+- Create forks beside the current session as `name_fork1.md` and archive compacted sessions into a sibling `Archived` folder with rolling numeric suffixes
 
 ### Fixed
 
