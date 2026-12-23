@@ -1,4 +1,4 @@
-//! Context usage estimation for the top bar ring and its popover.
+//! Context usage estimation for the usage ring and its popover.
 
 use rin_core::{
     Element, ElementKind, McpBinding, Permission, Session, attachment_note,

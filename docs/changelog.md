@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Move the context usage ring from the title bar to the Assistant row
+
 ### Fixed
 
 - Show the GUI window on Linux by enabling the X11 and Wayland backends

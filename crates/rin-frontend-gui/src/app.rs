@@ -6156,16 +6156,6 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
-        let usage = with_tooltip(
-            Self::usage_button(s, self.usage_percent())
-                .when(self.overlay == Overlay::Usage, |button| {
-                    button.bg(rgb(theme::BG_HOVER))
-                }),
-            "Context usage",
-        )
-        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-            this.toggle_overlay(Overlay::Usage, window, cx);
-        }));
         let reindex = Self::reindex_button(s, cx);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
@@ -6214,7 +6204,6 @@ impl RinView {
                     .flex_none()
                     .child(perm)
                     .child(reindex)
-                    .child(usage)
                     .child(request),
             )
             .when_some(end_controls, gpui::ParentElement::child)
@@ -7715,14 +7704,28 @@ impl RinView {
             this.effort_menu = MenuState::Closed;
             this.toggle_overlay(Overlay::Models, window, cx);
         }));
+        let usage = with_tooltip(
+            Self::usage_button(s, self.usage_percent())
+                .when(self.overlay == Overlay::Usage, |button| {
+                    button.bg(rgb(theme::BG_HOVER))
+                }),
+            "Context usage",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.toggle_overlay(Overlay::Usage, window, cx);
+        }));
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(6.))
+            .flex_1()
+            .min_w_0()
             .child(pick)
             .child(self.render_assistant_think_select(s, cx))
             .child(gear)
+            .child(div().flex_1())
+            .child(usage)
             .into_any_element()
     }
 
@@ -9425,7 +9428,7 @@ impl RinView {
     fn usage_button(s: Scale, percent: u8) -> Stateful<Div> {
         let ring = s.px(15.);
         div()
-            .id("top-usage")
+            .id("assistant-usage")
             .size(s.px(26.))
             .flex()
             .items_center()
@@ -9458,11 +9461,11 @@ impl RinView {
             )
     }
 
-    fn render_overlay(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+    fn render_overlay(&self, window: &Window, cx: &Context<'_, Self>) -> Option<AnyElement> {
         match self.overlay {
             Overlay::None => None,
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
-            Overlay::Usage => Some(self.render_usage_popover(cx)),
+            Overlay::Usage => Some(self.render_usage_popover(window, cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
             Overlay::Models => Some(self.render_models_sheet(cx)),
         }
@@ -9525,44 +9528,51 @@ impl RinView {
         )
     }
 
-    fn render_usage_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_usage_popover(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let slices = self.usage_slices();
-        let top = s.px(40.);
-        animate_popover(
-            "usage-pop-enter",
-            div()
-                .id("usage-pop")
-                .occlude()
-                .absolute()
-                .top(top)
-                .right(s.px(8.))
-                .w(s.px(204.))
-                .pt(s.px(10.))
-                .px(s.px(10.))
-                .pb(s.px(8.))
-                .flex()
-                .flex_col()
-                .bg(rgb(theme::BG_RAISED))
-                .border_1()
-                .border_color(rgb(theme::LINE_STRONG))
-                .rounded(s.px(6.))
-                .shadow_lg()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(s.px(10.))
-                        .child(Self::usage_donut(s, &slices, self.usage_percent()))
-                        .child(Self::usage_legend(s, &mono, &slices)),
-                )
-                .child(self.usage_controls(s, cx))
-                .child(Self::usage_actions(s, &mono, &slices, cx)),
-            top,
-            s.px(SURFACE_RISE),
-        )
+        let rest = s.px(48.);
+        let travel = s.px(SURFACE_RISE);
+        let inset = text_column_inset(
+            window.viewport_size().width.as_f32(),
+            self.text_width_percent,
+        );
+        let right = inset + s.px(16.);
+        div()
+            .id("usage-pop")
+            .occlude()
+            .absolute()
+            .bottom(rest)
+            .right(right)
+            .w(s.px(204.))
+            .pt(s.px(10.))
+            .px(s.px(10.))
+            .pb(s.px(8.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .rounded(s.px(6.))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(10.))
+                    .child(Self::usage_donut(s, &slices, self.usage_percent()))
+                    .child(Self::usage_legend(s, &mono, &slices)),
+            )
+            .child(self.usage_controls(s, cx))
+            .child(Self::usage_actions(s, &mono, &slices, cx))
+            .with_animation(
+                "usage-pop-enter",
+                Animation::new(SURFACE_FADE).with_easing(ease_out_quint()),
+                move |this, delta| this.opacity(delta).bottom(rest - travel * (1. - delta)),
+            )
+            .into_any_element()
     }
 
     fn usage_actions(
@@ -10975,7 +10985,7 @@ impl Render for RinView {
         self.stick = self.context_list.is_following_tail();
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
-        let overlay = self.render_overlay(cx);
+        let overlay = self.render_overlay(window, cx);
         let mut root = div()
             .id("root")
             .track_focus(&self.focus)
