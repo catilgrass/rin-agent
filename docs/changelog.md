@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Show the GUI window on Linux by enabling the X11 and Wayland backends
+- Open only the GUI window on Windows without a console at startup
+
 ## [0.1.1] - 2026-12-23
 
 ### Changed

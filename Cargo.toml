@@ -27,7 +27,7 @@ base64 = "0.22"
 getrandom = "0.4"
 gpui = "0.3.0"
 notify = "6"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
 gpui-component = "1.1.0"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
 libc = "0.2"

@@ -4,6 +4,7 @@
 #![deny(rust_2018_idioms)]
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
 
