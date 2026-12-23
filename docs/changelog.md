@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Open a project index page from the title bar with scan progress, file tree and indexed size
 - Match the project index title bar button size to the neighboring buttons
 - Regroup the context usage ring into Knowledge, Assistant, Think, User, Read, Terminal and MCP
+- Restore the window display, position, maximized and minimized state on startup
 
 ### Fixed
 

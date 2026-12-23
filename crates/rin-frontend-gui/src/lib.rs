@@ -16,10 +16,10 @@ use std::net::IpAddr;
 
 use gpui::{
     App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
-use rin_core::WindowStyle;
+use rin_core::{UiState, WindowStyle};
 
 /// Opens the GUI window against the backend at `host:port` and runs until it closes.
 pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
@@ -34,7 +34,7 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
         gpui_component::init(cx);
         let system_dark = theme::appearance_is_dark(cx.window_appearance());
         theme::apply(cx, ui_state.theme.resolve(system_dark));
-        let bounds = Bounds::centered(None, size(px(ui_state.width), px(ui_state.height)), cx);
+        let bounds = restore_window_bounds(&ui_state, window_style, cx);
         let window_decorations = if cfg!(target_os = "linux") {
             Some(match window_style {
                 WindowStyle::TilingWm => WindowDecorations::Server,
@@ -45,7 +45,7 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
         };
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Rin".into()),
                     appears_transparent: true,
@@ -70,4 +70,43 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+fn restore_window_bounds(ui_state: &UiState, window_style: WindowStyle, cx: &App) -> WindowBounds {
+    let window_size = size(px(ui_state.width), px(ui_state.height));
+    if window_style == WindowStyle::TilingWm {
+        return WindowBounds::centered(None, window_size, cx);
+    }
+    let display = ui_state.window_display.as_deref().and_then(|uuid| {
+        cx.displays()
+            .into_iter()
+            .find(|display| display.uuid().is_ok_and(|id| id.to_string() == uuid))
+    });
+    let bounds = display.map_or_else(
+        || Bounds::centered(None, window_size, cx),
+        |display| {
+            let visible = display.visible_bounds();
+            let width = ui_state.width.min(visible.size.width.as_f32());
+            let height = ui_state.height.min(visible.size.height.as_f32());
+            let restore_size = size(px(width), px(height));
+            match (ui_state.window_x, ui_state.window_y) {
+                (Some(x), Some(y)) if width > 0. && height > 0. => {
+                    let min_x = visible.origin.x.as_f32();
+                    let min_y = visible.origin.y.as_f32();
+                    let max_x = min_x + (visible.size.width.as_f32() - width).max(0.);
+                    let max_y = min_y + (visible.size.height.as_f32() - height).max(0.);
+                    Bounds::new(
+                        point(px(x.clamp(min_x, max_x)), px(y.clamp(min_y, max_y))),
+                        restore_size,
+                    )
+                }
+                _ => Bounds::centered(Some(display.id()), restore_size, cx),
+            }
+        },
+    );
+    if ui_state.window_maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
 }

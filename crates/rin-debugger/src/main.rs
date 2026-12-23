@@ -18,6 +18,10 @@ const PROFILE_DIR: &str = "debug";
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const STABLE_INTERVAL: Duration = Duration::from_millis(100);
 const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const RELOAD_FILE: &str = "rin.reload";
+const RELOAD_ENV: &str = "RIN_DEBUG_RELOAD_FILE";
 
 fn main() -> ExitCode {
     match run() {
@@ -68,6 +72,15 @@ impl Layout {
             rin_staging: target_root.join(staging_name()),
         })
     }
+
+    fn reload_file(&self) -> PathBuf {
+        self.rin_deployed.with_file_name(RELOAD_FILE)
+    }
+
+    fn reload_ack_file(&self) -> PathBuf {
+        self.rin_deployed
+            .with_file_name(format!("{RELOAD_FILE}.ack"))
+    }
 }
 
 fn rin_name() -> String {
@@ -108,10 +121,21 @@ fn forwarded_command(path: &Path) -> Command {
     command
 }
 
-fn spawn_child(path: &Path) -> io::Result<Child> {
-    forwarded_command(path)
+fn spawn_child(layout: &Layout) -> io::Result<Child> {
+    forwarded_command(&layout.rin_deployed)
+        .env(RELOAD_ENV, layout.reload_file())
         .spawn()
-        .map_err(|error| describe(&error, format!("cannot start `{}`", path.display())))
+        .map_err(|error| {
+            describe(
+                &error,
+                format!("cannot start `{}`", layout.rin_deployed.display()),
+            )
+        })
+}
+
+fn clear_reload_files(layout: &Layout) {
+    let _ = fs::remove_file(layout.reload_file());
+    let _ = fs::remove_file(layout.reload_ack_file());
 }
 
 fn manage_rin(layout: &Layout) -> io::Result<ExitCode> {
@@ -126,10 +150,34 @@ fn manage_rin(layout: &Layout) -> io::Result<ExitCode> {
     }
     let mut known_state = stage_replacement(&layout.rin_source, &layout.rin_staging)?;
     replace_deployed(&layout.rin_staging, &layout.rin_deployed)?;
-    let mut child = spawn_child(&layout.rin_deployed)?;
+    clear_reload_files(layout);
+    let mut child = spawn_child(layout)?;
     eprintln!("rin-debugger: watching `{}`", layout.rin_source.display());
+    eprintln!(
+        "rin-debugger: graceful reload trigger `{}`",
+        layout.reload_file().display()
+    );
     loop {
         if let Some(status) = child.try_wait()? {
+            if layout.reload_ack_file().exists() {
+                clear_reload_files(layout);
+                if let Some(state) = file_state(&layout.rin_source)
+                    && state != known_state
+                {
+                    match stage_replacement(&layout.rin_source, &layout.rin_staging) {
+                        Ok(new_state) => {
+                            replace_deployed(&layout.rin_staging, &layout.rin_deployed)?;
+                            known_state = new_state;
+                        }
+                        Err(error) => {
+                            eprintln!("rin-debugger: cannot stage the new rin binary: {error}");
+                        }
+                    }
+                }
+                child = spawn_child(layout)?;
+                eprintln!("rin-debugger: restarted rin");
+                continue;
+            }
             return Ok(exit_code(status));
         }
         if let Some(state) = file_state(&layout.rin_source)
@@ -151,10 +199,31 @@ fn manage_rin(layout: &Layout) -> io::Result<ExitCode> {
 }
 
 fn restart(child: &mut Child, layout: &Layout) -> io::Result<()> {
-    stop_child(child)?;
+    request_graceful_quit(child, layout)?;
+    clear_reload_files(layout);
     replace_deployed(&layout.rin_staging, &layout.rin_deployed)?;
-    *child = spawn_child(&layout.rin_deployed)?;
+    *child = spawn_child(layout)?;
     Ok(())
+}
+
+fn request_graceful_quit(child: &mut Child, layout: &Layout) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    fs::write(layout.reload_file(), b"reload").map_err(|error| {
+        describe(
+            &error,
+            format!("cannot write `{}`", layout.reload_file().display()),
+        )
+    })?;
+    let deadline = Instant::now() + QUIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(QUIT_POLL_INTERVAL);
+    }
+    stop_child(child)
 }
 
 fn stop_child(child: &mut Child) -> io::Result<()> {
@@ -333,6 +402,8 @@ mod tests {
         );
         assert_eq!(layout.rin_deployed, target_root.join(bin("rin")));
         assert_eq!(layout.rin_staging, target_root.join(bin("rin.next")));
+        assert_eq!(layout.reload_file(), target_root.join("rin.reload"));
+        assert_eq!(layout.reload_ack_file(), target_root.join("rin.reload.ack"));
     }
 
     #[test]

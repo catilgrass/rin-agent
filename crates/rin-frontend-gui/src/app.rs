@@ -889,6 +889,18 @@ enum WindowAction {
     Close,
 }
 
+/// Persisted window bounds, display and display state.
+#[derive(Clone, PartialEq)]
+struct WindowState {
+    width: f32,
+    height: f32,
+    x: Option<f32>,
+    y: Option<f32>,
+    display: Option<String>,
+    maximized: bool,
+    minimized: bool,
+}
+
 /// Value dragged from a pinned directory row onto the context.
 #[derive(Clone)]
 struct DirectoryDrag {
@@ -1227,8 +1239,7 @@ pub struct RinView {
     text_width_percent: f32,
     resize_drag: Option<ResizeDrag>,
     handle_reveal: [HandleReveal; 2],
-    window_width: f32,
-    window_height: f32,
+    window: WindowState,
     window_drag: WindowDrag,
     theme: ThemePreference,
     usage: RefCell<sample::UsageCache>,
@@ -1262,14 +1273,17 @@ impl RinView {
     fn window_subscriptions(
         window: &mut Window,
         cx: &Context<'_, Self>,
-    ) -> (Subscription, Subscription) {
-        let bounds = cx.observe_window_bounds(window, |this, window, _cx| {
-            this.on_window_bounds_changed(window);
+    ) -> (Subscription, Subscription, Subscription) {
+        let bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
         });
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.on_window_appearance_changed(window, cx);
         });
-        (bounds, appearance)
+        let activation = cx.observe_window_activation(window, |this, window, _cx| {
+            this.on_window_activation_changed(window);
+        });
+        (bounds, appearance, activation)
     }
 
     fn new_model_state() -> (ModelsConfig, ModelSelection, Option<String>) {
@@ -1344,13 +1358,15 @@ impl RinView {
         let (models_config, selection, models_error) = Self::new_model_state();
         let zoom = normalized_zoom(ui_state.zoom);
         let text_width_percent = ui_state.text_width_percent;
-        let (window_width, window_height) = window_size(window);
+        let metrics = window_metrics(window, cx);
+        let start_minimized = ui_state.window_minimized && window_style != WindowStyle::TilingWm;
         let initial_queue = startup.session.input.clone();
         let (input, subscription) = Self::new_input_state(window, &initial_queue, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = Self::quit_subscription(cx);
-        let (bounds_subscription, appearance_subscription) = Self::window_subscriptions(window, cx);
+        let (bounds_subscription, appearance_subscription, activation_subscription) =
+            Self::window_subscriptions(window, cx);
         let (pinned_dirs, pinned_error) = pinned_directories_or_error();
         let mcp_configs = mcp::load_configs();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -1360,13 +1376,8 @@ impl RinView {
         usage.set_tail(usage_tail_for(&startup.session));
         // The first frame measures Markdown after the initial scroll request, so one follow-up
         // pass keeps the bottom pinned once the real content height is known.
-        cx.on_next_frame(window, |this, _window, cx| {
-            Self::start_mcp_status_poll(cx);
-            Self::start_index_status_poll(cx);
-            if this.stick {
-                this.context_list.scroll_to_end();
-                cx.notify();
-            }
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.finish_startup(window, cx, start_minimized);
         });
         let mut view = Self {
             session: startup.session,
@@ -1411,8 +1422,7 @@ impl RinView {
             text_width_percent,
             resize_drag: None,
             handle_reveal: [HandleReveal::default(); 2],
-            window_width,
-            window_height,
+            window: initial_window_state(ui_state, &metrics, window_style, start_minimized),
             window_drag: WindowDrag::default(),
             theme: ui_state.theme,
             usage: RefCell::new(usage),
@@ -1433,6 +1443,7 @@ impl RinView {
                 quit_subscription,
                 bounds_subscription,
                 appearance_subscription,
+                activation_subscription,
                 slash_subscription,
             ],
         };
@@ -1443,15 +1454,66 @@ impl RinView {
         view
     }
 
-    fn on_window_bounds_changed(&mut self, window: &Window) {
-        let (width, height) = window_size(window);
-        if (width - self.window_width).abs() < f32::EPSILON
-            && (height - self.window_height).abs() < f32::EPSILON
+    fn finish_startup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        start_minimized: bool,
+    ) {
+        Self::start_mcp_status_poll(cx);
+        Self::start_index_status_poll(cx);
+        self.sync_window_state(window, cx);
+        if start_minimized {
+            self.window.minimized = true;
+            self.persist_ui_state();
+            window.minimize_window();
+        }
+        if self.stick {
+            self.context_list.scroll_to_end();
+            cx.notify();
+        }
+        #[cfg(debug_assertions)]
         {
+            Self::start_debug_reload_poll(cx);
+            if take_debug_resume() && self.conversation_len() > 0 {
+                self.resume = true;
+                self.toggle_play(window, cx);
+            }
+        }
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &App) {
+        self.sync_window_state(window, cx);
+    }
+
+    fn on_window_activation_changed(&mut self, window: &Window) {
+        if window.is_window_active() && self.window.minimized {
+            self.window.minimized = false;
+            self.persist_ui_state();
+        }
+    }
+
+    fn sync_window_state(&mut self, window: &Window, cx: &App) {
+        let metrics = window_metrics(window, cx);
+        let tiling = self.window_style == WindowStyle::TilingWm;
+        let changed = (metrics.width - self.window.width).abs() >= f32::EPSILON
+            || (metrics.height - self.window.height).abs() >= f32::EPSILON
+            || (!tiling
+                && (self.window.x != metrics.x
+                    || self.window.y != metrics.y
+                    || self.window.display != metrics.display
+                    || self.window.maximized != metrics.maximized));
+        if !changed {
             return;
         }
-        self.window_width = width;
-        self.window_height = height;
+        self.window.width = metrics.width;
+        self.window.height = metrics.height;
+        if !tiling {
+            self.window.x = metrics.x;
+            self.window.y = metrics.y;
+            self.window.display = metrics.display;
+            self.window.maximized = metrics.maximized;
+        }
         self.persist_ui_state();
     }
 
@@ -1478,10 +1540,66 @@ impl RinView {
         self.persist_ui_state();
     }
 
+    #[cfg(debug_assertions)]
+    fn start_debug_reload_poll(cx: &Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DEBUG_RELOAD_POLL).await;
+                let Some(trigger) = debug_reload_path() else {
+                    continue;
+                };
+                if !trigger.exists() {
+                    continue;
+                }
+                let _ = fs::remove_file(&trigger);
+                if let Some(ack) = debug_reload_ack_path(&trigger) {
+                    let _ = fs::write(ack, b"reload");
+                }
+                let updated = this.update(cx, |view, cx| {
+                    view.prepare_debug_reload(cx);
+                    cx.quit();
+                });
+                if updated.is_err() {
+                    break;
+                }
+                break;
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(debug_assertions)]
+    fn prepare_debug_reload(&mut self, cx: &mut Context<'_, Self>) {
+        let playing = self.live.is_some() || self.is_retrying();
+        if let Some(path) = debug_resume_path() {
+            if playing {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&path, b"resume");
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        if self.current_session.is_some() {
+            self.append_context_element(ElementKind::User, None, "Reloaded");
+            self.persist_session(cx, false);
+            if self.stick {
+                self.context_list.scroll_to_end();
+            }
+        }
+        self.persist_ui_state();
+    }
+
     fn persist_ui_state(&self) {
         let state = UiState {
-            width: self.window_width,
-            height: self.window_height,
+            width: self.window.width,
+            height: self.window.height,
+            window_x: self.window.x,
+            window_y: self.window.y,
+            window_display: self.window.display.clone(),
+            window_maximized: self.window.maximized,
+            window_minimized: self.window.minimized,
             zoom: self.zoom,
             text_width_percent: self.text_width_percent,
             theme: self.theme,
@@ -6406,9 +6524,20 @@ impl RinView {
         }
     }
 
-    fn on_window_action(action: WindowAction, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn on_window_action(
+        &mut self,
+        action: WindowAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         match action {
-            WindowAction::Minimize => window.minimize_window(),
+            WindowAction::Minimize => {
+                if self.window_style != WindowStyle::TilingWm {
+                    self.window.minimized = true;
+                    self.persist_ui_state();
+                }
+                window.minimize_window();
+            }
             WindowAction::Maximize => {
                 window.zoom_window();
                 cx.notify();
@@ -6430,11 +6559,11 @@ impl RinView {
             .justify_center()
             .flex_none()
             .h_full();
-        if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") && !matches!(action, WindowAction::Minimize) {
             button.window_control_area(area)
         } else {
-            button.on_click(cx.listener(move |_this, _event: &ClickEvent, window, cx| {
-                Self::on_window_action(action, window, cx);
+            button.on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.on_window_action(action, window, cx);
             }))
         }
     }
@@ -12062,15 +12191,89 @@ fn option_id((element, question, option): OptionKey) -> SharedString {
     SharedString::from(format!("opt-{element}-{question}-{option}"))
 }
 
-fn window_size(window: &Window) -> (f32, f32) {
-    let size = window.window_bounds().get_bounds().size;
+struct WindowMetrics {
+    width: f32,
+    height: f32,
+    x: Option<f32>,
+    y: Option<f32>,
+    display: Option<String>,
+    maximized: bool,
+}
+
+fn initial_window_state(
+    ui_state: &UiState,
+    metrics: &WindowMetrics,
+    window_style: WindowStyle,
+    start_minimized: bool,
+) -> WindowState {
+    let tiling = window_style == WindowStyle::TilingWm;
+    WindowState {
+        width: metrics.width,
+        height: metrics.height,
+        x: if tiling { None } else { ui_state.window_x },
+        y: if tiling { None } else { ui_state.window_y },
+        display: if tiling {
+            None
+        } else {
+            ui_state.window_display.clone()
+        },
+        maximized: !tiling && ui_state.window_maximized,
+        minimized: start_minimized,
+    }
+}
+
+fn window_metrics(window: &Window, cx: &App) -> WindowMetrics {
+    let bounds = window.window_bounds().get_bounds();
     let state = UiState {
-        width: size.width.as_f32(),
-        height: size.height.as_f32(),
+        width: bounds.size.width.as_f32(),
+        height: bounds.size.height.as_f32(),
         ..UiState::default()
     }
     .normalized();
-    (state.width, state.height)
+    WindowMetrics {
+        width: state.width,
+        height: state.height,
+        x: Some(bounds.origin.x.as_f32()),
+        y: Some(bounds.origin.y.as_f32()),
+        display: window
+            .display(cx)
+            .and_then(|display| display.uuid().ok().map(|id| id.to_string())),
+        maximized: window.is_maximized(),
+    }
+}
+
+#[cfg(debug_assertions)]
+const DEBUG_RELOAD_POLL: Duration = Duration::from_millis(100);
+
+#[cfg(debug_assertions)]
+fn debug_reload_path() -> Option<PathBuf> {
+    std::env::var_os("RIN_DEBUG_RELOAD_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| rin_core::config_dir().map(|dir| dir.join("debug-reload")))
+}
+
+#[cfg(debug_assertions)]
+fn debug_reload_ack_path(trigger: &Path) -> Option<PathBuf> {
+    let name = trigger.file_name()?.to_string_lossy();
+    Some(trigger.with_file_name(format!("{name}.ack")))
+}
+
+#[cfg(debug_assertions)]
+fn debug_resume_path() -> Option<PathBuf> {
+    rin_core::config_dir().map(|dir| dir.join("debug-resume"))
+}
+
+#[cfg(debug_assertions)]
+fn take_debug_resume() -> bool {
+    let Some(path) = debug_resume_path() else {
+        return false;
+    };
+    let resume = path.exists();
+    if resume {
+        let _ = fs::remove_file(path);
+    }
+    resume
 }
 
 fn normalized_zoom(zoom: f32) -> f32 {
@@ -12460,23 +12663,69 @@ fn animate_popover(
 mod tests {
     use super::{
         AUTO_RETRIES, FoldState, LiveStream, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
-        ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN,
+        ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, WindowMetrics, ZOOM_MAX, ZOOM_MIN,
         ansi_highlight_lines, build_index_tree, clean_title, clipboard_paths, compact_transcript,
         default_fold, drag_text_width, error_display, format_elapsed, format_index_bytes,
-        near_handle, pinned_title_index, preparing_label, preview_fills_area, slash_candidates,
-        startup_session_path, zoom_after,
+        initial_window_state, near_handle, pinned_title_index, preparing_label, preview_fills_area,
+        slash_candidates, startup_session_path, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
     use rin_core::{
-        DeltaKind, Element, ElementKind, Session, Skill, list_sessions, new_session_draft_path,
-        tool_result_body,
+        DeltaKind, Element, ElementKind, Session, Skill, UiState, WindowStyle, list_sessions,
+        new_session_draft_path, tool_result_body,
     };
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[test]
+    fn tiling_wm_ignores_saved_window_placement() {
+        let state = UiState {
+            width: 800.,
+            height: 600.,
+            window_x: Some(12.),
+            window_y: Some(34.),
+            window_display: Some("display".to_string()),
+            window_maximized: true,
+            window_minimized: true,
+            ..UiState::default()
+        };
+        let metrics = WindowMetrics {
+            width: 800.,
+            height: 600.,
+            x: Some(0.),
+            y: Some(0.),
+            display: Some("display".to_string()),
+            maximized: false,
+        };
+        let tiling = initial_window_state(&state, &metrics, WindowStyle::TilingWm, false);
+        assert_eq!(tiling.x, None);
+        assert_eq!(tiling.y, None);
+        assert_eq!(tiling.display, None);
+        assert!(!tiling.maximized);
+        assert!(!tiling.minimized);
+        let normal = initial_window_state(&state, &metrics, WindowStyle::Windows, true);
+        assert_eq!(normal.x, Some(12.));
+        assert_eq!(normal.y, Some(34.));
+        assert_eq!(normal.display, Some("display".to_string()));
+        assert!(normal.maximized);
+        assert!(normal.minimized);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn derives_debug_reload_ack_path() {
+        use super::debug_reload_ack_path;
+
+        let trigger = PathBuf::from("target").join("rin.reload");
+        assert_eq!(
+            debug_reload_ack_path(&trigger),
+            Some(PathBuf::from("target").join("rin.reload.ack"))
+        );
+    }
 
     #[test]
     fn lists_only_keep_plus_skills_plus_compact() {

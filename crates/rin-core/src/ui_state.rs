@@ -66,7 +66,7 @@ impl ThemePreference {
     }
 }
 
-/// Last window size, interface scale, text column width, theme and opened session persisted across restarts.
+/// Last window size, position, display, maximized/minimized state, interface scale, text column width, theme and opened session persisted across restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -74,6 +74,16 @@ pub struct UiState {
     pub width: f32,
     /// Window height in logical pixels.
     pub height: f32,
+    /// Last window horizontal position in logical pixels.
+    pub window_x: Option<f32>,
+    /// Last window vertical position in logical pixels.
+    pub window_y: Option<f32>,
+    /// Stable UUID of the display holding the window.
+    pub window_display: Option<String>,
+    /// Whether the window was maximized.
+    pub window_maximized: bool,
+    /// Whether the window was minimized.
+    pub window_minimized: bool,
     /// Interface scale factor.
     pub zoom: f32,
     /// Text column width as a percentage of the window width.
@@ -89,6 +99,11 @@ impl Default for UiState {
         Self {
             width: WINDOW_DEFAULT_WIDTH,
             height: WINDOW_DEFAULT_HEIGHT,
+            window_x: None,
+            window_y: None,
+            window_display: None,
+            window_maximized: false,
+            window_minimized: false,
             zoom: ZOOM_DEFAULT,
             text_width_percent: TEXT_WIDTH_DEFAULT,
             theme: ThemePreference::System,
@@ -104,6 +119,14 @@ impl UiState {
         Self {
             width: finite_positive(self.width, WINDOW_DEFAULT_WIDTH).max(WINDOW_MIN_WIDTH),
             height: finite_positive(self.height, WINDOW_DEFAULT_HEIGHT).max(WINDOW_MIN_HEIGHT),
+            window_x: self.window_x.filter(|value| value.is_finite()),
+            window_y: self.window_y.filter(|value| value.is_finite()),
+            window_display: self
+                .window_display
+                .clone()
+                .filter(|value| !value.is_empty()),
+            window_maximized: self.window_maximized,
+            window_minimized: self.window_minimized,
             zoom: finite_positive(self.zoom, ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
             text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
                 .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
@@ -216,6 +239,11 @@ mod tests {
         let state = UiState {
             width: 1280.,
             height: 720.,
+            window_x: Some(12.5),
+            window_y: Some(-8.),
+            window_display: Some("display-uuid".to_string()),
+            window_maximized: true,
+            window_minimized: false,
             zoom: 1.25,
             text_width_percent: 72.,
             theme: ThemePreference::Light,
@@ -246,9 +274,7 @@ mod tests {
                 width: 900.,
                 height: 600.,
                 zoom: 1.,
-                text_width_percent: 100.,
-                theme: ThemePreference::System,
-                last_session: None,
+                ..UiState::default()
             }
         );
     }
@@ -258,6 +284,11 @@ mod tests {
         let state = UiState {
             width: f32::NAN,
             height: 0.,
+            window_x: Some(f32::NAN),
+            window_y: Some(f32::INFINITY),
+            window_display: Some(String::new()),
+            window_maximized: true,
+            window_minimized: true,
             zoom: 99.,
             text_width_percent: 200.,
             theme: ThemePreference::Dark,
@@ -269,6 +300,11 @@ mod tests {
             UiState {
                 width: 400.,
                 height: 400.,
+                window_x: None,
+                window_y: None,
+                window_display: None,
+                window_maximized: true,
+                window_minimized: true,
                 zoom: 3.,
                 text_width_percent: 100.,
                 theme: ThemePreference::Dark,
@@ -282,6 +318,7 @@ mod tests {
             text_width_percent: 10.,
             theme: ThemePreference::System,
             last_session: None,
+            ..UiState::default()
         }
         .normalized();
         assert_eq!(
@@ -293,6 +330,7 @@ mod tests {
                 text_width_percent: 30.,
                 theme: ThemePreference::System,
                 last_session: None,
+                ..UiState::default()
             }
         );
     }
