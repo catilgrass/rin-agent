@@ -32,7 +32,8 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
     };
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
-        theme::apply(cx);
+        let system_dark = theme::appearance_is_dark(cx.window_appearance());
+        theme::apply(cx, ui_state.theme.resolve(system_dark));
         let bounds = Bounds::centered(None, size(px(ui_state.width), px(ui_state.height)), cx);
         let window_decorations = if cfg!(target_os = "linux") {
             Some(match window_style {

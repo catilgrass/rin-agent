@@ -31,7 +31,42 @@ pub const TEXT_WIDTH_MIN: f32 = 30.;
 /// Largest accepted text column width percentage.
 pub const TEXT_WIDTH_MAX: f32 = 100.;
 
-/// Last window size, interface scale, text column width and opened session persisted across restarts.
+/// Theme preference persisted in the UI state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the operating system light or dark appearance.
+    #[default]
+    System,
+    /// Always use the light appearance.
+    Light,
+    /// Always use the dark appearance.
+    Dark,
+}
+
+impl ThemePreference {
+    /// Returns the next preference in the toggle cycle.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    /// Resolves this preference to dark or light for the given system appearance.
+    #[must_use]
+    pub const fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+/// Last window size, interface scale, text column width, theme and opened session persisted across restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -43,6 +78,8 @@ pub struct UiState {
     pub zoom: f32,
     /// Text column width as a percentage of the window width.
     pub text_width_percent: f32,
+    /// Theme preference, following the system by default.
+    pub theme: ThemePreference,
     /// Session file the window showed last.
     pub last_session: Option<PathBuf>,
 }
@@ -54,6 +91,7 @@ impl Default for UiState {
             height: WINDOW_DEFAULT_HEIGHT,
             zoom: ZOOM_DEFAULT,
             text_width_percent: TEXT_WIDTH_DEFAULT,
+            theme: ThemePreference::System,
             last_session: None,
         }
     }
@@ -69,6 +107,7 @@ impl UiState {
             zoom: finite_positive(self.zoom, ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
             text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
                 .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
+            theme: self.theme,
             // An empty path carries no session, and keeping it would make the file
             // round-trip to a value the frontend has to filter again.
             last_session: self
@@ -154,9 +193,21 @@ fn save_ui_state_at(path: &Path, state: &UiState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UiState, load_ui_state_at, save_ui_state_at};
+    use super::{ThemePreference, UiState, load_ui_state_at, save_ui_state_at};
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn cycles_and_resolves_theme_preferences() {
+        assert_eq!(ThemePreference::default(), ThemePreference::System);
+        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
+        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
+        assert!(ThemePreference::System.resolve(true));
+        assert!(!ThemePreference::System.resolve(false));
+        assert!(!ThemePreference::Light.resolve(true));
+        assert!(ThemePreference::Dark.resolve(false));
+    }
 
     #[test]
     fn round_trips_the_ui_state() {
@@ -167,6 +218,7 @@ mod tests {
             height: 720.,
             zoom: 1.25,
             text_width_percent: 72.,
+            theme: ThemePreference::Light,
             last_session: Some(PathBuf::from("sessions").join("sample.md")),
         };
         save_ui_state_at(&path, &state).expect("saves state");
@@ -195,6 +247,7 @@ mod tests {
                 height: 600.,
                 zoom: 1.,
                 text_width_percent: 100.,
+                theme: ThemePreference::System,
                 last_session: None,
             }
         );
@@ -207,6 +260,7 @@ mod tests {
             height: 0.,
             zoom: 99.,
             text_width_percent: 200.,
+            theme: ThemePreference::Dark,
             last_session: Some(PathBuf::new()),
         }
         .normalized();
@@ -217,6 +271,7 @@ mod tests {
                 height: 400.,
                 zoom: 3.,
                 text_width_percent: 100.,
+                theme: ThemePreference::Dark,
                 last_session: None,
             }
         );
@@ -225,6 +280,7 @@ mod tests {
             height: 100.,
             zoom: -1.,
             text_width_percent: 10.,
+            theme: ThemePreference::System,
             last_session: None,
         }
         .normalized();
@@ -235,6 +291,7 @@ mod tests {
                 height: 320.,
                 zoom: 1.,
                 text_width_percent: 30.,
+                theme: ThemePreference::System,
                 last_session: None,
             }
         );

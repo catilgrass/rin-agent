@@ -40,13 +40,14 @@ use rin_core::{
     DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, IndexReport,
     InputLock, McpConfig, McpRef, McpStatus, Message, Permission, ProjectIndexReport,
     ProjectIndexState, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop,
-    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
-    archive_session, attach_file, attach_image_bytes, build_chat_messages, build_opening,
-    build_project_opening, create_config, delete_config, delete_session, fork_session_path,
-    home_dir, internal_mcps, is_ssh_directory, list_sessions, list_skills, load_pinned_directories,
-    mcp, move_session, new_session_draft_path, new_session_path, parse_ansi, rename_session,
-    save_pinned_directories, save_ui_state, session_relative_path, sessions_dir, should_auto_send,
-    strip_ansi, strip_dsml_markup, take_lead, tool_result_body, update_config, write_message,
+    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
+    add_pinned_directory, archive_session, attach_file, attach_image_bytes, build_chat_messages,
+    build_opening, build_project_opening, create_config, delete_config, delete_session,
+    fork_session_path, home_dir, internal_mcps, is_ssh_directory, list_sessions, list_skills,
+    load_pinned_directories, mcp, move_session, new_session_draft_path, new_session_path,
+    parse_ansi, rename_session, save_pinned_directories, save_ui_state, session_relative_path,
+    sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup, take_lead, tool_result_body,
+    update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -911,17 +912,17 @@ impl Render for DirectoryDragPreview {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(4.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_lg()
             .font_family(mono)
             .text_size(px(11.))
-            .text_color(rgb(theme::FG_STRONG))
+            .text_color(rgb(theme::fg_strong()))
             .child(
                 icons::folder_simple()
                     .size(px(12.))
-                    .text_color(tone(theme::FG, 0.6)),
+                    .text_color(tone(theme::fg(), 0.6)),
             )
             .child(self.path.clone())
     }
@@ -955,16 +956,16 @@ impl Render for McpDragPreview {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(4.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_lg()
             .text_size(px(11.))
-            .text_color(rgb(theme::FG_STRONG))
+            .text_color(rgb(theme::fg_strong()))
             .child(
                 icons::hard_drives()
                     .size(px(12.))
-                    .text_color(tone(theme::FG, 0.6)),
+                    .text_color(tone(theme::fg(), 0.6)),
             )
             .child(self.name.clone())
     }
@@ -986,16 +987,16 @@ impl Render for SessionDragPreview {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(4.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_lg()
             .text_size(px(11.))
-            .text_color(rgb(theme::FG_STRONG))
+            .text_color(rgb(theme::fg_strong()))
             .child(
                 icons::chat_dots()
                     .size(px(12.))
-                    .text_color(tone(theme::FG, 0.6)),
+                    .text_color(tone(theme::fg(), 0.6)),
             )
             .child(self.name.clone())
     }
@@ -1229,6 +1230,7 @@ pub struct RinView {
     window_width: f32,
     window_height: f32,
     window_drag: WindowDrag,
+    theme: ThemePreference,
     usage: RefCell<sample::UsageCache>,
     index_report: Option<IndexReport>,
     index_error: Option<String>,
@@ -1255,6 +1257,19 @@ impl RinView {
                 cx.stop_propagation();
             }
         })
+    }
+
+    fn window_subscriptions(
+        window: &mut Window,
+        cx: &Context<'_, Self>,
+    ) -> (Subscription, Subscription) {
+        let bounds = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.on_window_bounds_changed(window);
+        });
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            this.on_window_appearance_changed(window, cx);
+        });
+        (bounds, appearance)
     }
 
     fn new_model_state() -> (ModelsConfig, ModelSelection, Option<String>) {
@@ -1335,9 +1350,7 @@ impl RinView {
         let slash_subscription = Self::subscribe_completion_keys(cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = Self::quit_subscription(cx);
-        let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
-            this.on_window_bounds_changed(window);
-        });
+        let (bounds_subscription, appearance_subscription) = Self::window_subscriptions(window, cx);
         let (pinned_dirs, pinned_error) = pinned_directories_or_error();
         let mcp_configs = mcp::load_configs();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -1401,6 +1414,7 @@ impl RinView {
             window_width,
             window_height,
             window_drag: WindowDrag::default(),
+            theme: ui_state.theme,
             usage: RefCell::new(usage),
             index_report: None,
             index_error: None,
@@ -1418,6 +1432,7 @@ impl RinView {
                 threshold_subscription,
                 quit_subscription,
                 bounds_subscription,
+                appearance_subscription,
                 slash_subscription,
             ],
         };
@@ -1440,12 +1455,36 @@ impl RinView {
         self.persist_ui_state();
     }
 
+    fn on_window_appearance_changed(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.theme != ThemePreference::System {
+            return;
+        }
+        let dark = theme::appearance_is_dark(window.appearance());
+        self.apply_theme(dark, cx);
+    }
+
+    fn apply_theme(&mut self, dark: bool, cx: &mut Context<'_, Self>) {
+        theme::apply(cx, dark);
+        self.markdown = theme::markdown_style(self.zoom);
+        cx.notify();
+    }
+
+    fn on_cycle_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.theme = self.theme.next();
+        let dark = self
+            .theme
+            .resolve(theme::appearance_is_dark(window.appearance()));
+        self.apply_theme(dark, cx);
+        self.persist_ui_state();
+    }
+
     fn persist_ui_state(&self) {
         let state = UiState {
             width: self.window_width,
             height: self.window_height,
             zoom: self.zoom,
             text_width_percent: self.text_width_percent,
+            theme: self.theme,
             last_session: self.current_session.clone(),
         };
         if let Err(error) = save_ui_state(&state) {
@@ -6089,9 +6128,9 @@ impl RinView {
         let reveal = self.handle_reveal[side.slot()];
         let visible = active || reveal.near;
         let line_color = if active {
-            tone(theme::ACCENT, 0.9)
+            tone(theme::accent(), 0.9)
         } else {
-            tone(theme::FG, 0.2)
+            tone(theme::fg(), 0.2)
         };
         let handle = with_tooltip(
             div()
@@ -6107,7 +6146,7 @@ impl RinView {
                 .justify_center()
                 .block_mouse_except_scroll()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|style| style.bg(tone(theme::ACCENT, 0.07)))
+                .hover(|style| style.bg(tone(theme::accent(), 0.07)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -6201,10 +6240,15 @@ impl RinView {
         let title = self.session_title();
         let (perm_icon, perm_color) = permission_icon(self.session.front.permission);
         let tree = with_tooltip(
-            Self::icon_button(s, "top-tree", icons::tree_structure(), tone(theme::FG, 0.6))
-                .when(self.overlay == Overlay::Sessions, |button| {
-                    button.bg(rgb(theme::BG_HOVER))
-                }),
+            Self::icon_button(
+                s,
+                "top-tree",
+                icons::tree_structure(),
+                tone(theme::fg(), 0.6),
+            )
+            .when(self.overlay == Overlay::Sessions, |button| {
+                button.bg(rgb(theme::bg_hover()))
+            }),
             "Sessions",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -6213,7 +6257,7 @@ impl RinView {
         let perm = with_tooltip(
             Self::icon_button(s, "top-perm", perm_icon(), perm_color)
                 .when(self.overlay == Overlay::Permissions, |button| {
-                    button.bg(rgb(theme::BG_HOVER))
+                    button.bg(rgb(theme::bg_hover()))
                 }),
             "Permissions",
         )
@@ -6221,6 +6265,7 @@ impl RinView {
             this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
         let reindex = self.reindex_button(cx);
+        let theme_button = self.theme_button(cx);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
@@ -6244,9 +6289,9 @@ impl RinView {
             .flex_none()
             .pl(s.px(if mac { 10. } else { 8. }))
             .when(!windows, |this| this.pr(s.px(8.)))
-            .bg(rgb(theme::BG_CHROME))
+            .bg(rgb(theme::bg_chrome()))
             .border_b_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .when_some(start_controls, gpui::ParentElement::child)
             .child(
                 div()
@@ -6268,6 +6313,7 @@ impl RinView {
                     .flex_none()
                     .child(perm)
                     .child(reindex)
+                    .child(theme_button)
                     .child(request),
             )
             .when_some(end_controls, gpui::ParentElement::child)
@@ -6301,7 +6347,7 @@ impl RinView {
                 div()
                     .text_size(s.px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .pl(s.px(2.))
                     .truncate()
                     .child(title),
@@ -6394,7 +6440,7 @@ impl RinView {
     }
 
     fn render_windows_controls(s: Scale, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
-        let ink = tone(theme::FG, 0.86);
+        let ink = tone(theme::fg(), 0.86);
         let maximized = window.is_maximized();
         let minimize = Self::window_control_button(
             "window-minimize",
@@ -6403,8 +6449,8 @@ impl RinView {
             cx,
         )
         .w(s.px(46.))
-        .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-        .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+        .hover(|style| style.bg(rgb(theme::bg_hover())))
+        .active(|style| style.bg(rgb(theme::bg_active())))
         .child(div().w(s.px(10.)).h(s.px(1.)).bg(ink));
         let maximize = Self::window_control_button(
             "window-maximize",
@@ -6413,8 +6459,8 @@ impl RinView {
             cx,
         )
         .w(s.px(46.))
-        .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-        .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+        .hover(|style| style.bg(rgb(theme::bg_hover())))
+        .active(|style| style.bg(rgb(theme::bg_active())))
         .child(Self::maximize_icon(s, maximized, ink));
         let close = Self::window_control_button(
             "window-close",
@@ -6422,10 +6468,16 @@ impl RinView {
             WindowControlArea::Close,
             cx,
         )
+        .group("win-close")
         .w(s.px(46.))
         .hover(|style| style.bg(rgb(theme::WINDOW_CLOSE_HOVER)))
         .active(|style| style.bg(rgb(theme::WINDOW_CLOSE_ACTIVE)))
-        .child(icons::x().size(s.px(12.)).text_color(rgb(theme::FG_STRONG)));
+        .child(
+            icons::x()
+                .size(s.px(12.))
+                .text_color(rgb(theme::fg_strong()))
+                .group_hover("win-close", |style| style.text_color(rgb(0xff_ffff))),
+        );
         let maximize_tip = if maximized { "Restore" } else { "Maximize" };
         div()
             .flex()
@@ -6565,11 +6617,15 @@ impl RinView {
                     .cursor_pointer()
                     .opacity(0.)
                     .group_hover(group.clone(), |style| style.opacity(1.))
-                    .hover(|style| style.bg(rgb(theme::BG_ACTIVE)))
+                    .hover(|style| style.bg(rgb(theme::bg_active())))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.on_remove_project(index, cx);
                     }))
-                    .child(icons::x().size(s.px(9.)).text_color(tone(theme::FG, 0.55)));
+                    .child(
+                        icons::x()
+                            .size(s.px(9.))
+                            .text_color(tone(theme::fg(), 0.55)),
+                    );
                 div()
                     .id(("project", index))
                     .group(group)
@@ -6581,17 +6637,17 @@ impl RinView {
                     .pr(s.px(5.))
                     .py(s.px(2.))
                     .border_1()
-                    .border_color(rgb(theme::LINE))
+                    .border_color(rgb(theme::line()))
                     .rounded(s.px(4.))
                     .max_w(s.px(210.))
                     .font_family(mono.clone())
                     .text_size(s.px(11.))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .tooltip(|window, cx| {
                         Tooltip::new("Associated project (metadata, not in context)")
                             .build(window, cx)
                     })
-                    .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+                    .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
                     .child(div().min_w_0().truncate().child(project.clone()))
                     .child(remove)
             });
@@ -6603,7 +6659,7 @@ impl RinView {
             .flex_none()
             .px(s.px(14.))
             .py(s.px(6.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .child(
                 div()
                     .flex()
@@ -6620,13 +6676,28 @@ impl RinView {
 
     fn reindex_button(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let button = Self::icon_button(s, "top-index", icons::database(), tone(theme::FG, 0.55))
+        let button = Self::icon_button(s, "top-index", icons::database(), tone(theme::fg(), 0.55))
             .when(self.overlay == Overlay::Index, |button| {
-                button.bg(rgb(theme::BG_HOVER))
+                button.bg(rgb(theme::bg_hover()))
             });
         with_tooltip(button, "Project index")
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.toggle_overlay(Overlay::Index, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn theme_button(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let (icon, tip) = match self.theme {
+            ThemePreference::System => (icons::desktop(), "Theme: follow system, click for light"),
+            ThemePreference::Light => (icons::sun(), "Theme: light, click for dark"),
+            ThemePreference::Dark => (icons::moon(), "Theme: dark, click for system"),
+        };
+        let button = Self::icon_button(s, "top-theme", icon, tone(theme::fg(), 0.55));
+        with_tooltip(button, tip)
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.on_cycle_theme(window, cx);
             }))
             .into_any_element()
     }
@@ -6662,13 +6733,13 @@ impl RinView {
                         this.on_add_project(&drag.path, cx);
                     }))
                     .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::ACCENT, 0.04))
+                        style.bg(tone(theme::accent(), 0.04))
                     })
                     .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
                         this.on_add_mcp(&drag.name, cx);
                     }))
                     .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::ACCENT, 0.04))
+                        style.bg(tone(theme::accent(), 0.04))
                     })
                     .child(
                         gpui::list(
@@ -6710,14 +6781,14 @@ impl RinView {
                     .font_family(mono.clone())
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(candidate.label);
                 let detail = div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(s.px(11.))
-                    .text_color(tone(theme::FG, 0.55))
+                    .text_color(tone(theme::fg(), 0.55))
                     .child(candidate.detail);
                 div()
                     .id(("slash-candidate", index))
@@ -6729,9 +6800,9 @@ impl RinView {
                     .px(s.px(9.))
                     .py(s.px(5.))
                     .rounded(s.px(4.))
-                    .when(selected, |row| row.bg(tone(theme::ACCENT, 0.16)))
+                    .when(selected, |row| row.bg(tone(theme::accent(), 0.16)))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_hover())))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                         this.accept_slash_candidate(index, window, cx);
                     }))
@@ -6753,8 +6824,8 @@ impl RinView {
                 .p(s.px(4.))
                 .rounded(s.px(6.))
                 .border_1()
-                .border_color(rgb(theme::LINE_STRONG))
-                .bg(rgb(theme::BG_RAISED))
+                .border_color(rgb(theme::line_strong()))
+                .bg(rgb(theme::bg_raised()))
                 .shadow_lg()
                 .children(items)
                 .with_animation(
@@ -6838,9 +6909,9 @@ impl RinView {
                 .py(s.px(6.))
                 .pl(s.px(38.))
                 .pr(s.px(16.))
-                .bg(rgb(theme::BG_EDITOR))
+                .bg(rgb(theme::bg_editor()))
                 .border_b_1()
-                .border_color(rgb(theme::LINE))
+                .border_color(rgb(theme::line()))
                 .block_mouse_except_scroll()
                 .child(header)
                 .into_any_element(),
@@ -6994,7 +7065,7 @@ impl RinView {
                         .text_ellipsis()
                         .text_size(s.px(PREVIEW_TEXT_SIZE))
                         .line_height(s.px(PREVIEW_LINE_HEIGHT))
-                        .text_color(tone(theme::FG, 0.58));
+                        .text_color(tone(theme::fg(), 0.58));
                     // A filled preview keeps a fixed height so streaming text
                     // reflow does not resize the row on every delta.
                     let preview = if preview_fills_area(&element.body, &text) {
@@ -7036,12 +7107,12 @@ impl RinView {
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.cycle_fold(index, cx);
             }))
-            .child(caret.size(s.px(9.)).text_color(tone(theme::FG, 0.45)))
+            .child(caret.size(s.px(9.)).text_color(tone(theme::fg(), 0.45)))
             .child(
                 div()
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(tone(theme::FG, 0.6))
+                    .text_color(tone(theme::fg(), 0.6))
                     .child(label),
             )
             .into_any_element()
@@ -7086,14 +7157,14 @@ impl RinView {
             .items_center()
             .gap(s.px(6.))
             .w_full()
-            .child(div().flex_1().h(px(1.)).bg(rgb(theme::LINE)))
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::line())))
             .child(
                 icons::plugs_connected()
                     .size(s.px(10.))
-                    .text_color(tone(theme::FG, 0.4))
-                    .group_hover("req-tail", |style| style.text_color(tone(theme::FG, 0.9))),
+                    .text_color(tone(theme::fg(), 0.4))
+                    .group_hover("req-tail", |style| style.text_color(tone(theme::fg(), 0.9))),
             )
-            .child(div().flex_1().h(px(1.)).bg(rgb(theme::LINE)))
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::line())))
             .child(
                 div()
                     .absolute()
@@ -7104,12 +7175,12 @@ impl RinView {
                     .p(s.px(6.))
                     .px(s.px(8.))
                     .rounded(s.px(4.))
-                    .bg(rgb(theme::BG_RAISED))
+                    .bg(rgb(theme::bg_raised()))
                     .border_1()
-                    .border_color(rgb(theme::LINE_STRONG))
+                    .border_color(rgb(theme::line_strong()))
                     .shadow_lg()
                     .text_size(s.px(11.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .opacity(0.)
                     .group_hover("req-tail", |style| style.opacity(1.))
                     .child(sample::TAIL_NOTE),
@@ -7136,14 +7207,14 @@ impl RinView {
     fn preparing_row(s: Scale, text: &str) -> AnyElement {
         let spinner = icons::circle_notch()
             .size(s.px(11.))
-            .text_color(rgb(theme::ACCENT))
+            .text_color(rgb(theme::accent()))
             .with_timed_transformation(
                 TimedTransformation::rotation(PREPARING_SPIN, Transformation::default())
                     .with_max_fps(30.),
             );
         let chevron = icons::caret_right()
             .size(s.px(9.))
-            .text_color(tone(theme::FG, 0.45));
+            .text_color(tone(theme::fg(), 0.45));
         div()
             .flex()
             .flex_row()
@@ -7170,8 +7241,8 @@ impl RinView {
     fn preparing_text(s: Scale, text: &str) -> AnyElement {
         let chars: Vec<char> = text.chars().take(PREPARING_CHARS_MAX).collect();
         let count = f32::from(u16::try_from(chars.len().max(1)).unwrap_or(u16::MAX));
-        let base = tone(theme::FG, 0.55);
-        let highlight = Hsla::from(rgb(theme::FG_STRONG));
+        let base = tone(theme::fg(), 0.55);
+        let highlight = Hsla::from(rgb(theme::fg_strong()));
         let animation = Animation::new(PREPARING_SHEEN)
             .repeat_synced()
             .with_max_fps(30.);
@@ -7213,7 +7284,7 @@ impl RinView {
     }
 
     fn preparing_dots(s: Scale) -> AnyElement {
-        let base = tone(theme::FG, 0.55);
+        let base = tone(theme::fg(), 0.55);
         let animation = Animation::new(PREPARING_DOTS).repeat_synced().with_steps(4);
         let dot = |index: usize, threshold: f32| {
             let dot = div()
@@ -7251,7 +7322,7 @@ impl RinView {
         };
         let text = error_display(message, self.retry.as_ref());
         let dismiss = with_tooltip(
-            Self::small_icon_button(s, "error-dismiss", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "error-dismiss", icons::x(), tone(theme::fg(), 0.6)),
             "Dismiss",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -7263,7 +7334,7 @@ impl RinView {
                 s,
                 "error-add-retries",
                 icons::arrow_clockwise(),
-                tone(theme::FG, 0.7),
+                tone(theme::fg(), 0.7),
             ),
             "Add 3 retries",
         )
@@ -7280,21 +7351,21 @@ impl RinView {
             .px(s.px(14.))
             .py(s.px(6.))
             .border_t_1()
-            .border_color(rgb(theme::LINE))
-            .bg(tone(theme::RED, 0.06))
+            .border_color(rgb(theme::line()))
+            .bg(tone(theme::red(), 0.06))
             .child(
                 icons::warning()
                     .size(s.px(13.))
                     .flex_none()
                     .mt(s.px(1.))
-                    .text_color(tone(theme::RED, 0.9)),
+                    .text_color(tone(theme::red(), 0.9)),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_size(s.px(11.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(text),
             )
             .when(self.retry.is_some(), |row| row.child(add_retries))
@@ -7319,16 +7390,16 @@ impl RinView {
             .font_family(family)
             .text_size(size)
             .line_height(s.px(20.))
-            .text_color(rgb(theme::FG_STRONG));
+            .text_color(rgb(theme::fg_strong()));
         let save = with_tooltip(
-            Self::small_icon_button(s, "edit-save", icons::check(), rgb(theme::ACCENT).into()),
+            Self::small_icon_button(s, "edit-save", icons::check(), rgb(theme::accent()).into()),
             "Save (Ctrl+Enter)",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
             this.commit_edit(cx);
         }));
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "edit-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "edit-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -7341,9 +7412,9 @@ impl RinView {
             .gap(s.px(2.))
             .p(s.px(8.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(field)
             .child(
                 div()
@@ -7374,7 +7445,7 @@ impl RinView {
             .size(s.px(16.))
             .rounded(s.px(3.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .opacity(0.)
             .group_hover(group, |style| style.opacity(1.))
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
@@ -7384,7 +7455,7 @@ impl RinView {
             .child(
                 icons::git_fork()
                     .size(s.px(11.))
-                    .text_color(tone(theme::FG, 0.55)),
+                    .text_color(tone(theme::fg(), 0.55)),
             );
         with_tooltip(button, "Fork from this element").into_any_element()
     }
@@ -7398,9 +7469,9 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let color: Hsla = if active {
-            rgb(theme::RED).into()
+            rgb(theme::red()).into()
         } else {
-            tone(theme::FG, 0.55)
+            tone(theme::fg(), 0.55)
         };
         let button = div()
             .id(id)
@@ -7411,7 +7482,7 @@ impl RinView {
             .size(s.px(16.))
             .rounded(s.px(3.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .when(!active, |button| {
                 button
                     .opacity(0.)
@@ -7427,7 +7498,7 @@ impl RinView {
 
     fn delete_popup(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "delete-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "delete-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel (Esc)",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -7435,7 +7506,12 @@ impl RinView {
             this.cancel_delete(window, cx);
         }));
         let confirm = with_tooltip(
-            Self::small_icon_button(s, "delete-confirm", icons::trash(), rgb(theme::RED).into()),
+            Self::small_icon_button(
+                s,
+                "delete-confirm",
+                icons::trash(),
+                rgb(theme::red()).into(),
+            ),
             "Delete (Enter)",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -7454,9 +7530,9 @@ impl RinView {
             .gap(s.px(2.))
             .p(s.px(2.))
             .rounded(s.px(5.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_lg()
             .child(cancel)
             .child(confirm)
@@ -7472,9 +7548,9 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let color: Hsla = if active {
-            rgb(theme::ACCENT).into()
+            rgb(theme::accent()).into()
         } else {
-            tone(theme::FG, 0.55)
+            tone(theme::fg(), 0.55)
         };
         let tip = "Edit element";
         let button = div()
@@ -7486,7 +7562,7 @@ impl RinView {
             .size(s.px(16.))
             .rounded(s.px(3.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .when(!active, |button| {
                 button
                     .opacity(0.)
@@ -7516,7 +7592,7 @@ impl RinView {
             .font_family("Noto Sans")
             .text_size(s.px(13.))
             .line_height(relative(std::f32::consts::GOLDEN_RATIO))
-            .text_color(rgb(theme::FG))
+            .text_color(rgb(theme::fg()))
             .on_paste(move |item, _window, cx| {
                 view.update(cx, |view, cx| view.paste_clipboard(item, cx))
                     .unwrap_or(false)
@@ -7531,13 +7607,13 @@ impl RinView {
             .child(
                 icons::caret_down()
                     .size(s.px(9.))
-                    .text_color(tone(theme::FG, 0.45)),
+                    .text_color(tone(theme::fg(), 0.45)),
             )
             .child(
                 div()
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(tone(theme::FG, 0.6))
+                    .text_color(tone(theme::fg(), 0.6))
                     .child("User"),
             );
         let mut column = div()
@@ -7566,7 +7642,7 @@ impl RinView {
             .py(s.px(8.))
             .pl(s.px(6.))
             .pr(s.px(16.))
-            .hover(|style| style.bg(tone(0xff_ffff, 0.018)))
+            .hover(|style| style.bg(theme::row_hover()))
             .child(
                 div()
                     .flex()
@@ -7578,7 +7654,7 @@ impl RinView {
                     .child(
                         icons::user()
                             .size(s.px(14.))
-                            .text_color(tone(theme::FG, 0.55)),
+                            .text_color(tone(theme::fg(), 0.55)),
                     ),
             )
             .child(column)
@@ -7604,7 +7680,7 @@ impl RinView {
     fn attach_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
         let button =
-            Self::small_icon_button(s, "attach-btn", icons::paperclip(), tone(theme::FG, 0.6))
+            Self::small_icon_button(s, "attach-btn", icons::paperclip(), tone(theme::fg(), 0.6))
                 .on_click(cx.listener(|_this, _event: &ClickEvent, window, cx| {
                     Self::browse_attachments(window, cx);
                 }));
@@ -7627,7 +7703,7 @@ impl RinView {
                 "Input lock: locked, the model asks before editing",
             ),
         };
-        let button = Self::small_icon_button(s, "lock-btn", icon(), tone(theme::FG, 0.6))
+        let button = Self::small_icon_button(s, "lock-btn", icon(), tone(theme::fg(), 0.6))
             .on_click(cx.listener(Self::on_cycle_lock));
         with_tooltip(button, tip)
     }
@@ -7650,13 +7726,13 @@ impl RinView {
                     .child(
                         icons::caret_right()
                             .size(s.px(9.))
-                            .text_color(tone(theme::FG, 0.45)),
+                            .text_color(tone(theme::fg(), 0.45)),
                     )
                     .child(
                         div()
                             .text_size(s.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(tone(theme::FG, 0.6))
+                            .text_color(tone(theme::fg(), 0.6))
                             .child("Assistant"),
                     ),
             )
@@ -7671,7 +7747,7 @@ impl RinView {
             .child(
                 icons::sparkle()
                     .size(s.px(14.))
-                    .text_color(tone(theme::FG, 0.55)),
+                    .text_color(tone(theme::fg(), 0.55)),
             );
         let popup = self
             .model_picker
@@ -7713,33 +7789,37 @@ impl RinView {
             .py(s.px(1.))
             .rounded(s.px(4.))
             .border_1()
-            .border_color(rgb(if open { theme::LINE_FOCUS } else { theme::LINE }))
+            .border_color(rgb(if open {
+                theme::line_focus()
+            } else {
+                theme::line()
+            }))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.model_picker = this.model_picker.toggle();
                 this.effort_menu = MenuState::Closed;
                 cx.notify();
             }))
-            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.65)))
+            .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.65)))
             .child(
                 div()
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(model_label),
             )
             .child(
                 icons::caret_down()
                     .size(s.px(9.))
-                    .text_color(tone(theme::FG, 0.5)),
+                    .text_color(tone(theme::fg(), 0.5)),
             );
         let gear = with_tooltip(
             Self::small_icon_button(
                 s,
                 "model-config-btn",
                 icons::gear_six(),
-                tone(theme::FG, 0.55),
+                tone(theme::fg(), 0.55),
             ),
             "Configure models",
         )
@@ -7751,7 +7831,7 @@ impl RinView {
         let usage = with_tooltip(
             Self::usage_button(s, self.usage_percent())
                 .when(self.overlay == Overlay::Usage, |button| {
-                    button.bg(rgb(theme::BG_HOVER))
+                    button.bg(rgb(theme::bg_hover()))
                 }),
             "Context usage",
         )
@@ -7786,9 +7866,13 @@ impl RinView {
             .py(s.px(1.))
             .rounded(s.px(4.))
             .border_1()
-            .border_color(rgb(if open { theme::LINE_FOCUS } else { theme::LINE }))
+            .border_color(rgb(if open {
+                theme::line_focus()
+            } else {
+                theme::line()
+            }))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.effort_menu = this.effort_menu.toggle();
                 this.model_picker = MenuState::Closed;
@@ -7798,13 +7882,13 @@ impl RinView {
                 div()
                     .text_size(s.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(effort.name()),
             )
             .child(
                 icons::caret_down()
                     .size(s.px(9.))
-                    .text_color(tone(theme::FG, 0.5)),
+                    .text_color(tone(theme::fg(), 0.5)),
             );
         let menu = open.then(|| self.render_effort_menu(s, cx));
         div()
@@ -7832,8 +7916,8 @@ impl RinView {
                 .py(s.px(5.))
                 .rounded(s.px(4.))
                 .cursor_pointer()
-                .when(selected, |row| row.bg(tone(theme::ACCENT, 0.16)))
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .when(selected, |row| row.bg(tone(theme::accent(), 0.16)))
+                .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                     this.on_effort_pick(option, cx);
                 }))
@@ -7844,9 +7928,9 @@ impl RinView {
                         .truncate()
                         .text_size(s.px(11.5))
                         .text_color(rgb(if selected {
-                            theme::FG_STRONG
+                            theme::fg_strong()
                         } else {
-                            theme::FG
+                            theme::fg()
                         }))
                         .child(option.name()),
                 )
@@ -7854,7 +7938,7 @@ impl RinView {
                     row.child(
                         icons::check()
                             .size(s.px(11.))
-                            .text_color(rgb(theme::ACCENT)),
+                            .text_color(rgb(theme::accent())),
                     )
                 })
         });
@@ -7872,8 +7956,8 @@ impl RinView {
             .p(s.px(4.))
             .rounded(s.px(6.))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .bg(rgb(theme::BG_RAISED))
+            .border_color(rgb(theme::line_strong()))
+            .bg(rgb(theme::bg_raised()))
             .shadow_lg()
             .children(rows)
             .into_any_element()
@@ -7904,12 +7988,12 @@ impl RinView {
                     .py(s.px(5.))
                     .rounded(s.px(4.))
                     .cursor_pointer()
-                    .when(selected, |row| row.bg(tone(theme::ACCENT, 0.16)))
-                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .when(selected, |row| row.bg(tone(theme::accent(), 0.16)))
+                    .hover(|style| style.bg(rgb(theme::bg_hover())))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.on_model_pick(provider.clone(), model.clone(), cx);
                     }))
-                    .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.6)))
+                    .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.6)))
                     .child(
                         div()
                             .flex_1()
@@ -7917,9 +8001,9 @@ impl RinView {
                             .truncate()
                             .text_size(s.px(11.5))
                             .text_color(rgb(if selected {
-                                theme::FG_STRONG
+                                theme::fg_strong()
                             } else {
-                                theme::FG
+                                theme::fg()
                             }))
                             .child(entry.model_name),
                     )
@@ -7928,14 +8012,14 @@ impl RinView {
                             .flex_none()
                             .font_family(mono.clone())
                             .text_size(s.px(9.5))
-                            .text_color(tone(theme::FG, 0.4))
+                            .text_color(tone(theme::fg(), 0.4))
                             .child(entry.provider_name),
                     )
                     .when(selected, |row| {
                         row.child(
                             icons::check()
                                 .size(s.px(11.))
-                                .text_color(rgb(theme::ACCENT)),
+                                .text_color(rgb(theme::accent())),
                         )
                     })
             });
@@ -7955,8 +8039,8 @@ impl RinView {
             .p(s.px(4.))
             .rounded(s.px(6.))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
-            .bg(rgb(theme::BG_RAISED))
+            .border_color(rgb(theme::line_strong()))
+            .bg(rgb(theme::bg_raised()))
             .shadow_lg()
             .children(rows)
             .into_any_element()
@@ -8025,27 +8109,27 @@ impl RinView {
             .rounded(s.px(4.))
             .border_1()
             .border_color(rgb(if active {
-                theme::LINE_FOCUS
+                theme::line_focus()
             } else {
-                theme::LINE
+                theme::line()
             }))
-            .when(active, |button| button.bg(tone(theme::ACCENT, 0.16)))
+            .when(active, |button| button.bg(tone(theme::accent(), 0.16)))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                 this.on_toggle_provider_form(kind, window, cx);
             }))
             .child(
                 provider_icon(kind.icon_key())
                     .size(s.px(12.))
-                    .text_color(tone(theme::FG, 0.7)),
+                    .text_color(tone(theme::fg(), 0.7)),
             )
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG))
+                    .text_color(rgb(theme::fg()))
                     .child(kind.button_label()),
             );
         with_tooltip(
@@ -8064,7 +8148,7 @@ impl RinView {
             .pt(s.px(6.))
             .pb(s.px(2.))
             .text_size(s.px(9.5))
-            .text_color(tone(theme::FG, 0.4))
+            .text_color(tone(theme::fg(), 0.4))
             .child(text)
             .into_any_element()
     }
@@ -8084,7 +8168,7 @@ impl RinView {
                 s,
                 SharedString::from(format!("configure-provider-{}", provider.id)),
                 icons::gear_six(),
-                tone(theme::FG, if active { 0.85 } else { 0.45 }),
+                tone(theme::fg(), if active { 0.85 } else { 0.45 }),
             ),
             "API key and models",
         )
@@ -8122,7 +8206,7 @@ impl RinView {
                     .px(s.px(12.))
                     .py(s.px(4.))
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_FAINT))
+                    .text_color(rgb(theme::fg_faint()))
                     .child("Add an API key to fetch models"),
             );
         }
@@ -8145,7 +8229,7 @@ impl RinView {
                 s,
                 "builtin-confirm",
                 if busy { icons::clock() } else { icons::check() },
-                rgb(theme::ACCENT).into(),
+                rgb(theme::accent()).into(),
             ),
             "Save API key and fetch models",
         );
@@ -8157,7 +8241,7 @@ impl RinView {
             }))
         };
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "builtin-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "builtin-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -8172,13 +8256,13 @@ impl RinView {
             .mb(s.px(6.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child(format!(
                         "API key. Leave blank to use {}. Saving fetches models from the endpoint.",
                         provider.api_key_env
@@ -8199,7 +8283,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child("Fetching models..."),
             );
         }
@@ -8207,7 +8291,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -8235,7 +8319,7 @@ impl RinView {
                 } else {
                     icons::lightning()
                 },
-                tone(theme::FG, 0.45),
+                tone(theme::fg(), 0.45),
             ),
             "Fetch models",
         );
@@ -8251,7 +8335,7 @@ impl RinView {
                 s,
                 SharedString::from(format!("remove-provider-{}", provider.id)),
                 icons::trash(),
-                tone(theme::FG, 0.45),
+                tone(theme::fg(), 0.45),
             ),
             "Remove provider",
         )
@@ -8277,7 +8361,7 @@ impl RinView {
                     .px(s.px(12.))
                     .py(s.px(4.))
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_FAINT))
+                    .text_color(rgb(theme::fg_faint()))
                     .child("No models"),
             );
         }
@@ -8315,7 +8399,7 @@ impl RinView {
                     .px(s.px(12.))
                     .py(s.px(4.))
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child("Fetching models...")
                     .into_any_element(),
             );
@@ -8325,7 +8409,7 @@ impl RinView {
                 .px(s.px(12.))
                 .py(s.px(4.))
                 .text_size(s.px(10.5))
-                .text_color(tone(theme::RED, 0.95))
+                .text_color(tone(theme::red(), 0.95))
                 .child(error.to_string())
                 .into_any_element()
         })
@@ -8351,7 +8435,7 @@ impl RinView {
             .child(
                 provider_icon(icon)
                     .size(s.px(14.))
-                    .text_color(tone(theme::FG, 0.7)),
+                    .text_color(tone(theme::fg(), 0.7)),
             )
             .child(
                 div()
@@ -8372,14 +8456,14 @@ impl RinView {
                                     .truncate()
                                     .text_size(s.px(12.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::FG_STRONG))
+                                    .text_color(rgb(theme::fg_strong()))
                                     .child(name.to_string()),
                             )
                             .child(
                                 div()
                                     .flex_none()
                                     .text_size(s.px(9.5))
-                                    .text_color(tone(theme::FG, 0.45))
+                                    .text_color(tone(theme::fg(), 0.45))
                                     .child(protocol.label()),
                             ),
                     )
@@ -8388,7 +8472,7 @@ impl RinView {
                             .truncate()
                             .font_family(mono)
                             .text_size(s.px(9.5))
-                            .text_color(tone(theme::FG, 0.4))
+                            .text_color(tone(theme::fg(), 0.4))
                             .child(base_url.to_string()),
                     ),
             )
@@ -8422,12 +8506,12 @@ impl RinView {
             .py(s.px(4.))
             .rounded(s.px(4.))
             .cursor_pointer()
-            .when(selected, |row| row.bg(tone(theme::ACCENT, 0.16)))
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .when(selected, |row| row.bg(tone(theme::accent(), 0.16)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.on_model_pick(provider.clone(), model.clone(), cx);
             }))
-            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.6)))
+            .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.6)))
             .child(
                 div()
                     .flex_1()
@@ -8439,9 +8523,9 @@ impl RinView {
                             .truncate()
                             .text_size(s.px(11.5))
                             .text_color(rgb(if selected {
-                                theme::FG_STRONG
+                                theme::fg_strong()
                             } else {
-                                theme::FG
+                                theme::fg()
                             }))
                             .child(entry.model_name),
                     )
@@ -8450,7 +8534,7 @@ impl RinView {
                             .truncate()
                             .font_family(mono.clone())
                             .text_size(s.px(9.5))
-                            .text_color(tone(theme::FG, 0.4))
+                            .text_color(tone(theme::fg(), 0.4))
                             .child(entry.model),
                     ),
             )
@@ -8459,14 +8543,14 @@ impl RinView {
                     .flex_none()
                     .font_family(mono)
                     .text_size(s.px(9.5))
-                    .text_color(tone(theme::FG, 0.4))
+                    .text_color(tone(theme::fg(), 0.4))
                     .child(context_label(entry.context_window)),
             )
             .when(selected, |row| {
                 row.child(
                     icons::check()
                         .size(s.px(11.))
-                        .text_color(rgb(theme::ACCENT)),
+                        .text_color(rgb(theme::accent())),
                 )
             })
             .into_any_element()
@@ -8483,7 +8567,7 @@ impl RinView {
                 s,
                 "provider-create",
                 if busy { icons::clock() } else { icons::check() },
-                rgb(theme::ACCENT).into(),
+                rgb(theme::accent()).into(),
             ),
             "Fetch models and create",
         );
@@ -8495,7 +8579,7 @@ impl RinView {
             }))
         };
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "provider-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "provider-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -8510,13 +8594,13 @@ impl RinView {
             .mb(s.px(6.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child(format!(
                         "New {} provider. Models are fetched from the endpoint.",
                         form.kind.protocol().label()
@@ -8539,7 +8623,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child("Fetching models..."),
             );
         }
@@ -8547,7 +8631,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -8567,7 +8651,7 @@ impl RinView {
             .child(
                 div()
                     .text_size(s.px(10.))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child(label),
             )
             .child(
@@ -8575,9 +8659,9 @@ impl RinView {
                     .px(s.px(5.))
                     .py(s.px(3.))
                     .rounded(s.px(4.))
-                    .bg(rgb(theme::BG_EDITOR))
+                    .bg(rgb(theme::bg_editor()))
                     .border_1()
-                    .border_color(rgb(theme::LINE))
+                    .border_color(rgb(theme::line()))
                     .child(
                         Textarea::new(input)
                             .appearance(false)
@@ -8586,7 +8670,7 @@ impl RinView {
                             .font_family(mono.clone())
                             .text_size(s.px(11.))
                             .line_height(s.px(18.))
-                            .text_color(rgb(theme::FG_STRONG)),
+                            .text_color(rgb(theme::fg_strong())),
                     ),
             )
             .into_any_element()
@@ -8612,23 +8696,23 @@ impl RinView {
         let (icon, color, background, hover): (Svg, Hsla, Option<Hsla>, Hsla) = if playing {
             (
                 icons::stop_fill(),
-                rgb(theme::RED).into(),
-                Some(tone(theme::RED, 0.16)),
-                tone(theme::RED, 0.26),
+                rgb(theme::red()).into(),
+                Some(tone(theme::red(), 0.16)),
+                tone(theme::red(), 0.26),
             )
         } else if can_request {
             (
                 icons::play_fill(),
-                rgb(theme::GREEN).into(),
+                rgb(theme::green()).into(),
                 None,
-                tone(theme::GREEN, 0.16),
+                tone(theme::green(), 0.16),
             )
         } else {
             (
                 icons::play_fill(),
-                tone(theme::FG, 0.22),
+                tone(theme::fg(), 0.22),
                 None,
-                tone(theme::FG, 0.08),
+                tone(theme::fg(), 0.08),
             )
         };
         let button = div()
@@ -8643,7 +8727,7 @@ impl RinView {
                 button
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+                    .active(|style| style.bg(rgb(theme::bg_active())))
             })
             .on_click(cx.listener(Self::on_request_click))
             .child(icon.size(s.px(14.)).text_color(color));
@@ -8665,18 +8749,18 @@ impl RinView {
             .items_center()
             .justify_center()
             .rounded(s.px(14.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_lg()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
             .on_click(cx.listener(Self::on_jump_click))
             .child(
                 icons::arrow_down()
                     .size(s.px(14.))
-                    .text_color(tone(theme::FG, 0.65)),
+                    .text_color(tone(theme::fg(), 0.65)),
             );
         with_tooltip(button, "Jump to bottom").into_any_element()
     }
@@ -8720,10 +8804,10 @@ impl RinView {
                     div()
                         .px(s.px(3.))
                         .rounded(s.px(3.))
-                        .bg(tone(theme::ACCENT, 0.13))
+                        .bg(tone(theme::accent(), 0.13))
                         .font_family(mono.clone())
                         .text_size(s.px(10.5))
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::accent()))
                         .child(";;"),
                 )
                 .child(
@@ -8731,7 +8815,7 @@ impl RinView {
                         .flex_1()
                         .border_t_1()
                         .border_dashed()
-                        .border_color(rgb(theme::LINE_STRONG)),
+                        .border_color(rgb(theme::line_strong())),
                 )
                 .into_any_element(),
         );
@@ -8757,7 +8841,7 @@ impl RinView {
             return div().into_any_element();
         };
         let deny = with_tooltip(
-            Self::small_icon_button(s, "confirm-deny", icons::x(), tone(theme::FG, 0.65)),
+            Self::small_icon_button(s, "confirm-deny", icons::x(), tone(theme::fg(), 0.65)),
             "Deny this operation",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -8768,7 +8852,7 @@ impl RinView {
                 s,
                 "confirm-allow",
                 icons::check(),
-                rgb(theme::ACCENT).into(),
+                rgb(theme::accent()).into(),
             ),
             "Allow and continue",
         )
@@ -8781,7 +8865,7 @@ impl RinView {
             div()
                 .font_family(mono.clone())
                 .text_size(s.px(10.5))
-                .text_color(rgb(theme::FG_DIM))
+                .text_color(rgb(theme::fg_dim()))
                 .max_h(s.px(64.))
                 .overflow_hidden()
                 .child(confirm.detail.clone())
@@ -8797,14 +8881,14 @@ impl RinView {
             .px(s.px(12.))
             .py(s.px(7.))
             .border_t_1()
-            .border_color(rgb(theme::LINE))
-            .bg(tone(theme::AMBER, 0.07))
+            .border_color(rgb(theme::line()))
+            .bg(tone(theme::amber(), 0.07))
             .child(
                 icons::warning()
                     .size(s.px(13.))
                     .flex_none()
                     .mt(s.px(1.))
-                    .text_color(rgb(theme::AMBER)),
+                    .text_color(rgb(theme::amber())),
             )
             .child(
                 div()
@@ -8817,7 +8901,7 @@ impl RinView {
                         div()
                             .text_size(s.px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::FG_STRONG))
+                            .text_color(rgb(theme::fg_strong()))
                             .child(confirm.title.clone()),
                     )
                     .child(detail),
@@ -8864,9 +8948,9 @@ impl RinView {
                 .child(value.to_owned())
         };
         let primary = if is_call {
-            text(primary, theme::FG).flex_none()
+            text(primary, theme::fg()).flex_none()
         } else {
-            text(primary, theme::FG)
+            text(primary, theme::fg())
                 .flex_shrink_1()
                 .flex_grow_0()
                 .min_w_0()
@@ -8889,13 +8973,13 @@ impl RinView {
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.cycle_fold(index, cx);
             }))
-            .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+            .child(caret.size(s.px(10.)).text_color(tone(theme::fg(), 0.55)))
             .child(primary)
             .when(!detail.is_empty(), |row| {
                 let detail = if is_call {
-                    text(detail, theme::FG_DIM).flex_1().min_w_0().truncate()
+                    text(detail, theme::fg_dim()).flex_1().min_w_0().truncate()
                 } else {
-                    text(detail, theme::FG_FAINT).flex_none()
+                    text(detail, theme::fg_faint()).flex_none()
                 };
                 row.child(detail)
             })
@@ -8905,7 +8989,7 @@ impl RinView {
                         div()
                             .font_family(mono.clone())
                             .text_size(s.px(11.))
-                            .text_color(tone(theme::FG, 0.55))
+                            .text_color(tone(theme::fg(), 0.55))
                             .child(format_elapsed(result.started.elapsed())),
                     )
                     .child(
@@ -8914,7 +8998,7 @@ impl RinView {
                                 s,
                                 view_id("terminal-stop", index, 0),
                                 icons::stop_fill(),
-                                rgb(theme::RED).into(),
+                                rgb(theme::red()).into(),
                             ),
                             "Pause the terminal task",
                         )
@@ -8974,10 +9058,10 @@ impl RinView {
             .map(|token| {
                 let color = match token.kind {
                     content::CommandTokenKind::Command | content::CommandTokenKind::Operator => {
-                        rgb(theme::ACCENT)
+                        rgb(theme::accent())
                     }
-                    content::CommandTokenKind::Flag => rgb(theme::AMBER),
-                    content::CommandTokenKind::String => rgb(theme::FG_STRONG),
+                    content::CommandTokenKind::Flag => rgb(theme::amber()),
+                    content::CommandTokenKind::String => rgb(theme::fg_strong()),
                 };
                 let font_weight = match token.kind {
                     content::CommandTokenKind::Command => Some(FontWeight::SEMIBOLD),
@@ -8996,43 +9080,43 @@ impl RinView {
         div()
             .mt(s.px(5.))
             .w_full()
-            .bg(rgb(theme::CODE_BLOCK_BG))
+            .bg(rgb(theme::code_block_bg()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .rounded(s.px(4.))
             .px(s.px(8.))
             .py(s.px(6.))
             .font_family(mono.clone())
             .text_size(s.px(11.5))
-            .text_color(rgb(theme::CODE_BLOCK_FG))
+            .text_color(rgb(theme::code_block_fg()))
             .child(StyledText::new(command.to_owned()).with_highlights(highlights))
             .into_any_element()
     }
 
     fn tool_fold(s: Scale, mono: &SharedString, text: &str) -> AnyElement {
-        let base: Hsla = rgb(theme::CODE_BLOCK_FG).into();
+        let base: Hsla = rgb(theme::code_block_fg()).into();
         div()
             .mt(s.px(6.))
             .w_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::CODE_BLOCK_BG))
+            .bg(rgb(theme::code_block_bg()))
             .border_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .rounded(s.px(4.))
             .px(s.px(10.))
             .py(s.px(8.))
             .font_family(mono.clone())
             .text_size(s.px(11.5))
-            .text_color(rgb(theme::CODE_BLOCK_FG))
+            .text_color(rgb(theme::code_block_fg()))
             .children(
                 ansi_highlight_lines(text, base)
                     .into_iter()
                     .map(|(line, runs)| {
                         let color = if line.contains("FAILED") {
-                            theme::RED
+                            theme::red()
                         } else {
-                            theme::CODE_BLOCK_FG
+                            theme::code_block_fg()
                         };
                         let line = if line.is_empty() {
                             String::from(" ")
@@ -9070,7 +9154,7 @@ impl RinView {
                 .scrollable(false)
                 .text_size(s.px(13.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::FG_STRONG))
+                .text_color(rgb(theme::fg_strong()))
                 .into_any_element();
                 let options = div().flex().flex_col().gap(s.px(2.)).ml(s.px(1.)).children(
                     question
@@ -9121,9 +9205,9 @@ impl RinView {
             icons::square()
         };
         let icon_color: Hsla = if selected {
-            rgb(theme::ACCENT).into()
+            rgb(theme::accent()).into()
         } else {
-            tone(theme::FG, 0.4)
+            tone(theme::fg(), 0.4)
         };
         let row = div()
             .id(option_id(key))
@@ -9135,7 +9219,7 @@ impl RinView {
             .px(s.px(2.))
             .rounded(s.px(3.))
             .cursor_pointer()
-            .hover(|style| style.bg(tone(theme::FG, 0.05)))
+            .hover(|style| style.bg(tone(theme::fg(), 0.05)))
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.on_select_option(key, cx);
             }))
@@ -9144,14 +9228,18 @@ impl RinView {
                 div()
                     .text_size(s.px(12.5))
                     .text_color(rgb(if selected {
-                        theme::FG_STRONG
+                        theme::fg_strong()
                     } else {
-                        theme::FG
+                        theme::fg()
                     }))
                     .child(option.text.clone()),
             );
         if option.recommended {
-            row.child(icons::star().size(s.px(10.)).text_color(rgb(theme::ACCENT)))
+            row.child(
+                icons::star()
+                    .size(s.px(10.))
+                    .text_color(rgb(theme::accent())),
+            )
         } else {
             row
         }
@@ -9180,11 +9268,11 @@ impl RinView {
                     .min_w(s.px(60.))
                     .min_h(s.px(15.))
                     .border_b_1()
-                    .border_color(rgb(theme::LINE_STRONG))
+                    .border_color(rgb(theme::line_strong()))
                     .pl(s.px(2.))
                     .pr(s.px(4.))
                     .text_size(s.px(12.5))
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(value.to_owned())
                     .into_any_element()
             },
@@ -9193,7 +9281,7 @@ impl RinView {
                     .flex_1()
                     .min_w_0()
                     .border_b_1()
-                    .border_color(rgb(theme::LINE_STRONG))
+                    .border_color(rgb(theme::line_strong()))
                     .child(
                         Textarea::new(&input)
                             .appearance(false)
@@ -9201,7 +9289,7 @@ impl RinView {
                             .w_full()
                             .text_size(s.px(12.5))
                             .line_height(s.px(20.))
-                            .text_color(rgb(theme::FG_STRONG)),
+                            .text_color(rgb(theme::fg_strong())),
                     )
                     .into_any_element()
             },
@@ -9215,12 +9303,12 @@ impl RinView {
             .child(
                 icons::square()
                     .size(s.px(12.))
-                    .text_color(tone(theme::FG, 0.4)),
+                    .text_color(tone(theme::fg(), 0.4)),
             )
             .child(
                 div()
                     .text_size(s.px(12.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child("Other:"),
             )
             .child(field)
@@ -9235,7 +9323,7 @@ impl RinView {
             .children(content::answer_lines(body).map(|line| {
                 div()
                     .text_size(s.px(12.5))
-                    .text_color(rgb(theme::FG))
+                    .text_color(rgb(theme::fg()))
                     .child(line.to_owned())
             }))
             .into_any_element()
@@ -9319,21 +9407,21 @@ impl RinView {
             .pl(s.px(5.))
             .pr(s.px(if remove.is_some() { 3. } else { 7. }))
             .py(s.px(3.))
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::LINE_STRONG)))
+            .hover(|style| style.border_color(rgb(theme::line_strong())))
             .on_click(cx.listener(move |_this, _event: &ClickEvent, _window, cx| {
                 cx.open_with_system(&path);
             }))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+            .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
             .child(
                 div()
                     .text_size(s.px(11.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child(attachment.name.clone()),
             );
         if is_image {
@@ -9348,9 +9436,9 @@ impl RinView {
                     .h(s.px(110.))
                     .p(s.px(4.))
                     .rounded(s.px(4.))
-                    .bg(rgb(0x10_1216))
+                    .bg(rgb(theme::bg_editor()))
                     .border_1()
-                    .border_color(rgb(theme::LINE_STRONG))
+                    .border_color(rgb(theme::line_strong()))
                     .shadow_lg()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
@@ -9373,11 +9461,15 @@ impl RinView {
                     .size(s.px(16.))
                     .rounded(s.px(3.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_hover())))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.remove_pending_attachment(index, cx);
                     }))
-                    .child(icons::x().size(s.px(10.)).text_color(tone(theme::FG, 0.55))),
+                    .child(
+                        icons::x()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::fg(), 0.55)),
+                    ),
             );
         }
         chip.into_any_element()
@@ -9409,7 +9501,7 @@ impl RinView {
             Some(opacity) => row.opacity(opacity),
             None => row,
         };
-        row.hover(|style| style.bg(tone(0xff_ffff, 0.018)))
+        row.hover(|style| style.bg(theme::row_hover()))
             .child(
                 div()
                     .flex()
@@ -9449,8 +9541,8 @@ impl RinView {
             .flex_none()
             .rounded(s.px(3.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .child(icon.size(s.px(14.)).text_color(tone(theme::FG, 0.55)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .child(icon.size(s.px(14.)).text_color(tone(theme::fg(), 0.55)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
     }
 
@@ -9464,8 +9556,8 @@ impl RinView {
             .flex_none()
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
             .child(icon.size(s.px(15.)).text_color(color))
     }
 
@@ -9480,8 +9572,8 @@ impl RinView {
             .flex_none()
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
             .child(
                 div()
                     .relative()
@@ -9492,7 +9584,7 @@ impl RinView {
                             .top_0()
                             .left_0()
                             .size(ring)
-                            .text_color(rgb(theme::RING_TRACK)),
+                            .text_color(rgb(theme::ring_track())),
                     )
                     .child(
                         usage_arc(percent)
@@ -9500,7 +9592,7 @@ impl RinView {
                             .top_0()
                             .left_0()
                             .size(ring)
-                            .text_color(rgb(theme::ACCENT)),
+                            .text_color(rgb(theme::accent())),
                     ),
             )
     }
@@ -9534,8 +9626,12 @@ impl RinView {
                 .rounded(s.px(4.))
                 .cursor_pointer()
                 .text_size(s.px(11.5))
-                .text_color(rgb(if active { theme::FG_STRONG } else { theme::FG }))
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .text_color(rgb(if active {
+                    theme::fg_strong()
+                } else {
+                    theme::fg()
+                }))
+                .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                     this.on_select_permission(permission, cx);
                 }))
@@ -9545,7 +9641,7 @@ impl RinView {
                     row.child(
                         icons::check()
                             .size(s.px(12.))
-                            .text_color(rgb(theme::ACCENT)),
+                            .text_color(rgb(theme::accent())),
                     )
                 });
             with_tooltip(row, permission_tip(permission)).into_any_element()
@@ -9562,9 +9658,9 @@ impl RinView {
                 .p(s.px(4.))
                 .flex()
                 .flex_col()
-                .bg(rgb(theme::BG_RAISED))
+                .bg(rgb(theme::bg_raised()))
                 .border_1()
-                .border_color(rgb(theme::LINE_STRONG))
+                .border_color(rgb(theme::line_strong()))
                 .rounded(s.px(6.))
                 .shadow_lg()
                 .children(items),
@@ -9590,9 +9686,9 @@ impl RinView {
             .p(s.px(10.))
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .rounded(s.px(6.))
             .shadow_lg()
             .child(header)
@@ -9619,14 +9715,14 @@ impl RinView {
             .child(
                 icons::database()
                     .size(s.px(13.))
-                    .text_color(rgb(theme::ACCENT)),
+                    .text_color(rgb(theme::accent())),
             )
             .child(
                 div()
                     .flex_1()
                     .text_size(s.px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child("Project index"),
             )
             .into_any_element()
@@ -9640,7 +9736,7 @@ impl RinView {
                 div()
                     .px(s.px(4.))
                     .text_size(s.px(10.))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -9650,7 +9746,7 @@ impl RinView {
                     .px(s.px(4.))
                     .py(s.px(4.))
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child("Associate a project before rebuilding the index"),
             );
         } else {
@@ -9698,9 +9794,9 @@ impl RinView {
                 .py(s.px(4.))
                 .rounded(s.px(4.))
                 .border_1()
-                .border_color(rgb(theme::LINE))
+                .border_color(rgb(theme::line()))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                     this.request_reindex();
                     cx.notify();
@@ -9708,12 +9804,12 @@ impl RinView {
                 .child(
                     icons::arrow_clockwise()
                         .size(s.px(11.))
-                        .text_color(tone(theme::FG, 0.7)),
+                        .text_color(tone(theme::fg(), 0.7)),
                 )
                 .child(
                     div()
                         .text_size(s.px(10.5))
-                        .text_color(rgb(theme::FG_DIM))
+                        .text_color(rgb(theme::fg_dim()))
                         .child("Rebuild"),
                 ),
             "Rebuild the project index",
@@ -9728,12 +9824,12 @@ impl RinView {
                 .mt(s.px(6.))
                 .pt(s.px(6.))
                 .border_t_1()
-                .border_color(rgb(theme::LINE))
+                .border_color(rgb(theme::line()))
                 .child(
                     div()
                         .font_family(mono.clone())
                         .text_size(s.px(10.))
-                        .text_color(rgb(theme::FG_FAINT))
+                        .text_color(rgb(theme::fg_faint()))
                         .child(format!(
                             "{total_files} files, {}",
                             format_index_bytes(total_bytes)
@@ -9764,7 +9860,7 @@ impl RinView {
                 .child(
                     icons::folder_simple()
                         .size(s.px(11.))
-                        .text_color(tone(theme::FG, 0.55)),
+                        .text_color(tone(theme::fg(), 0.55)),
                 )
                 .child(
                     div()
@@ -9773,7 +9869,7 @@ impl RinView {
                         .truncate()
                         .font_family(mono.clone())
                         .text_size(s.px(10.5))
-                        .text_color(rgb(theme::FG_DIM))
+                        .text_color(rgb(theme::fg_dim()))
                         .child(path.to_string()),
                 )
                 .child(
@@ -9795,7 +9891,7 @@ impl RinView {
                 div()
                     .font_family(mono.clone())
                     .text_size(s.px(9.5))
-                    .text_color(rgb(theme::FG_FAINT))
+                    .text_color(rgb(theme::fg_faint()))
                     .child(index_project_detail(status)),
             );
         }
@@ -9830,7 +9926,7 @@ impl RinView {
                     .child(
                         icons::circle_notch()
                             .size(s.px(10.))
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::accent()))
                             .with_timed_transformation(
                                 TimedTransformation::rotation(
                                     PREPARING_SPIN,
@@ -9843,7 +9939,7 @@ impl RinView {
                         div()
                             .font_family(mono.clone())
                             .text_size(s.px(9.5))
-                            .text_color(rgb(theme::FG_DIM))
+                            .text_color(rgb(theme::fg_dim()))
                             .child(text),
                     ),
             )
@@ -9862,7 +9958,7 @@ impl RinView {
             .h(s.px(3.))
             .w_full()
             .rounded_full()
-            .bg(rgb(theme::LINE))
+            .bg(rgb(theme::line()))
             .overflow_hidden()
             .child(
                 div()
@@ -9872,7 +9968,7 @@ impl RinView {
                     .h_full()
                     .w(width)
                     .rounded_full()
-                    .bg(rgb(theme::ACCENT))
+                    .bg(rgb(theme::accent()))
                     .with_animation(
                         ("index-progress-bar", index),
                         animation,
@@ -9904,7 +10000,7 @@ impl RinView {
             .overflow_y_scroll()
             .rounded(s.px(4.))
             .border_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .py(s.px(3.))
             .children(rows);
         if total > INDEX_TREE_FILES_MAX {
@@ -9914,7 +10010,7 @@ impl RinView {
                     .py(s.px(2.))
                     .font_family(mono.clone())
                     .text_size(s.px(9.))
-                    .text_color(rgb(theme::FG_FAINT))
+                    .text_color(rgb(theme::fg_faint()))
                     .child(format!("Showing {INDEX_TREE_FILES_MAX} of {total} files")),
             );
         }
@@ -9944,9 +10040,9 @@ impl RinView {
             .pb(s.px(8.))
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_RAISED))
+            .bg(rgb(theme::bg_raised()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .rounded(s.px(6.))
             .shadow_lg()
             .child(
@@ -9980,7 +10076,7 @@ impl RinView {
                 s,
                 "usage-compact",
                 icons::arrows_in(),
-                tone(theme::FG, 0.65),
+                tone(theme::fg(), 0.65),
             ),
             "Compact the context into a new session",
         )
@@ -9988,7 +10084,7 @@ impl RinView {
             this.compact_now(window, cx);
         }));
         let fork = with_tooltip(
-            Self::small_icon_button(s, "usage-fork", icons::git_fork(), tone(theme::FG, 0.65)),
+            Self::small_icon_button(s, "usage-fork", icons::git_fork(), tone(theme::fg(), 0.65)),
             "Fork this session",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -10003,12 +10099,12 @@ impl RinView {
             .mt(s.px(6.))
             .pt(s.px(6.))
             .border_t_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .child(
                 div()
                     .font_family(mono.clone())
                     .text_size(s.px(10.))
-                    .text_color(rgb(theme::FG_FAINT))
+                    .text_color(rgb(theme::fg_faint()))
                     .child(format!("~{tokens} tokens")),
             )
             .child(
@@ -10053,7 +10149,7 @@ impl RinView {
                     .top_0()
                     .left_0()
                     .size(size)
-                    .text_color(rgb(theme::RING_TRACK)),
+                    .text_color(rgb(theme::ring_track())),
             )
             .children(arcs)
             .child(
@@ -10065,7 +10161,7 @@ impl RinView {
                     .justify_center()
                     .text_size(s.px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(format!("{total}%")),
             )
             .into_any_element()
@@ -10126,7 +10222,7 @@ impl RinView {
             .gap(s.px(4.))
             .font_family(mono.clone())
             .text_size(s.px(10.))
-            .text_color(rgb(theme::FG_DIM))
+            .text_color(rgb(theme::fg_dim()))
             .child(
                 div()
                     .flex_none()
@@ -10137,7 +10233,7 @@ impl RinView {
             .child(
                 usage_kind_icon(slice.kind)
                     .size(s.px(10.))
-                    .text_color(tone(theme::FG, 0.55)),
+                    .text_color(tone(theme::fg(), 0.55)),
             )
             .child(format!("{percent}%"));
         with_tooltip(row, name).into_any_element()
@@ -10161,18 +10257,18 @@ impl RinView {
             .mt(s.px(8.))
             .pt(s.px(8.))
             .border_t_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(s.px(7.))
-                    .text_color(rgb(theme::FG_DIM))
+                    .text_color(rgb(theme::fg_dim()))
                     .child(
                         icons::arrows_in()
                             .size(s.px(12.))
-                            .text_color(tone(theme::FG, 0.6)),
+                            .text_color(tone(theme::fg(), 0.6)),
                     )
                     .child(auto_switch)
                     .child(
@@ -10182,7 +10278,7 @@ impl RinView {
                             .text_right()
                             .font_family(mono.clone())
                             .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_DIM))
+                            .text_color(rgb(theme::fg_dim()))
                             .child("Auto"),
                     ),
             )
@@ -10195,13 +10291,13 @@ impl RinView {
                     .child(
                         icons::clock()
                             .size(s.px(12.))
-                            .text_color(tone(theme::FG, 0.6)),
+                            .text_color(tone(theme::fg(), 0.6)),
                     )
                     .child(
                         div().flex_1().min_w_0().child(
                             Slider::new(&self.threshold)
-                                .bg(rgb(theme::ACCENT))
-                                .text_color(rgb(theme::ACCENT)),
+                                .bg(rgb(theme::accent()))
+                                .text_color(rgb(theme::accent())),
                         ),
                     )
                     .child(
@@ -10211,7 +10307,7 @@ impl RinView {
                             .text_right()
                             .font_family(mono)
                             .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_DIM))
+                            .text_color(rgb(theme::fg_dim()))
                             .child(format!("{threshold:.0}%")),
                     ),
             )
@@ -10220,14 +10316,14 @@ impl RinView {
 
     fn switch_control(s: Scale, id: &'static str, on: bool) -> Stateful<Div> {
         let track: Hsla = if on {
-            tone(theme::ACCENT, 0.35)
+            tone(theme::accent(), 0.35)
         } else {
-            rgb(theme::BG_ACTIVE).into()
+            rgb(theme::bg_active()).into()
         };
         let knob: Hsla = if on {
-            rgb(theme::ACCENT).into()
+            rgb(theme::accent()).into()
         } else {
-            rgb(theme::FG_DIM).into()
+            rgb(theme::fg_dim()).into()
         };
         let offset = if on { 14. } else { 2. };
         div()
@@ -10343,15 +10439,15 @@ impl RinView {
                 .flex_none()
                 .rounded(s.px(4.))
                 .cursor_pointer()
-                .when(active, |button| button.bg(rgb(theme::BG_HOVER)))
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .when(active, |button| button.bg(rgb(theme::bg_hover())))
+                .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                     this.on_toggle_sheet_form(kind, window, cx);
                 }))
                 .child(
                     icons::plus()
                         .size(s.px(11.))
-                        .text_color(tone(theme::FG, 0.55)),
+                        .text_color(tone(theme::fg(), 0.55)),
                 ),
             section.new_tip,
         );
@@ -10364,12 +10460,12 @@ impl RinView {
             .pb(s.px(3.))
             .pl(s.px(8.))
             .pr(s.px(6.))
-            .text_color(rgb(theme::FG_DIM))
+            .text_color(rgb(theme::fg_dim()))
             .child(
                 section
                     .icon
                     .size(s.px(10.))
-                    .text_color(tone(theme::FG, 0.55)),
+                    .text_color(tone(theme::fg(), 0.55)),
             )
             .child(div().flex_1().text_size(s.px(10.5)).child(section.name));
         if let Some(hint) = section.hint {
@@ -10383,20 +10479,22 @@ impl RinView {
                     .child(
                         icons::info()
                             .size(s.px(10.))
-                            .text_color(tone(theme::FG, 0.5)),
+                            .text_color(tone(theme::fg(), 0.5)),
                     ),
                 hint,
             ));
         }
         if section.multi {
             let color: Hsla = if self.multi_select {
-                rgb(theme::ACCENT).into()
+                rgb(theme::accent()).into()
             } else {
-                tone(theme::FG, 0.55)
+                tone(theme::fg(), 0.55)
             };
             let toggle = with_tooltip(
                 Self::small_icon_button(s, "sessions-multi", icons::list_checks(), color)
-                    .when(self.multi_select, |button| button.bg(rgb(theme::BG_HOVER))),
+                    .when(self.multi_select, |button| {
+                        button.bg(rgb(theme::bg_hover()))
+                    }),
                 "Select multiple sessions",
             )
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -10419,13 +10517,13 @@ impl RinView {
             .font_family(mono)
             .text_size(s.px(11.))
             .line_height(s.px(20.))
-            .text_color(rgb(theme::FG_STRONG));
+            .text_color(rgb(theme::fg_strong()));
         let confirm = with_tooltip(
             Self::small_icon_button(
                 s,
                 "sheet-form-save",
                 icons::check(),
-                rgb(theme::ACCENT).into(),
+                rgb(theme::accent()).into(),
             ),
             "Create",
         )
@@ -10433,7 +10531,7 @@ impl RinView {
             this.submit_sheet_form(window, cx);
         }));
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "sheet-form-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "sheet-form-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -10445,7 +10543,7 @@ impl RinView {
                 s,
                 "sheet-form-browse",
                 icons::folder_open(),
-                tone(theme::FG, 0.6),
+                tone(theme::fg(), 0.6),
             ),
             "Choose folder",
         )
@@ -10460,9 +10558,9 @@ impl RinView {
             .mb(s.px(4.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(field)
             .child(
                 div()
@@ -10481,7 +10579,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -10501,7 +10599,7 @@ impl RinView {
                 .child(
                     div()
                         .text_size(s.px(9.5))
-                        .text_color(tone(theme::FG, 0.5))
+                        .text_color(tone(theme::fg(), 0.5))
                         .child(label),
                 )
                 .child(
@@ -10512,7 +10610,7 @@ impl RinView {
                         .font_family(mono.clone())
                         .text_size(s.px(11.))
                         .line_height(s.px(18.))
-                        .text_color(rgb(theme::FG_STRONG)),
+                        .text_color(rgb(theme::fg_strong())),
                 )
         };
         let save_tip = if form.editing.is_some() {
@@ -10525,7 +10623,7 @@ impl RinView {
                 s,
                 "mcp-form-save",
                 icons::check(),
-                rgb(theme::ACCENT).into(),
+                rgb(theme::accent()).into(),
             ),
             save_tip,
         )
@@ -10533,7 +10631,7 @@ impl RinView {
             this.submit_mcp_form(cx);
         }));
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "mcp-form-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "mcp-form-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
@@ -10548,9 +10646,9 @@ impl RinView {
             .mb(s.px(4.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(labeled("Name", &form.name))
             .child(labeled("Address", &form.url))
             .child(labeled("Start command", &form.start))
@@ -10571,7 +10669,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -10615,11 +10713,11 @@ impl RinView {
             .py(s.px(4.))
             .h(s.px(30.))
             .rounded(s.px(4.))
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .child(
                 icons::dots_six_vertical()
                     .size(s.px(10.))
-                    .text_color(tone(theme::FG, 0.35)),
+                    .text_color(tone(theme::fg(), 0.35)),
             )
             .child(mcp_status_icon(
                 s,
@@ -10640,7 +10738,7 @@ impl RinView {
                             .truncate()
                             .font_family(mono.clone())
                             .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_DIM))
+                            .text_color(rgb(theme::fg_dim()))
                             .child(server.name),
                     )
                     .child(
@@ -10650,11 +10748,11 @@ impl RinView {
                             .py(px(0.))
                             .rounded(s.px(2.))
                             .border_1()
-                            .border_color(tone(theme::FG, 0.16))
+                            .border_color(tone(theme::fg(), 0.16))
                             .font_family(mono)
                             .text_size(s.px(7.))
                             .line_height(s.px(9.))
-                            .text_color(tone(theme::FG, 0.5))
+                            .text_color(tone(theme::fg(), 0.5))
                             .child("INTERNAL"),
                     ),
             );
@@ -10685,7 +10783,7 @@ impl RinView {
             s,
             view_id("mcp-edit", index, 0),
             icons::pencil_simple(),
-            tone(theme::FG, 0.55),
+            tone(theme::fg(), 0.55),
         )
         .opacity(0.)
         .group_hover(group.clone(), |style| style.opacity(1.))
@@ -10696,7 +10794,7 @@ impl RinView {
             s,
             view_id("mcp-remove", index, 0),
             icons::x(),
-            tone(theme::FG, 0.4),
+            tone(theme::fg(), 0.4),
         )
         .opacity(0.)
         .group_hover(group.clone(), |style| style.opacity(1.))
@@ -10713,7 +10811,7 @@ impl RinView {
                     s,
                     view_id("mcp-stop", index, 0),
                     icons::power(),
-                    tone(theme::RED, 0.8),
+                    tone(theme::red(), 0.8),
                 )
                 .opacity(0.)
                 .group_hover(group.clone(), |style| style.opacity(1.))
@@ -10736,7 +10834,7 @@ impl RinView {
             .py(s.px(4.))
             .h(s.px(30.))
             .rounded(s.px(4.))
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
             .child(
                 div()
                     .flex()
@@ -10749,7 +10847,7 @@ impl RinView {
                     .child(
                         icons::dots_six_vertical()
                             .size(s.px(10.))
-                            .text_color(tone(theme::FG, 0.35)),
+                            .text_color(tone(theme::fg(), 0.35)),
                     )
                     .child(mcp_status_icon(s, icons::hard_drives(), status))
                     .child(
@@ -10759,7 +10857,7 @@ impl RinView {
                             .truncate()
                             .font_family(mono)
                             .text_size(s.px(10.5))
-                            .text_color(rgb(theme::FG_DIM))
+                            .text_color(rgb(theme::fg_dim()))
                             .child(config.name.clone()),
                     ),
             )
@@ -10780,7 +10878,7 @@ impl RinView {
                 .px(s.px(14.))
                 .py(s.px(6.))
                 .text_size(s.px(10.5))
-                .text_color(rgb(theme::FG_FAINT))
+                .text_color(rgb(theme::fg_faint()))
                 .child("No pinned directories")
                 .into_any_element();
         }
@@ -10803,9 +10901,9 @@ impl RinView {
                 .child(
                     icons::dots_six_vertical()
                         .size(s.px(10.))
-                        .text_color(tone(theme::FG, 0.35)),
+                        .text_color(tone(theme::fg(), 0.35)),
                 )
-                .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+                .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
                 .child(
                     div()
                         .flex_1()
@@ -10813,14 +10911,14 @@ impl RinView {
                         .truncate()
                         .font_family(mono.clone())
                         .text_size(s.px(10.5))
-                        .text_color(rgb(theme::FG_DIM))
+                        .text_color(rgb(theme::fg_dim()))
                         .child(path.clone()),
                 );
             let remove = Self::small_icon_button(
                 s,
                 view_id("pinned-remove", index, 0),
                 icons::x(),
-                tone(theme::FG, 0.4),
+                tone(theme::fg(), 0.4),
             )
             .opacity(0.)
             .group_hover(row_group.clone(), |style| style.opacity(1.))
@@ -10838,7 +10936,7 @@ impl RinView {
                 .pr(s.px(2.))
                 .py(s.px(4.))
                 .rounded(s.px(4.))
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .child(click_area)
                 .child(remove);
             let row = row.on_drag(
@@ -10859,7 +10957,7 @@ impl RinView {
                 .px(s.px(14.))
                 .py(s.px(6.))
                 .text_size(s.px(10.5))
-                .text_color(rgb(theme::FG_FAINT))
+                .text_color(rgb(theme::fg_faint()))
                 .child("No sessions")
                 .into_any_element();
         }
@@ -10876,7 +10974,7 @@ impl RinView {
                 this.on_move_session(&drag.path, &root, cx);
             }))
             .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
-                style.bg(tone(theme::ACCENT, 0.04))
+                style.bg(tone(theme::accent(), 0.04))
             })
             .child(self.render_session_nodes(s, &self.session_tree, cx))
             .into_any_element()
@@ -10914,16 +11012,16 @@ impl RinView {
                     .cursor_pointer()
                     .font_family(theme::mono(cx))
                     .text_size(s.px(10.5))
-                    .text_color(rgb(theme::FG_DIM))
-                    .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                    .text_color(rgb(theme::fg_dim()))
+                    .hover(|style| style.bg(rgb(theme::bg_hover())))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.on_toggle_folder(path.clone(), cx);
                     }))
-                    .child(caret.size(s.px(10.)).text_color(tone(theme::FG, 0.55)))
+                    .child(caret.size(s.px(10.)).text_color(tone(theme::fg(), 0.55)))
                     .child(
                         icons::folder_simple()
                             .size(s.px(12.))
-                            .text_color(tone(theme::FG, 0.55)),
+                            .text_color(tone(theme::fg(), 0.55)),
                     )
                     .child(div().min_w_0().truncate().child(folder.name.clone()));
                 let drop_dir = folder.path.clone();
@@ -10932,7 +11030,7 @@ impl RinView {
                         this.on_move_session(&drag.path, &drop_dir, cx);
                     }))
                     .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::ACCENT, 0.16))
+                        style.bg(tone(theme::accent(), 0.16))
                     });
                 let mut branch = div().flex().flex_col().child(folder_row);
                 if !collapsed {
@@ -10956,9 +11054,9 @@ impl RinView {
                 "sessions-delete",
                 icons::trash(),
                 if has_checked {
-                    tone(theme::RED, 0.9)
+                    tone(theme::red(), 0.9)
                 } else {
-                    tone(theme::FG, 0.3)
+                    tone(theme::fg(), 0.3)
                 },
             ),
             "Delete selected",
@@ -10976,7 +11074,7 @@ impl RinView {
                 s,
                 "sessions-select-all",
                 icons::checks(),
-                tone(theme::FG, 0.6),
+                tone(theme::fg(), 0.6),
             ),
             "Select all",
         )
@@ -10988,7 +11086,7 @@ impl RinView {
                 s,
                 "sessions-select-none",
                 icons::square(),
-                tone(theme::FG, 0.6),
+                tone(theme::fg(), 0.6),
             ),
             "Deselect all",
         )
@@ -11000,7 +11098,7 @@ impl RinView {
                 s,
                 "sessions-open-folder",
                 icons::folder_open(),
-                tone(theme::FG, 0.6),
+                tone(theme::fg(), 0.6),
             ),
             "Open session folder",
         )
@@ -11031,7 +11129,7 @@ impl RinView {
             .h(s.px(32.))
             .px(s.px(8.))
             .border_t_1()
-            .border_color(rgb(theme::LINE))
+            .border_color(rgb(theme::line()))
             .child(left)
             .child(right)
             .into_any_element()
@@ -11067,15 +11165,15 @@ impl RinView {
             .cursor_pointer()
             .font_family(theme::mono(cx))
             .text_size(s.px(10.5))
-            .text_color(rgb(theme::FG_DIM))
+            .text_color(rgb(theme::fg_dim()))
             .when(self.multi_select && checked, |row| {
-                row.bg(tone(theme::ACCENT, 0.16))
+                row.bg(tone(theme::accent(), 0.16))
             })
             .when(!self.multi_select && active, |row| {
-                row.bg(tone(theme::ACCENT, 0.13))
+                row.bg(tone(theme::accent(), 0.13))
             })
             .when(!(active || (self.multi_select && checked)), |row| {
-                row.hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                row.hover(|style| style.bg(rgb(theme::bg_hover())))
             })
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                 if this.multi_select {
@@ -11092,9 +11190,9 @@ impl RinView {
             };
             return row
                 .child(icon.size(s.px(13.)).text_color(if checked {
-                    rgb(theme::ACCENT).into()
+                    rgb(theme::accent()).into()
                 } else {
-                    tone(theme::FG, 0.55)
+                    tone(theme::fg(), 0.55)
                 }))
                 .child(div().min_w_0().truncate().child(file.name.clone()))
                 .into_any_element();
@@ -11120,7 +11218,7 @@ impl RinView {
                     this.on_move_session(&drag.path, &dir, cx);
                 }))
                 .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
-                    style.bg(tone(theme::ACCENT, 0.12))
+                    style.bg(tone(theme::accent(), 0.12))
                 })
             });
         row.child(leading)
@@ -11155,7 +11253,7 @@ impl RinView {
                     .child(
                         icons::pause_fill()
                             .size(s.px(12.))
-                            .text_color(rgb(theme::RED)),
+                            .text_color(rgb(theme::red())),
                     ),
                 "Pause session",
             )
@@ -11163,7 +11261,7 @@ impl RinView {
         }
         icons::chat_dots()
             .size(s.px(12.))
-            .text_color(tone(theme::FG, 0.55))
+            .text_color(tone(theme::fg(), 0.55))
             .into_any_element()
     }
 
@@ -11180,7 +11278,7 @@ impl RinView {
                 s,
                 SharedString::from(format!("session-rename-{}", file.path.display())),
                 icons::pencil_simple(),
-                tone(theme::FG, 0.5),
+                tone(theme::fg(), 0.5),
             )
             .size(s.px(18.))
             .opacity(0.)
@@ -11196,7 +11294,7 @@ impl RinView {
                 s,
                 SharedString::from(format!("session-delete-{}", file.path.display())),
                 icons::trash(),
-                tone(theme::FG, 0.5),
+                tone(theme::fg(), 0.5),
             )
             .size(s.px(18.))
             .opacity(0.)
@@ -11229,16 +11327,21 @@ impl RinView {
             .font_family(mono)
             .text_size(s.px(11.))
             .line_height(s.px(20.))
-            .text_color(rgb(theme::FG_STRONG));
+            .text_color(rgb(theme::fg_strong()));
         let confirm = with_tooltip(
-            Self::small_icon_button(s, "rename-save", icons::check(), rgb(theme::ACCENT).into()),
+            Self::small_icon_button(
+                s,
+                "rename-save",
+                icons::check(),
+                rgb(theme::accent()).into(),
+            ),
             "Rename",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.submit_sheet_form(window, cx);
         }));
         let cancel = with_tooltip(
-            Self::small_icon_button(s, "rename-cancel", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "rename-cancel", icons::x(), tone(theme::fg(), 0.6)),
             "Cancel",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -11254,9 +11357,9 @@ impl RinView {
             .my(s.px(1.))
             .p(s.px(4.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::BG_EDITOR))
+            .bg(rgb(theme::bg_editor()))
             .border_1()
-            .border_color(rgb(theme::LINE_FOCUS))
+            .border_color(rgb(theme::line_focus()))
             .child(
                 div()
                     .flex()
@@ -11271,7 +11374,7 @@ impl RinView {
             column = column.child(
                 div()
                     .text_size(s.px(10.5))
-                    .text_color(tone(theme::RED, 0.95))
+                    .text_color(tone(theme::red(), 0.95))
                     .child(error.to_string()),
             );
         }
@@ -11288,7 +11391,7 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let close = with_tooltip(
-            Self::small_icon_button(s, "sheet-left-close", icons::x(), tone(theme::FG, 0.6)),
+            Self::small_icon_button(s, "sheet-left-close", icons::x(), tone(theme::fg(), 0.6)),
             "Close",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -11304,14 +11407,14 @@ impl RinView {
             .pl(s.px(10.))
             .pr(s.px(6.))
             .border_b_1()
-            .border_color(rgb(theme::LINE))
-            .child(icon.size(s.px(15.)).text_color(tone(theme::FG, 0.6)))
+            .border_color(rgb(theme::line()))
+            .child(icon.size(s.px(15.)).text_color(tone(theme::fg(), 0.6)))
             .child(
                 div()
                     .flex_1()
                     .text_size(s.px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::FG_STRONG))
+                    .text_color(rgb(theme::fg_strong()))
                     .child(title),
             )
             .child(close);
@@ -11326,9 +11429,9 @@ impl RinView {
             .max_w(relative(0.74))
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_CHROME))
+            .bg(rgb(theme::bg_chrome()))
             .border_1()
-            .border_color(rgb(theme::LINE_STRONG))
+            .border_color(rgb(theme::line_strong()))
             .shadow_2xl();
         let frame = frame.child(head).child(
             div()
@@ -11373,8 +11476,8 @@ impl RinView {
             .flex_none()
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-            .active(|style| style.bg(rgb(theme::BG_ACTIVE)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
             .child(icon.size(s.px(12.)).text_color(color))
     }
 }
@@ -11393,14 +11496,14 @@ impl Render for RinView {
                 this.attach_paths(paths.paths(), cx);
             }))
             .drag_over::<ExternalPaths>(|style, _drag, _window, _cx| {
-                style.bg(tone(theme::ACCENT, 0.04))
+                style.bg(tone(theme::accent(), 0.04))
             })
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BG_EDITOR))
-            .text_color(rgb(theme::FG))
+            .bg(rgb(theme::bg_editor()))
+            .text_color(rgb(theme::fg()))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
             .child(self.render_top_bar(window, cx))
@@ -11423,13 +11526,13 @@ impl Render for RinView {
                             this.on_add_project(&drag.path, cx);
                         }))
                         .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
-                            style.bg(tone(theme::ACCENT, 0.04))
+                            style.bg(tone(theme::accent(), 0.04))
                         })
                         .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
                             this.on_add_mcp(&drag.name, cx);
                         }))
                         .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
-                            style.bg(tone(theme::ACCENT, 0.04))
+                            style.bg(tone(theme::accent(), 0.04))
                         })
                         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                             this.close_overlay(window, cx);
@@ -11536,13 +11639,13 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
     let selected = context.is_selected();
     let (fg, bg): (Hsla, Hsla) = if keep {
         (
-            rgb(theme::AMBER).into(),
-            tone(theme::AMBER, if selected { 0.22 } else { 0.1 }),
+            rgb(theme::amber()).into(),
+            tone(theme::amber(), if selected { 0.22 } else { 0.1 }),
         )
     } else {
         (
-            rgb(theme::ACCENT).into(),
-            tone(theme::ACCENT, if selected { 0.3 } else { 0.13 }),
+            rgb(theme::accent()).into(),
+            tone(theme::accent(), if selected { 0.3 } else { 0.13 }),
         )
     };
     let chip = div()
@@ -11559,7 +11662,7 @@ fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
         .text_size(s.px(10.5))
         .text_color(fg)
         .when(keep, |chip| {
-            chip.border_1().border_color(tone(theme::AMBER, 0.35))
+            chip.border_1().border_color(tone(theme::amber(), 0.35))
         })
         .child(context.token().label().clone());
     chip.into_any_element()
@@ -11632,7 +11735,7 @@ fn span_highlight(span: &AnsiSpan, base: Hsla) -> Option<HighlightStyle> {
     let color = span.foreground.map(|color| theme::ansi_color(color, base));
     let background_color = span
         .background
-        .map(|color| theme::ansi_color(color, rgb(theme::CODE_BLOCK_BG).into()));
+        .map(|color| theme::ansi_color(color, rgb(theme::code_block_bg()).into()));
     let font_weight = span
         .attributes
         .contains(AnsiAttributes::BOLD)
@@ -12002,11 +12105,11 @@ fn zoom_after(zoom: f32, lines: f32) -> f32 {
 
 fn permission_icon(permission: Permission) -> (fn() -> Svg, Hsla) {
     match permission {
-        Permission::Chat => (icons::chat_circle as fn() -> Svg, tone(theme::FG, 0.6)),
-        Permission::ReadOnly => (icons::eye, tone(theme::FG, 0.6)),
-        Permission::AskAll => (icons::hand_palm, rgb(theme::AMBER).into()),
-        Permission::AskTerminal => (icons::terminal_window, rgb(theme::AMBER).into()),
-        Permission::Allow => (icons::lightning, tone(theme::FG, 0.6)),
+        Permission::Chat => (icons::chat_circle as fn() -> Svg, tone(theme::fg(), 0.6)),
+        Permission::ReadOnly => (icons::eye, tone(theme::fg(), 0.6)),
+        Permission::AskAll => (icons::hand_palm, rgb(theme::amber()).into()),
+        Permission::AskTerminal => (icons::terminal_window, rgb(theme::amber()).into()),
+        Permission::Allow => (icons::lightning, tone(theme::fg(), 0.6)),
     }
 }
 
@@ -12079,9 +12182,9 @@ fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
 
 fn mcp_status_color(status: McpStatus) -> Hsla {
     match status {
-        McpStatus::Connected => rgb(theme::GREEN).into(),
-        McpStatus::Starting => rgb(theme::AMBER).into(),
-        McpStatus::Stopped => rgb(theme::RED).into(),
+        McpStatus::Connected => rgb(theme::green()).into(),
+        McpStatus::Starting => rgb(theme::amber()).into(),
+        McpStatus::Stopped => rgb(theme::red()).into(),
     }
 }
 
@@ -12098,14 +12201,14 @@ fn mcp_status_icon(s: Scale, icon: Svg, status: McpStatus) -> Div {
         .relative()
         .flex_none()
         .size(s.px(12.))
-        .child(icon.size(s.px(12.)).text_color(tone(theme::FG, 0.55)))
+        .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
         .child(
             mcp_status_dot(s, status)
                 .absolute()
                 .bottom(px(-1.))
                 .right(px(-1.))
                 .border_1()
-                .border_color(rgb(theme::BG_CHROME)),
+                .border_color(rgb(theme::bg_chrome())),
         )
 }
 
@@ -12126,11 +12229,11 @@ struct IndexTree {
 
 fn index_state_label(state: ProjectIndexState) -> (&'static str, Hsla) {
     match state {
-        ProjectIndexState::Missing => ("Not built", rgb(theme::FG_FAINT).into()),
-        ProjectIndexState::Building => ("Indexing", rgb(theme::AMBER).into()),
-        ProjectIndexState::Ready => ("Ready", rgb(theme::GREEN).into()),
-        ProjectIndexState::Partial => ("Partial", rgb(theme::AMBER).into()),
-        ProjectIndexState::Remote => ("Remote", rgb(theme::FG_FAINT).into()),
+        ProjectIndexState::Missing => ("Not built", rgb(theme::fg_faint()).into()),
+        ProjectIndexState::Building => ("Indexing", rgb(theme::amber()).into()),
+        ProjectIndexState::Ready => ("Ready", rgb(theme::green()).into()),
+        ProjectIndexState::Partial => ("Partial", rgb(theme::amber()).into()),
+        ProjectIndexState::Remote => ("Remote", rgb(theme::fg_faint()).into()),
     }
 }
 
@@ -12218,9 +12321,9 @@ fn index_tree_row(
 ) -> AnyElement {
     let depth = f32::from(u16::try_from(depth).unwrap_or(u16::MAX));
     let color: Hsla = if directory {
-        rgb(theme::FG_DIM).into()
+        rgb(theme::fg_dim()).into()
     } else {
-        tone(theme::FG, 0.62)
+        tone(theme::fg(), 0.62)
     };
     div()
         .flex()
@@ -12232,7 +12335,7 @@ fn index_tree_row(
         .pr(s.px(4.))
         .child(
             icon.size(s.px(10.))
-                .text_color(tone(theme::FG, if directory { 0.5 } else { 0.35 })),
+                .text_color(tone(theme::fg(), if directory { 0.5 } else { 0.35 })),
         )
         .child(
             div()
@@ -12608,7 +12711,7 @@ mod tests {
 
     #[test]
     fn splits_ansi_output_into_highlighted_lines() {
-        let base = rgb(theme::CODE_BLOCK_FG).into();
+        let base = rgb(theme::code_block_fg()).into();
         let lines = ansi_highlight_lines("\x1b[31mred\x1b[0m\nplain", base);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].0, "red");

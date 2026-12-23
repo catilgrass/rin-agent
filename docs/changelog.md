@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Add a light, dark and follow-system theme toggle saved in the config directory
+
 ### Changed
 
 - Move the context usage ring from the title bar to the Assistant row
