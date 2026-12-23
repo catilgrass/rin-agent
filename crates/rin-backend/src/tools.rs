@@ -21,7 +21,8 @@ use alacritty_terminal::vte::ansi::{Color, Processor};
 use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
 use rin_core::tooling::{Shell, shell};
 use rin_core::{
-    DeltaKind, FileStamp, InputLock, McpBinding, Permission, home_dir, is_ssh_directory, mcp,
+    DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, home_dir, is_ssh_directory,
+    mcp,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -86,6 +87,7 @@ pub trait Emitter {
         summary: &str,
         output: &str,
         file: Option<&FileStamp>,
+        timing: Option<Timing>,
     ) -> Result<(), String>;
     /// Replaces the live output of a running tool with a rendered snapshot.
     fn tool_output(&mut self, text: &str) -> Result<(), String>;
@@ -1812,6 +1814,7 @@ mod tests {
             _summary: &str,
             _output: &str,
             _file: Option<&rin_core::FileStamp>,
+            _timing: Option<rin_core::Timing>,
         ) -> Result<(), String> {
             Ok(())
         }

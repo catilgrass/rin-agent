@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rin_core::{
     DeltaKind, FileStamp, FinishReason, Hello, IndexReport, IndexStatusRequest, Message,
-    PROTOCOL_VERSION, ToolResultEvent, read_message, write_message,
+    PROTOCOL_VERSION, Timing, ToolResultEvent, read_message, write_message,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -35,6 +35,8 @@ pub enum BackendEvent {
         output: String,
         /// File fingerprint after a file tool handled a file.
         file: Option<FileStamp>,
+        /// Timing recorded for a terminal command result.
+        timing: Option<Timing>,
     },
     /// Rendered output snapshot from a running tool.
     ToolOutput { stream_id: u32, text: String },
@@ -76,6 +78,7 @@ impl BackendEvent {
             summary: result.summary,
             output: result.output,
             file: result.file,
+            timing: result.timing,
         }
     }
 

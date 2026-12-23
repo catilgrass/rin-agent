@@ -40,14 +40,14 @@ use rin_core::{
     DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, IndexReport,
     InputLock, McpConfig, McpRef, McpStatus, Message, Permission, ProjectIndexReport,
     ProjectIndexState, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop,
-    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
-    add_pinned_directory, archive_session, attach_file, attach_image_bytes, build_chat_messages,
-    build_opening, build_project_opening, create_config, delete_config, delete_session,
-    fork_session_path, home_dir, internal_mcps, is_ssh_directory, list_sessions, list_skills,
-    load_pinned_directories, mcp, move_session, new_session_draft_path, new_session_path,
-    parse_ansi, rename_session, save_pinned_directories, save_ui_state, session_relative_path,
-    sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup, take_lead, tool_result_body,
-    update_config, write_message,
+    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, Timing, UiState, WindowStyle, ZOOM_MAX,
+    ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
+    build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
+    delete_session, fork_session_path, format_since_ms, home_dir, internal_mcps, is_ssh_directory,
+    list_sessions, list_skills, load_pinned_directories, mcp, move_session, new_session_draft_path,
+    new_session_path, now_ms, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
+    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
+    take_lead, tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -579,7 +579,9 @@ impl SessionTask {
         body: impl Into<String>,
     ) -> usize {
         let index = self.session.elements.len();
-        self.session.elements.push(Element::new(kind, round, body));
+        let mut element = Element::new(kind, round, body);
+        stamp_element_timing(&self.session.elements, &mut element);
+        self.session.elements.push(element);
         index
     }
 
@@ -715,6 +717,7 @@ impl SessionTask {
         summary: &str,
         output: &str,
         file: Option<FileStamp>,
+        timing: Option<Timing>,
     ) -> bool {
         if !self.live_matches(stream_id) {
             return false;
@@ -735,12 +738,21 @@ impl SessionTask {
             {
                 element.file = Some(stamp);
             }
+            if let Some(timing) = timing
+                && let Some(element) = self.session.elements.get_mut(result.index)
+            {
+                element.timing = Some(timing);
+            }
         } else {
             let round = self.next_round();
             let mut element = Element::new(ElementKind::ToolResult, round, body);
             if let Some(stamp) = file {
                 element.file = Some(stamp);
             }
+            if let Some(timing) = timing {
+                element.timing = Some(timing);
+            }
+            stamp_element_timing(&self.session.elements, &mut element);
             self.session.elements.push(element);
         }
         true
@@ -1020,6 +1032,7 @@ struct LiveToolResult<'a> {
     summary: &'a str,
     output: &'a str,
     file: Option<&'a FileStamp>,
+    timing: Option<Timing>,
 }
 
 /// Permission modes listed in the permission popover, in display order.
@@ -3988,6 +4001,36 @@ impl RinView {
         }
     }
 
+    fn submit_pending_answer(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        let Some(answer) = self.answer_text(cx) else {
+            return;
+        };
+        self.commit_edit(cx);
+        self.clear_error();
+        self.retry = None;
+        let round = self
+            .pending_question
+            .as_ref()
+            .and_then(|pending| self.session.elements.get(pending.element))
+            .and_then(|element| element.round)
+            .unwrap_or_else(|| self.session.next_round());
+        let timing = self.next_user_timing();
+        let answer_body = answer;
+        let answer_message = timing.append_to(&answer_body, "last element");
+        let mut messages = build_chat_messages(&self.session);
+        messages.push(ChatMessage::user(&answer_message, &[]));
+        let queue = self.input.read(cx).value().to_string();
+        if self.send_chat(messages, round, queue, window, cx) {
+            self.append_context_element_with(
+                Element::new(ElementKind::Answer, Some(round), answer_body).with_timing(timing),
+            );
+            self.pending_question = None;
+            self.selected_options.clear();
+            self.save_current_session(cx);
+            self.maybe_start_title_stream(window, cx);
+        }
+    }
+
     fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.compact_stream.is_some() {
             self.cancel_compact_stream();
@@ -4006,28 +4049,7 @@ impl RinView {
             return;
         }
         if self.pending_question.is_some() {
-            let Some(answer) = self.answer_text(cx) else {
-                return;
-            };
-            self.commit_edit(cx);
-            self.clear_error();
-            self.retry = None;
-            let round = self
-                .pending_question
-                .as_ref()
-                .and_then(|pending| self.session.elements.get(pending.element))
-                .and_then(|element| element.round)
-                .unwrap_or_else(|| self.session.next_round());
-            let mut messages = build_chat_messages(&self.session);
-            messages.push(ChatMessage::user(&answer, &[]));
-            let queue = self.input.read(cx).value().to_string();
-            if self.send_chat(messages, round, queue, window, cx) {
-                self.append_context_element(ElementKind::Answer, Some(round), answer);
-                self.pending_question = None;
-                self.selected_options.clear();
-                self.save_current_session(cx);
-                self.maybe_start_title_stream(window, cx);
-            }
+            self.submit_pending_answer(window, cx);
             return;
         }
         let queue = self.input.read(cx).value().to_string();
@@ -4053,13 +4075,16 @@ impl RinView {
                 self.retry = None;
                 let round = self.session.next_round();
                 let attachments = self.pending_attachments.clone();
+                let timing = self.next_user_timing();
+                let attachment_message = timing.append_to("", "last element");
                 let mut messages = build_chat_messages(&self.session);
-                messages.push(ChatMessage::user("", &attachments));
+                messages.push(ChatMessage::user(&attachment_message, &attachments));
                 if self.send_chat(messages, round, queue, window, cx) {
                     self.pending_attachments.clear();
                     self.append_context_element_with(
                         Element::new(ElementKind::User, Some(round), String::new())
-                            .with_attachments(attachments),
+                            .with_attachments(attachments)
+                            .with_timing(timing),
                     );
                     self.save_current_session(cx);
                     self.maybe_start_title_stream(window, cx);
@@ -4075,13 +4100,17 @@ impl RinView {
         }
         let round = self.session.next_round();
         let attachments = self.pending_attachments.clone();
+        let timing = self.next_user_timing();
+        let user_body = segment.text;
+        let user_message = timing.append_to(&user_body, "last element");
         let mut messages = build_chat_messages(&self.session);
-        messages.push(ChatMessage::user(&segment.text, &attachments));
+        messages.push(ChatMessage::user(&user_message, &attachments));
         if self.send_chat(messages, round, rest.clone(), window, cx) {
             self.pending_attachments.clear();
             self.append_context_element_with(
-                Element::new(ElementKind::User, Some(round), segment.text)
-                    .with_attachments(attachments),
+                Element::new(ElementKind::User, Some(round), user_body)
+                    .with_attachments(attachments)
+                    .with_timing(timing),
             );
             self.replace_queue_input(&rest, window, cx);
             self.save_current_session(cx);
@@ -4155,14 +4184,18 @@ impl RinView {
         }
         let attachments = self.pending_attachments.clone();
         self.retry = None;
+        let timing = self.next_user_timing();
+        let user_message = timing.append_to(message, "last element");
         let mut messages = build_chat_messages(&self.session);
         messages.push(ChatMessage::system(&body));
-        messages.push(ChatMessage::user(message, &attachments));
+        messages.push(ChatMessage::user(&user_message, &attachments));
         if self.send_chat(messages, round, rest.to_string(), window, cx) {
             self.pending_attachments.clear();
             self.append_context_element(ElementKind::Skills, Some(round), body);
             self.append_context_element_with(
-                Element::new(ElementKind::User, Some(round), message).with_attachments(attachments),
+                Element::new(ElementKind::User, Some(round), message)
+                    .with_attachments(attachments)
+                    .with_timing(timing),
             );
             self.replace_queue_input(rest, window, cx);
             self.save_current_session(cx);
@@ -4200,6 +4233,7 @@ impl RinView {
             queue,
             files: self.session.file_stamps(),
             mcps: self.session.mcp_servers(),
+            last_command_ms: last_terminal_command_ms(&self.session),
         });
         if let Err(error) = write_message(&mut stream, &request) {
             self.show_error(format!("Cannot send the chat request: {error}"), cx);
@@ -4411,6 +4445,7 @@ impl RinView {
                 summary,
                 output,
                 file,
+                timing,
             } => self.on_live_tool_result(
                 stream_id,
                 &LiveToolResult {
@@ -4418,6 +4453,7 @@ impl RinView {
                     summary: &summary,
                     output: &output,
                     file: file.as_ref(),
+                    timing,
                 },
                 cx,
             ),
@@ -4511,7 +4547,8 @@ impl RinView {
                     summary,
                     output,
                     file,
-                } => task.on_tool_result(stream_id, &summary, &output, file),
+                    timing,
+                } => task.on_tool_result(stream_id, &summary, &output, file, timing),
                 BackendEvent::Queue { stream_id, content } => task.on_queue(stream_id, content),
                 BackendEvent::Confirm {
                     stream_id,
@@ -4989,6 +5026,11 @@ impl RinView {
             {
                 element.file = Some(stamp.clone());
             }
+            if let Some(timing) = live_result.timing
+                && let Some(element) = self.session.elements.get_mut(result.index)
+            {
+                element.timing = Some(timing);
+            }
             self.finish_live_update(cx);
             return;
         }
@@ -4996,6 +5038,9 @@ impl RinView {
         let mut element = Element::new(ElementKind::ToolResult, round, body);
         if let Some(stamp) = live_result.file {
             element.file = Some(stamp.clone());
+        }
+        if let Some(timing) = live_result.timing {
+            element.timing = Some(timing);
         }
         let index = self.append_context_element_with(element);
         if !live_result.ok {
@@ -6029,10 +6074,23 @@ impl RinView {
         self.append_context_element_with(Element::new(kind, round, body))
     }
 
-    fn append_context_element_with(&mut self, element: Element) -> usize {
+    fn append_context_element_with(&mut self, mut element: Element) -> usize {
+        stamp_element_timing(&self.session.elements, &mut element);
         let index = self.session.elements.len();
         self.insert_context_element(index, element);
         index
+    }
+
+    fn next_user_timing(&self) -> Timing {
+        let at_ms = now_ms();
+        let since_ms = self
+            .session
+            .elements
+            .iter()
+            .rev()
+            .find_map(|element| element.timing)
+            .map(|timing| at_ms.saturating_sub(timing.at_ms));
+        Timing::at(at_ms, since_ms)
     }
 
     fn remove_context_element(&mut self, index: usize) -> Option<Element> {
@@ -7022,6 +7080,7 @@ impl RinView {
                 index,
                 Self::element_label(element.kind),
                 fold,
+                element.timing.and_then(|timing| timing.since_ms),
                 ("pinned-fold-head", index),
                 cx,
             )
@@ -7174,7 +7233,15 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
-        let title = Self::fold_title(s, index, label, fold, ("fold-head", index), cx);
+        let title = Self::fold_title(
+            s,
+            index,
+            label,
+            fold,
+            element.timing.and_then(|timing| timing.since_ms),
+            ("fold-head", index),
+            cx,
+        );
         let mut container = div().flex().flex_col().w_full().child(title);
         match fold {
             FoldState::Collapsed => {}
@@ -7217,6 +7284,7 @@ impl RinView {
         index: usize,
         label: &'static str,
         fold: FoldState,
+        since_ms: Option<u64>,
         id: impl Into<ElementId>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
@@ -7225,6 +7293,7 @@ impl RinView {
         } else {
             icons::caret_down()
         };
+        let mono = theme::mono(cx);
         div()
             .id(id)
             .flex()
@@ -7244,6 +7313,20 @@ impl RinView {
                     .text_color(tone(theme::fg(), 0.6))
                     .child(label),
             )
+            .when_some(since_ms, |row, since_ms| {
+                row.child(div().flex_1())
+                    .child(Self::timing_label(s, &mono, since_ms))
+            })
+            .into_any_element()
+    }
+
+    fn timing_label(s: Scale, mono: &SharedString, since_ms: u64) -> AnyElement {
+        div()
+            .flex_none()
+            .font_family(mono.clone())
+            .text_size(s.px(10.5))
+            .text_color(tone(theme::fg(), 0.5))
+            .child(format_since_ms(since_ms))
             .into_any_element()
     }
 
@@ -9090,6 +9173,7 @@ impl RinView {
             .as_ref()
             .and_then(|live| live.streamed_result.as_ref())
             .filter(|result| result.index == index);
+        let since_ms = element.timing.and_then(|timing| timing.since_ms);
         div()
             .id(id)
             .flex()
@@ -9106,38 +9190,44 @@ impl RinView {
             .child(primary)
             .when(!detail.is_empty(), |row| {
                 let detail = if is_call {
-                    text(detail, theme::fg_dim()).flex_1().min_w_0().truncate()
+                    text(detail, theme::fg_dim())
+                        .flex_shrink_1()
+                        .min_w_0()
+                        .truncate()
                 } else {
                     text(detail, theme::fg_faint()).flex_none()
                 };
                 row.child(detail)
             })
+            .child(div().flex_1())
+            .when_some(since_ms, |row, since_ms| {
+                row.child(Self::timing_label(s, mono, since_ms))
+            })
             .when_some(terminal_live, |row, result| {
-                row.child(div().flex_1())
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(s.px(11.))
-                            .text_color(tone(theme::fg(), 0.55))
-                            .child(format_elapsed(result.started.elapsed())),
+                row.child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(s.px(11.))
+                        .text_color(tone(theme::fg(), 0.55))
+                        .child(format_elapsed(result.started.elapsed())),
+                )
+                .child(
+                    with_tooltip(
+                        Self::small_icon_button(
+                            s,
+                            view_id("terminal-stop", index, 0),
+                            icons::stop_fill(),
+                            rgb(theme::red()).into(),
+                        ),
+                        "Pause the terminal task",
                     )
-                    .child(
-                        with_tooltip(
-                            Self::small_icon_button(
-                                s,
-                                view_id("terminal-stop", index, 0),
-                                icons::stop_fill(),
-                                rgb(theme::red()).into(),
-                            ),
-                            "Pause the terminal task",
-                        )
-                        .on_click(cx.listener(
-                            |this, _event: &ClickEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.stop_stream(cx);
-                            },
-                        )),
-                    )
+                    .on_click(cx.listener(
+                        |this, _event: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.stop_stream(cx);
+                        },
+                    )),
+                )
             })
             .into_any_element()
     }
@@ -12200,6 +12290,39 @@ struct WindowMetrics {
     maximized: bool,
 }
 
+fn stamp_element_timing(elements: &[Element], element: &mut Element) {
+    if element.timing.is_some() {
+        return;
+    }
+    let at_ms = now_ms();
+    let since_ms = if matches!(element.kind, ElementKind::User | ElementKind::Answer) {
+        elements
+            .iter()
+            .rev()
+            .find_map(|element| element.timing)
+            .map(|timing| at_ms.saturating_sub(timing.at_ms))
+    } else {
+        None
+    };
+    element.timing = Some(Timing::at(at_ms, since_ms));
+}
+
+fn last_terminal_command_ms(session: &Session) -> Option<u64> {
+    session
+        .elements
+        .iter()
+        .rev()
+        .filter(|element| element.kind == ElementKind::ToolResult)
+        .find(|element| {
+            element
+                .body
+                .lines()
+                .next()
+                .is_some_and(|line| line.split_whitespace().next() == Some("terminal"))
+        })
+        .and_then(|element| element.timing.map(|timing| timing.at_ms))
+}
+
 fn initial_window_state(
     ui_state: &UiState,
     metrics: &WindowMetrics,
@@ -12863,7 +12986,7 @@ mod tests {
         assert!(task.session.elements.iter().any(|element| {
             element.kind == ElementKind::ToolResult && element.body.contains("ok")
         }));
-        assert!(task.on_tool_result(7, "terminal, done", "ok", None));
+        assert!(task.on_tool_result(7, "terminal, done", "ok", None, None));
         assert!(
             task.live
                 .as_ref()

@@ -19,6 +19,7 @@ pub mod protocol;
 pub mod queue;
 pub mod request;
 pub mod sessions;
+pub mod timing;
 pub mod tooling;
 pub mod ui_state;
 pub mod window;
@@ -70,6 +71,7 @@ pub use sessions::{
     fork_session_path, list_sessions, move_session, new_session_draft_path, new_session_path,
     rename_session, session_relative_path,
 };
+pub use timing::{Timing, format_elapsed_ms, format_local, format_since_ms, format_utc, now_ms};
 pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
     TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, UI_STATE_FILE, UiState,

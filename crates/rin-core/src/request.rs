@@ -222,9 +222,13 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
             ElementKind::User | ElementKind::Answer => {
                 flush_reasoning(&mut messages, &mut reasoning);
                 open_assistant = None;
-                let text = element.body.trim();
+                let raw = element.body.trim();
+                let text = element.timing.map_or_else(
+                    || raw.to_string(),
+                    |timing| timing.append_to(raw, "last element"),
+                );
                 if !text.is_empty() || !element.attachments.is_empty() {
-                    messages.push(ChatMessage::user(text, &element.attachments));
+                    messages.push(ChatMessage::user(&text, &element.attachments));
                 }
             }
             ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
@@ -258,6 +262,15 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     messages
 }
 
+fn is_terminal_result(element: &Element) -> bool {
+    element.kind == ElementKind::ToolResult
+        && element.body.lines().next().is_some_and(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|word| word.trim_end_matches(',') == "terminal")
+        })
+}
+
 fn emit_tool_group(
     elements: &[Element],
     messages: &mut Vec<ChatMessage>,
@@ -284,7 +297,12 @@ fn emit_tool_group(
                 results.push(None);
             }
             ElementKind::ToolResult => {
-                let content = truncate_tool_result(&strip_ansi(element.body.trim()));
+                let mut content = truncate_tool_result(&strip_ansi(element.body.trim()));
+                if is_terminal_result(element)
+                    && let Some(timing) = element.timing
+                {
+                    content = timing.append_to(&content, "last command");
+                }
                 if let Some(slot) = results.iter_mut().find(|result| result.is_none()) {
                     *slot = Some(content);
                 }

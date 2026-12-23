@@ -5,13 +5,13 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
-    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp,
-    canonical_tool_arguments, mcp, tool_result_body, visible_assistant_text,
+    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp, Timing,
+    canonical_tool_arguments, mcp, now_ms, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
 
@@ -221,6 +221,7 @@ pub fn run(
         })
         .collect();
     let mut files = file_map(&request.files);
+    let mut last_command_ms = request.last_command_ms;
     let mut ctx = ToolContext {
         projects: &request.projects,
         attachments: &attachments,
@@ -286,12 +287,10 @@ pub fn run(
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);
             }
-            let outcome = execute_call(call, &mut ctx, emitter, control)?;
-            let output = rin_core::ansi::strip_ansi(&outcome.output);
-            messages.push(ProviderMessage::tool(
-                &call.id,
-                &tool_result_body(&outcome.summary, &output),
-            ));
+            let (outcome, timing) =
+                execute_call(call, &mut ctx, emitter, control, &mut last_command_ms)?;
+            let content = provider_tool_content(&outcome, timing);
+            messages.push(ProviderMessage::tool(&call.id, &content));
             if control.is_cancelled() {
                 return Ok(RunOutcome::Stopped);
             }
@@ -484,40 +483,61 @@ fn execute_call(
     ctx: &mut ToolContext<'_>,
     emitter: &mut dyn Emitter,
     control: &StreamControl,
-) -> Result<tools::ToolOutcome, String> {
+    last_command_ms: &mut Option<u64>,
+) -> Result<(tools::ToolOutcome, Option<Timing>), String> {
+    let started = Instant::now();
     let parsed: Result<Value, String> = serde_json::from_str(&call.arguments)
         .map_err(|error| format!("invalid tool arguments: {error}"));
-    match parsed {
+    let outcome = match parsed {
         Ok(args) => {
             let summary = tools::call_summary(&call.name, &args);
             emitter.tool_call(&call.name, &summary, &call.arguments)?;
-            let outcome = tools::execute(&call.name, &args, ctx, emitter, control)?;
-            emitter.tool_result(
-                &call.name,
-                outcome.ok,
-                &outcome.summary,
-                &outcome.output,
-                outcome.file.as_ref(),
-            )?;
-            Ok(outcome)
+            tools::execute(&call.name, &args, ctx, emitter, control)?
         }
         Err(error) => {
             emitter.tool_call(&call.name, "", &call.arguments)?;
-            emitter.tool_result(
-                &call.name,
-                false,
-                &format!("{}, FAILED", call.name),
-                &error,
-                None,
-            )?;
-            Ok(tools::ToolOutcome {
+            tools::ToolOutcome {
                 ok: false,
                 summary: format!("{}, FAILED", call.name),
                 output: error,
                 file: None,
-            })
+            }
         }
+    };
+    let timing = terminal_timing(call, started.elapsed(), last_command_ms);
+    emitter.tool_result(
+        &call.name,
+        outcome.ok,
+        &outcome.summary,
+        &outcome.output,
+        outcome.file.as_ref(),
+        timing,
+    )?;
+    Ok((outcome, timing))
+}
+
+fn provider_tool_content(outcome: &tools::ToolOutcome, timing: Option<Timing>) -> String {
+    let output = rin_core::ansi::strip_ansi(&outcome.output);
+    let body = tool_result_body(&outcome.summary, &output);
+    match timing {
+        Some(timing) => timing.append_to(&body, "last command"),
+        None => body,
     }
+}
+
+fn terminal_timing(
+    call: &ProviderToolCall,
+    took: Duration,
+    last_command_ms: &mut Option<u64>,
+) -> Option<Timing> {
+    if call.name != "terminal" {
+        return None;
+    }
+    let at_ms = now_ms();
+    let since_ms = last_command_ms.map(|last| at_ms.saturating_sub(last));
+    let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    *last_command_ms = Some(at_ms);
+    Some(Timing::at(at_ms, since_ms).with_took(took_ms))
 }
 
 #[cfg(test)]

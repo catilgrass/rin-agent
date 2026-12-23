@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Add a light, dark and follow-system theme toggle saved in the config directory
+- Record wall-clock and elapsed timing on terminal command results and user messages
 
 ### Changed
 

@@ -24,6 +24,7 @@ alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev 
 arg-picker = "0.4"
 async-channel = "2"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 gpui = "0.3.0"
 notify = "6"

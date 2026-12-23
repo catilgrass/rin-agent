@@ -2,6 +2,7 @@
 
 use crate::attachments::Attachment;
 use crate::mcp::McpRef;
+use crate::timing::Timing;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +27,8 @@ const ATTACHMENT_PREFIX: &str = "<!-- rin-attachment ";
 const FILE_PREFIX: &str = "<!-- rin-file ";
 /// Prefix of an MCP usage server reference comment inside an element body.
 const MCP_PREFIX: &str = "<!-- rin-mcp ";
+/// Prefix of a per-element timing metadata comment inside an element body.
+const TIME_PREFIX: &str = "<!-- rin-time ";
 /// Most lines one metadata comment may span when a wrapper broke it.
 const MAX_COMMENT_LINES: usize = 8;
 
@@ -228,6 +231,9 @@ pub struct Element {
     /// MCP server this usage element documents, when it is an MCP usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRef>,
+    /// Wall-clock and elapsed timing recorded for this element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
 }
 
 impl Element {
@@ -241,7 +247,15 @@ impl Element {
             attachments: Vec::new(),
             file: None,
             mcp: None,
+            timing: None,
         }
+    }
+
+    /// Records the timing attached to this element.
+    #[must_use]
+    pub const fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = Some(timing);
+        self
     }
 
     /// Records the MCP server this usage element documents.
@@ -583,6 +597,11 @@ impl Session {
                 let meta = serde_json::to_string(mcp).expect("MCP reference serializes");
                 push_meta_comment(&mut out, MCP_PREFIX, &meta);
             }
+            if let Some(timing) = &element.timing {
+                // UNWRAP: Timing contains only integers and optional integers, which JSON serializes without error.
+                let meta = serde_json::to_string(timing).expect("timing serializes");
+                push_meta_comment(&mut out, TIME_PREFIX, &meta);
+            }
         }
         out
     }
@@ -644,6 +663,7 @@ fn flush_element(
     let mut attachments: Vec<Attachment> = Vec::new();
     let mut file: Option<FileStamp> = None;
     let mut mcp: Option<McpRef> = None;
+    let mut timing: Option<Timing> = None;
     loop {
         let mut end = body_end;
         while end > 0 && raw[end - 1].trim().is_empty() {
@@ -661,6 +681,7 @@ fn flush_element(
             TrailingComment::Attachment(attachment) => attachments.push(attachment),
             TrailingComment::File(stamp) => file = Some(stamp),
             TrailingComment::Mcp(reference) => mcp = Some(reference),
+            TrailingComment::Timing(stamp) => timing = Some(stamp),
         }
         *repaired |= wrapped;
         body_end = start;
@@ -678,6 +699,7 @@ fn flush_element(
         .with_attachments(attachments);
     built.file = file;
     built.mcp = mcp;
+    built.timing = timing;
     elements.push(built);
 }
 
@@ -750,6 +772,7 @@ enum TrailingComment {
     Attachment(Attachment),
     File(FileStamp),
     Mcp(McpRef),
+    Timing(Timing),
 }
 
 /// Peels the metadata comment that closes at `end` off the trailing element
@@ -767,6 +790,8 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
             FILE_PREFIX
         } else if trimmed.starts_with(MCP_PREFIX) {
             MCP_PREFIX
+        } else if trimmed.starts_with(TIME_PREFIX) {
+            TIME_PREFIX
         } else {
             continue;
         };
@@ -779,8 +804,10 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
             TrailingComment::Attachment(parse_comment_json::<Attachment>(&inner)?)
         } else if prefix == FILE_PREFIX {
             TrailingComment::File(parse_comment_json::<FileStamp>(&inner)?)
-        } else {
+        } else if prefix == MCP_PREFIX {
             TrailingComment::Mcp(parse_comment_json::<McpRef>(&inner)?)
+        } else {
+            TrailingComment::Timing(parse_comment_json::<Timing>(&inner)?)
         };
         return Some((comment, start, wrapped));
     }
@@ -788,7 +815,7 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
 }
 
 /// Prefixes a metadata comment line can start with.
-const META_PREFIXES: [&str; 3] = [ATTACHMENT_PREFIX, FILE_PREFIX, MCP_PREFIX];
+const META_PREFIXES: [&str; 4] = [ATTACHMENT_PREFIX, FILE_PREFIX, MCP_PREFIX, TIME_PREFIX];
 
 fn starts_meta(text: &str) -> bool {
     META_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
@@ -882,6 +909,7 @@ mod tests {
         Permission, Session,
     };
     use crate::attachments::{Attachment, AttachmentKind};
+    use crate::timing::Timing;
     use std::collections::BTreeMap;
 
     #[test]
@@ -1313,6 +1341,23 @@ read
         assert_eq!(parsed, session);
         assert_eq!(parsed.mcp_servers(), vec!["demo".to_string()]);
         assert_eq!(parsed.elements[0].body, "tools");
+    }
+
+    #[test]
+    fn round_trips_element_timing_metadata() {
+        let timing = Timing::at(1_700_000_000_000, Some(12_000)).with_took(3_000);
+        let session = Session {
+            elements: vec![
+                Element::new(ElementKind::ToolResult, Some(1), "terminal ls, exit 0")
+                    .with_timing(timing),
+            ],
+            ..Session::default()
+        };
+        let rendered = session.render();
+        assert!(rendered.contains("<!-- rin-time {"));
+        let parsed = Session::parse(&rendered).expect("parses");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.elements[0].timing, Some(timing));
     }
 
     #[test]

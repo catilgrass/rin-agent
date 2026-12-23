@@ -10,8 +10,8 @@ use std::time::Duration;
 use rin_core::{
     ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done, FileStamp,
     FinishReason, FrameError, Message, PROTOCOL_VERSION, PreparingEvent, QuestionEvent, QueueEvent,
-    RoundEvent, ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome,
-    read_message, write_message,
+    RoundEvent, ServerError, Stop, Timing, ToolCallEvent, ToolOutputEvent, ToolResultEvent,
+    Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
@@ -314,6 +314,7 @@ impl Emitter for StreamSink {
         summary: &str,
         output: &str,
         file: Option<&FileStamp>,
+        timing: Option<Timing>,
     ) -> Result<(), String> {
         self.send(&Message::ToolResult(ToolResultEvent {
             stream_id: self.stream_id,
@@ -322,6 +323,7 @@ impl Emitter for StreamSink {
             summary: summary.to_string(),
             output: output.to_string(),
             file: file.cloned(),
+            timing,
         }))
     }
 

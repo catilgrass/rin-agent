@@ -3,13 +3,14 @@
 use crate::document::{FileStamp, InputLock, Permission};
 use crate::models::ReasoningEffort;
 use crate::request::ChatMessage;
+use crate::timing::Timing;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -149,6 +150,9 @@ pub struct ChatRequest {
     /// MCP server names documented by the session's MCP usage elements.
     #[serde(default)]
     pub mcps: Vec<String>,
+    /// Wall-clock milliseconds of the latest terminal command in the context.
+    #[serde(default)]
+    pub last_command_ms: Option<u64>,
 }
 
 /// Client request to cancel an active stream.
@@ -256,6 +260,9 @@ pub struct ToolResultEvent {
     /// File fingerprint after a file tool handled the file.
     #[serde(default)]
     pub file: Option<FileStamp>,
+    /// Wall-clock and elapsed timing of a terminal command result.
+    #[serde(default)]
+    pub timing: Option<Timing>,
 }
 
 /// Rendered output snapshot from a running tool.
@@ -736,12 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_every_message() {
-        round_trip(&Message::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            token: Some("secret".to_string()),
-        }));
-        round_trip(&Message::Welcome(Welcome { version: 1 }));
+    fn round_trips_chat_request() {
         round_trip(&Message::Chat(ChatRequest {
             stream_id: 7,
             messages: vec![ChatMessage {
@@ -761,7 +763,17 @@ mod tests {
             queue: "next".to_string(),
             files: Vec::new(),
             mcps: vec!["rin-mcp-manager".to_string()],
+            last_command_ms: None,
         }));
+    }
+
+    #[test]
+    fn round_trips_every_message() {
+        round_trip(&Message::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            token: Some("secret".to_string()),
+        }));
+        round_trip(&Message::Welcome(Welcome { version: 1 }));
         round_trip(&Message::Stop(Stop { stream_id: 7 }));
         for (kind, text) in [(DeltaKind::Text, "Hi"), (DeltaKind::Thinking, "Thinking")] {
             round_trip(&Message::Delta(Delta {
@@ -791,6 +803,7 @@ mod tests {
             summary: "read src/main.rs, 3 lines".to_string(),
             output: "1: fn main() {}".to_string(),
             file: None,
+            timing: None,
         }));
         round_trip(&Message::ToolOutput(ToolOutputEvent {
             stream_id: 7,
@@ -873,6 +886,7 @@ mod tests {
             queue: String::new(),
             files: Vec::new(),
             mcps: Vec::new(),
+            last_command_ms: Some(1_700_000_000_000),
         }));
     }
 
@@ -888,6 +902,7 @@ mod tests {
                 path: "D:\\rin\\src\\lib.rs".to_string(),
                 hash: "abc123".to_string(),
             }),
+            timing: None,
         }));
         round_trip(&Message::Chat(ChatRequest {
             stream_id: 9,
@@ -904,6 +919,7 @@ mod tests {
                 hash: "abc123".to_string(),
             }],
             mcps: Vec::new(),
+            last_command_ms: None,
         }));
     }
 
