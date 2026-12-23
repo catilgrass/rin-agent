@@ -1,6 +1,6 @@
 # Rin
 
-A simple, boring AI Agent.
+A simple, boring AI Agent — in a single file.
 
 The whole thing is a single binary — double-click and it runs. That's the kind of no-nonsense thing I like.
 
@@ -8,7 +8,7 @@ An entire session is just a `*.md` file — straightforward, edit it however you
 
 ## Features
 
-~~Aside from `MCP`, `Rin` has no way to extend itself~~ (planned, still in the works)
+Aside from `MCP`, `Rin` has no way to extend itself
 
 It only gives you read/write/exec, compaction, and asking questions — nothing else, because I don't need anything else.
 

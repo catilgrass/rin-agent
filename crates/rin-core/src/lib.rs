@@ -40,7 +40,11 @@ pub use document::{
     Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
-pub use mcp::{McpBinding, McpServer, McpTool};
+pub use mcp::{
+    InternalMcp, McpBinding, McpConfig, McpRef, McpServer, McpStatus, McpTool, McpTransport,
+    config_schema, create_config, delete_config, internal_mcps, load_configs, probe_status,
+    stop_server, update_config, validate_config,
+};
 pub use models::{
     BuiltInConfig, CustomModel, CustomProvider, ModelEntry, ModelProtocol, ModelSelection,
     ModelsConfig, ReasoningEffort, ResolvedModel, builtin_provider, builtin_providers,

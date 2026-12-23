@@ -346,7 +346,7 @@ fn find_executable(name: &str) -> Option<String> {
 mod tests {
     use super::{Shell, definitions, workspace_note, workspace_note_for};
     use crate::document::Permission;
-    use crate::mcp::{McpBinding, McpServer, McpTool};
+    use crate::mcp::{McpBinding, McpServer, McpTool, McpTransport};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -393,8 +393,10 @@ mod tests {
             name: "mcp__srv__ping".to_string(),
             server: McpServer {
                 name: "srv".to_string(),
-                url: "http://127.0.0.1:1/mcp".to_string(),
-                headers: BTreeMap::new(),
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:1/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                },
             },
             tool: McpTool {
                 name: "ping".to_string(),

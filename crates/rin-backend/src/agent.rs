@@ -11,7 +11,7 @@ use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
     Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp,
-    canonical_tool_arguments, home_dir, mcp, tool_result_body, visible_assistant_text,
+    canonical_tool_arguments, mcp, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
 
@@ -202,7 +202,7 @@ pub fn run(
         .iter()
         .map(|message| message.tool_calls.len())
         .sum::<usize>();
-    let bindings = mcp::bindings(&request.projects, home_dir().as_deref());
+    let bindings = mcp::bindings_for(&request.mcps);
     let specs = definitions(request.permission, &bindings);
     let mut queue = request.queue.clone();
     // Only file attachments enter the tool whitelist: image paths stay visual context and

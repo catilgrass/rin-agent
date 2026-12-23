@@ -1,4 +1,4 @@
-//! Opening context loading from a built-in prompt, global and project `AGENTS.md` files, skill indexes and MCP tools.
+//! Opening context loading from a built-in prompt, global and project `AGENTS.md` files and skill indexes.
 
 use std::fs;
 use std::io;
@@ -8,7 +8,6 @@ use serde::Deserialize;
 
 use crate::directories::is_ssh_directory;
 use crate::document::{Element, ElementKind};
-use crate::mcp;
 
 /// File name of a skill entry inside a skill folder.
 const SKILL_FILE: &str = "SKILL.md";
@@ -50,9 +49,9 @@ struct SkillFrontMatter {
 /// Builds opening system elements from the built-in prompt, global files and associated projects.
 ///
 /// Order follows the opening layout: the built-in prompt, global `AGENTS.md`,
-/// project `AGENTS.md` files, the global skill index, project skill indexes,
-/// then the tools of reachable MCP servers. SSH addresses are skipped. Missing
-/// or blank files and failed MCP connections produce no element.
+/// project `AGENTS.md` files, the global skill index and project skill indexes.
+/// SSH addresses are skipped. Missing or blank files produce no element. MCP
+/// usage elements are only added when their server is dragged into the session.
 ///
 /// # Errors
 ///
@@ -97,14 +96,6 @@ pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec
         {
             elements.push(Element::new(ElementKind::Skills, None, index));
         }
-    }
-    let bindings = mcp::bindings(projects, home);
-    if !bindings.is_empty() {
-        elements.push(Element::new(
-            ElementKind::Mcp,
-            None,
-            mcp::listing(&bindings),
-        ));
     }
     Ok(elements)
 }

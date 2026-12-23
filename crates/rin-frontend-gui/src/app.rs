@@ -36,14 +36,15 @@ use rin_core::models::{
 };
 use rin_core::{
     AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
-    DeltaKind, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Message,
-    Permission, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX,
-    TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory, attach_file,
-    attach_image_bytes, build_chat_messages, build_opening, build_project_opening, delete_session,
-    home_dir, is_ssh_directory, list_sessions, list_skills, load_pinned_directories, move_session,
+    DeltaKind, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, McpConfig,
+    McpRef, McpStatus, Message, Permission, ReindexRequest, Session, SessionFile, SessionNode,
+    Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN,
+    add_pinned_directory, attach_file, attach_image_bytes, build_chat_messages, build_opening,
+    build_project_opening, create_config, delete_config, delete_session, home_dir, internal_mcps,
+    is_ssh_directory, list_sessions, list_skills, load_pinned_directories, mcp, move_session,
     new_session_path, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
     session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
-    take_lead, tool_result_body, write_message,
+    take_lead, tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -86,6 +87,8 @@ const AUTO_RETRIES: u32 = 3;
 const RETRY_ADD: u32 = 3;
 /// Delay before an automatic retry starts.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How often the sidebar probes configured MCP servers for reachability.
+const MCP_STATUS_POLL: Duration = Duration::from_secs(2);
 /// Fixed rows after the context elements: tail, error, confirm, input and assistant settings.
 const CONTEXT_TRAILING_ITEMS: usize = 5;
 /// Item offsets of the fixed rows after the context elements.
@@ -347,6 +350,7 @@ enum DeleteTarget {
 enum SheetFormKind {
     NewSession,
     NewDirectory,
+    NewMcp,
     RenameSession,
 }
 
@@ -357,6 +361,20 @@ struct SheetForm {
     input: Entity<TextareaState>,
     error: Option<String>,
     _subscription: Subscription,
+}
+
+/// Inline MCP server config form in the sessions sheet.
+struct McpForm {
+    editing: Option<String>,
+    headers: BTreeMap<String, String>,
+    name: Entity<TextareaState>,
+    url: Entity<TextareaState>,
+    start: Entity<TextareaState>,
+    stop: Entity<TextareaState>,
+    process: Entity<TextareaState>,
+    cwd: Entity<TextareaState>,
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Header text and action for one sessions-sheet section.
@@ -566,6 +584,43 @@ struct SessionDrag {
     path: PathBuf,
 }
 
+/// Value dragged from an MCP server row onto the context.
+#[derive(Clone)]
+struct McpDrag {
+    name: String,
+}
+
+/// Floating chip shown while dragging an MCP server row.
+struct McpDragPreview {
+    name: String,
+}
+
+impl Render for McpDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .id("mcp-drag-preview")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .shadow_lg()
+            .text_size(px(11.))
+            .text_color(rgb(theme::FG_STRONG))
+            .child(
+                icons::hard_drives()
+                    .size(px(12.))
+                    .text_color(tone(theme::FG, 0.6)),
+            )
+            .child(self.name.clone())
+    }
+}
+
 /// Floating chip shown while dragging a session row.
 struct SessionDragPreview {
     name: String,
@@ -631,7 +686,7 @@ impl Scale {
 }
 
 fn usage_tail_for(session: &Session) -> sample::UsageTail {
-    let bindings = rin_core::mcp::bindings(&session.front.projects, home_dir().as_deref());
+    let bindings = mcp::bindings_for(&session.mcp_servers());
     sample::tail_usage(session.front.permission, &session.front.projects, &bindings)
 }
 
@@ -790,7 +845,10 @@ pub struct RinView {
     current_session: Option<PathBuf>,
     session_tree: Vec<SessionNode>,
     pinned_dirs: Vec<String>,
+    mcp_configs: Vec<McpConfig>,
+    mcp_status: HashMap<String, McpStatus>,
     sheet_form: Option<SheetForm>,
+    mcp_form: Option<McpForm>,
     delete_confirm: Option<DeleteTarget>,
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
@@ -930,6 +988,7 @@ impl RinView {
             this.on_window_bounds_changed(window);
         });
         let (pinned_dirs, pinned_error) = pinned_directories_or_error();
+        let mcp_configs = mcp::load_configs();
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
         let context_list = context_list_for(&startup.session);
@@ -938,6 +997,7 @@ impl RinView {
         // The first frame measures Markdown after the initial scroll request, so one follow-up
         // pass keeps the bottom pinned once the real content height is known.
         cx.on_next_frame(window, |this, _window, cx| {
+            Self::start_mcp_status_poll(cx);
             if this.stick {
                 this.context_list.scroll_to_end();
                 cx.notify();
@@ -948,7 +1008,10 @@ impl RinView {
             current_session: startup.path,
             session_tree: startup.tree,
             pinned_dirs,
+            mcp_configs,
+            mcp_status: HashMap::new(),
             sheet_form: None,
+            mcp_form: None,
             delete_confirm: None,
             multi_select: false,
             checked_sessions: BTreeSet::new(),
@@ -1214,6 +1277,62 @@ impl RinView {
     fn refresh_skills(&mut self) {
         self.slash.skills = load_skills(&self.session.front.projects);
         self.slash.selected = 0;
+    }
+
+    fn refresh_mcps(&mut self) {
+        self.mcp_configs = mcp::load_configs();
+        let names: BTreeSet<String> = self
+            .mcp_configs
+            .iter()
+            .map(|config| config.name.clone())
+            .collect();
+        self.mcp_status.retain(|name, _| names.contains(name));
+    }
+
+    fn start_mcp_status_poll(cx: &Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(configs) = this.update(cx, |view, _cx| view.mcp_configs.clone()) else {
+                    break;
+                };
+                let statuses = if configs.is_empty() {
+                    Vec::new()
+                } else {
+                    cx.background_executor()
+                        .spawn(async move {
+                            configs
+                                .into_iter()
+                                .map(|config| {
+                                    let status = mcp::probe_status(&config);
+                                    (config.name, status)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await
+                };
+                let updated = this.update(cx, |view, cx| {
+                    let statuses: Vec<(String, McpStatus)> = statuses
+                        .into_iter()
+                        .filter(|(name, _)| {
+                            view.mcp_configs.iter().any(|config| &config.name == name)
+                        })
+                        .collect();
+                    let same = view.mcp_status.len() == statuses.len()
+                        && statuses
+                            .iter()
+                            .all(|(name, status)| view.mcp_status.get(name) == Some(status));
+                    if !same {
+                        view.mcp_status = statuses.into_iter().collect();
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(MCP_STATUS_POLL).await;
+            }
+        })
+        .detach();
     }
 
     fn refresh_usage_tail(&self) {
@@ -2014,6 +2133,7 @@ impl RinView {
         self.effort_menu = MenuState::Closed;
         if self.overlay != Overlay::Sessions {
             self.sheet_form = None;
+            self.mcp_form = None;
             self.multi_select = false;
             self.checked_sessions.clear();
         }
@@ -2024,6 +2144,7 @@ impl RinView {
         }
         if self.overlay == Overlay::Sessions {
             self.refresh_sessions(cx);
+            self.refresh_mcps();
             self.focus.focus(window, cx);
         } else if self.overlay == Overlay::Models {
             self.focus.focus(window, cx);
@@ -2037,6 +2158,7 @@ impl RinView {
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
             self.sheet_form = None;
+            self.mcp_form = None;
             self.provider_form = None;
             self.provider_editor = None;
             self.provider_refresh = None;
@@ -2100,6 +2222,7 @@ impl RinView {
         if self.current_session.as_deref() == Some(path.as_path()) {
             self.overlay = Overlay::None;
             self.sheet_form = None;
+            self.mcp_form = None;
             cx.notify();
             return;
         }
@@ -2139,6 +2262,7 @@ impl RinView {
         self.pending_confirm = None;
         self.resume = false;
         self.sheet_form = None;
+        self.mcp_form = None;
         self.delete_confirm = None;
         self.multi_select = false;
         self.checked_sessions.clear();
@@ -2179,6 +2303,7 @@ impl RinView {
         }
         self.overlay = Overlay::None;
         self.sheet_form = None;
+        self.mcp_form = None;
         self.multi_select = false;
         self.checked_sessions.clear();
         cx.notify();
@@ -2266,6 +2391,15 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if kind == SheetFormKind::NewMcp {
+            if self.mcp_form.is_some() {
+                self.mcp_form = None;
+            } else {
+                self.open_mcp_form(None, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if self
             .sheet_form
             .as_ref()
@@ -2275,9 +2409,11 @@ impl RinView {
             cx.notify();
             return;
         }
+        self.mcp_form = None;
         let placeholder = match kind {
             SheetFormKind::NewSession => "Session name or folder/name (optional)",
             SheetFormKind::NewDirectory => "Absolute path or ssh:// address",
+            SheetFormKind::NewMcp => "",
             SheetFormKind::RenameSession => "Session path",
         };
         let input = cx.new(|cx| {
@@ -2330,8 +2466,283 @@ impl RinView {
         match kind {
             SheetFormKind::NewSession => self.create_named_session(&text, window, cx),
             SheetFormKind::NewDirectory => self.create_pinned_directory(&text, cx),
+            SheetFormKind::NewMcp => self.submit_mcp_form(cx),
             SheetFormKind::RenameSession => self.rename_session_to(&text, window, cx),
         }
+    }
+
+    fn mcp_input(
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        placeholder: &'static str,
+        value: &str,
+        max_lines: usize,
+    ) -> Entity<TextareaState> {
+        let value = value.to_string();
+        cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, max_lines)
+                .placeholder(placeholder)
+                .default_value(value)
+        })
+    }
+
+    fn open_mcp_form(
+        &mut self,
+        config: Option<McpConfig>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (editing, headers, name, url, start, stop, process, cwd) = match config {
+            Some(config) => {
+                let editing = Some(config.name.clone());
+                (
+                    editing,
+                    config.headers,
+                    config.name,
+                    config.url,
+                    config.start.unwrap_or_default(),
+                    config.stop.unwrap_or_default(),
+                    config.process.unwrap_or_default(),
+                    config.cwd,
+                )
+            }
+            None => (
+                None,
+                BTreeMap::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "project".to_string(),
+            ),
+        };
+        let name = Self::mcp_input(window, cx, "Name", &name, 1);
+        let url = Self::mcp_input(window, cx, "HTTP address", &url, 2);
+        let start = Self::mcp_input(window, cx, "Start command (optional)", &start, 2);
+        let stop = Self::mcp_input(window, cx, "Stop command (optional)", &stop, 2);
+        let process = Self::mcp_input(window, cx, "Process name (optional)", &process, 1);
+        let cwd = Self::mcp_input(
+            window,
+            cx,
+            "Working directory: project or absolute path",
+            &cwd,
+            2,
+        );
+        let mut subscriptions = Vec::new();
+        for input in [&name, &url, &start, &stop, &process, &cwd] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _input, event: &InputEvent, window, cx| {
+                    this.on_mcp_form_event(event, window, cx);
+                },
+            ));
+        }
+        name.update(cx, |state, cx| state.focus(window, cx));
+        self.sheet_form = None;
+        self.mcp_form = Some(McpForm {
+            editing,
+            headers,
+            name,
+            url,
+            start,
+            stop,
+            process,
+            cwd,
+            error: None,
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+
+    fn on_mcp_form_event(
+        &mut self,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => self.submit_mcp_form(cx),
+            InputEvent::Change => {
+                if let Some(form) = self.mcp_form.as_mut() {
+                    form.error = None;
+                }
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    fn set_mcp_form_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        if let Some(form) = self.mcp_form.as_mut() {
+            form.error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn submit_mcp_form(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(form) = self.mcp_form.as_ref() else {
+            return;
+        };
+        let text = |input: &Entity<TextareaState>| input.read(cx).value().trim().to_string();
+        let non_empty = |value: String| (!value.is_empty()).then_some(value);
+        let editing = form.editing.clone();
+        let headers = form.headers.clone();
+        let cwd = match text(&form.cwd) {
+            value if value.is_empty() => "project".to_string(),
+            value => value,
+        };
+        let config = McpConfig {
+            name: text(&form.name),
+            url: text(&form.url),
+            headers,
+            start: non_empty(text(&form.start)),
+            stop: non_empty(text(&form.stop)),
+            process: non_empty(text(&form.process)),
+            cwd,
+        };
+        if let Err(errors) = mcp::validate_config(&config) {
+            self.set_mcp_form_error(errors.join("; "), cx);
+            return;
+        }
+        let result = editing.map_or_else(
+            || create_config(&config),
+            |previous| update_config(&previous, &config),
+        );
+        if let Err(error) = result {
+            self.set_mcp_form_error(error, cx);
+            return;
+        }
+        self.refresh_mcps();
+        self.mcp_status.insert(config.name, McpStatus::Starting);
+        self.mcp_form = None;
+        cx.notify();
+    }
+
+    fn on_stop_mcp(name: &str, cx: &Context<'_, Self>) {
+        let name = name.to_string();
+        let task_name = name.clone();
+        let task = cx.background_spawn(async move { mcp::stop_server(&task_name) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let updated = this.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    view.mcp_status.insert(name, McpStatus::Stopped);
+                    cx.notify();
+                }
+                Err(error) => {
+                    view.show_error(format!("Cannot stop MCP server `{name}`: {error}"), cx);
+                }
+            });
+            if let Err(error) = updated {
+                eprintln!("rin: MCP stop update dropped: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn on_edit_mcp(&mut self, name: &str, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(config) = self
+            .mcp_configs
+            .iter()
+            .find(|config| config.name == name)
+            .cloned()
+        else {
+            self.show_error(format!("MCP server `{name}` does not exist"), cx);
+            return;
+        };
+        self.open_mcp_form(Some(config), window, cx);
+    }
+
+    fn on_delete_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        if let Err(error) = delete_config(name) {
+            self.show_error(error, cx);
+            return;
+        }
+        if self
+            .mcp_form
+            .as_ref()
+            .is_some_and(|form| form.editing.as_deref() == Some(name))
+        {
+            self.mcp_form = None;
+        }
+        self.refresh_mcps();
+        cx.notify();
+    }
+
+    fn on_add_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        let name = name.to_string();
+        if self.mcp_configs.iter().any(|config| config.name == name) {
+            self.mcp_status.insert(name.clone(), McpStatus::Starting);
+            cx.notify();
+        }
+        let projects = self.session.front.projects.clone();
+        let session_path = self.current_session.clone();
+        let task_name = name.clone();
+        let task = cx.background_spawn(async move { mcp::usage_for_server(&task_name, &projects) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update(cx, |view, cx| {
+                view.finish_add_mcp(&name, session_path.as_deref(), result, cx);
+            }) {
+                eprintln!("rin: MCP usage update dropped: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn finish_add_mcp(
+        &mut self,
+        name: &str,
+        session_path: Option<&Path>,
+        result: Result<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.current_session.as_deref() != session_path {
+            return;
+        }
+        let body = match result {
+            Ok(body) => body,
+            Err(error) => {
+                self.show_error(format!("Cannot add MCP usage for `{name}`: {error}"), cx);
+                return;
+            }
+        };
+        if self.mcp_configs.iter().any(|config| config.name == name) {
+            self.mcp_status
+                .insert(name.to_string(), McpStatus::Connected);
+        }
+        self.commit_edit(cx);
+        let element = Element::new(ElementKind::Mcp, None, body).with_mcp(McpRef {
+            server: name.to_string(),
+        });
+        let index = self
+            .session
+            .elements
+            .iter()
+            .take_while(|element| {
+                matches!(
+                    element.kind,
+                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
+                )
+            })
+            .count();
+        self.insert_context_element(index, element);
+        self.folds.clear();
+        self.selected_options.clear();
+        self.refresh_usage_tail();
+        self.save_current_session(cx);
+        self.overlay = Overlay::None;
+        self.sheet_form = None;
+        self.mcp_form = None;
+        self.multi_select = false;
+        self.checked_sessions.clear();
+        if self.stick {
+            self.context_list.scroll_to_end();
+        }
+        cx.notify();
     }
 
     fn create_named_session(
@@ -2438,6 +2849,7 @@ impl RinView {
         }
         self.pinned_dirs = entries;
         self.sheet_form = None;
+        self.mcp_form = None;
         cx.notify();
     }
 
@@ -3142,6 +3554,7 @@ impl RinView {
             projects: self.session.front.projects.clone(),
             queue,
             files: self.session.file_stamps(),
+            mcps: self.session.mcp_servers(),
         });
         if let Err(error) = write_message(&mut stream, &request) {
             self.show_error(format!("Cannot send the chat request: {error}"), cx);
@@ -5242,6 +5655,12 @@ impl RinView {
                     .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
                         style.bg(tone(theme::ACCENT, 0.04))
                     })
+                    .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
+                        this.on_add_mcp(&drag.name, cx);
+                    }))
+                    .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
+                        style.bg(tone(theme::ACCENT, 0.04))
+                    })
                     .child(
                         gpui::list(
                             self.context_list.clone(),
@@ -5623,7 +6042,7 @@ impl RinView {
         match kind {
             ElementKind::System => icons::gear_six(),
             ElementKind::Skills => icons::books(),
-            ElementKind::Mcp => icons::plugs_connected(),
+            ElementKind::Mcp => icons::hard_drives(),
             ElementKind::User => icons::user(),
             ElementKind::Assistant => icons::sparkle(),
             ElementKind::Thinking => icons::brain(),
@@ -5638,7 +6057,7 @@ impl RinView {
         match kind {
             ElementKind::System => "System prompt",
             ElementKind::Skills => "Skill index",
-            ElementKind::Mcp => "MCP tools",
+            ElementKind::Mcp => "MCP usage",
             ElementKind::User => "User",
             ElementKind::Assistant => "Assistant",
             ElementKind::Thinking => "Thinking",
@@ -8361,6 +8780,23 @@ impl RinView {
             .child(self.section_head(
                 s,
                 SheetSection {
+                    icon: icons::hard_drives(),
+                    name: "MCP servers",
+                    hint: Some("Drag a row into the context to add its MCP usage"),
+                    new_tip: "New MCP server",
+                    kind: SheetFormKind::NewMcp,
+                    multi: false,
+                },
+                cx,
+            ));
+        if self.mcp_form.is_some() {
+            body = body.child(self.render_mcp_form(s, cx));
+        }
+        body = body
+            .child(self.render_mcp_servers(s, cx))
+            .child(self.section_head(
+                s,
+                SheetSection {
                     icon: icons::chat_dots(),
                     name: "Sessions",
                     hint: None,
@@ -8389,10 +8825,13 @@ impl RinView {
     }
 
     fn section_head(&self, s: Scale, section: SheetSection, cx: &Context<'_, Self>) -> AnyElement {
-        let active = self
-            .sheet_form
-            .as_ref()
-            .is_some_and(|form| form.kind == section.kind);
+        let active = match section.kind {
+            SheetFormKind::NewMcp => self.mcp_form.is_some(),
+            kind => self
+                .sheet_form
+                .as_ref()
+                .is_some_and(|form| form.kind == kind),
+        };
         let kind = section.kind;
         let new_button = with_tooltip(
             div()
@@ -8547,6 +8986,302 @@ impl RinView {
             );
         }
         column.into_any_element()
+    }
+
+    fn render_mcp_form(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let Some(form) = self.mcp_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let mono = theme::mono(cx);
+        let labeled = |label: &'static str, input: &Entity<TextareaState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(s.px(1.))
+                .child(
+                    div()
+                        .text_size(s.px(9.5))
+                        .text_color(tone(theme::FG, 0.5))
+                        .child(label),
+                )
+                .child(
+                    Textarea::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .w_full()
+                        .font_family(mono.clone())
+                        .text_size(s.px(11.))
+                        .line_height(s.px(18.))
+                        .text_color(rgb(theme::FG_STRONG)),
+                )
+        };
+        let save_tip = if form.editing.is_some() {
+            "Save"
+        } else {
+            "Create"
+        };
+        let confirm = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "mcp-form-save",
+                icons::check(),
+                rgb(theme::ACCENT).into(),
+            ),
+            save_tip,
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.submit_mcp_form(cx);
+        }));
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "mcp-form-cancel", icons::x(), tone(theme::FG, 0.6)),
+            "Cancel",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.mcp_form = None;
+            cx.notify();
+        }));
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(s.px(4.))
+            .mx(s.px(4.))
+            .mb(s.px(4.))
+            .p(s.px(6.))
+            .rounded(s.px(4.))
+            .bg(rgb(theme::BG_EDITOR))
+            .border_1()
+            .border_color(rgb(theme::LINE_FOCUS))
+            .child(labeled("Name", &form.name))
+            .child(labeled("Address", &form.url))
+            .child(labeled("Start command", &form.start))
+            .child(labeled("Stop command", &form.stop))
+            .child(labeled("Process name", &form.process))
+            .child(labeled("Working directory", &form.cwd))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(s.px(2.))
+                    .child(cancel)
+                    .child(confirm),
+            );
+        if let Some(error) = form.error.as_deref() {
+            column = column.child(
+                div()
+                    .text_size(s.px(10.5))
+                    .text_color(tone(theme::RED, 0.95))
+                    .child(error.to_string()),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn render_mcp_servers(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = internal_mcps()
+            .iter()
+            .enumerate()
+            .map(|(index, server)| Self::render_internal_mcp_row(s, index, server, cx))
+            .collect();
+        rows.extend(self.mcp_configs.iter().enumerate().map(|(index, config)| {
+            let status = self
+                .mcp_status
+                .get(&config.name)
+                .copied()
+                .unwrap_or(McpStatus::Starting);
+            Self::render_mcp_config_row(s, index, config, status, cx)
+        }));
+        div().flex().flex_col().children(rows).into_any_element()
+    }
+
+    fn render_internal_mcp_row(
+        s: Scale,
+        index: usize,
+        server: &rin_core::InternalMcp,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let mono = theme::mono(cx);
+        let group = SharedString::from(format!("mcp-internal-{index}"));
+        let row = div()
+            .id(view_id("mcp-internal", index, 0))
+            .group(group)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .pl(s.px(4.))
+            .pr(s.px(4.))
+            .py(s.px(4.))
+            .h(s.px(30.))
+            .rounded(s.px(4.))
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .child(
+                icons::dots_six_vertical()
+                    .size(s.px(10.))
+                    .text_color(tone(theme::FG, 0.35)),
+            )
+            .child(
+                icons::hard_drives()
+                    .size(s.px(12.))
+                    .text_color(tone(theme::FG, 0.55)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .child(server.name),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(s.px(4.))
+                            .py(s.px(1.))
+                            .rounded(s.px(3.))
+                            .border_1()
+                            .border_color(tone(theme::FG, 0.16))
+                            .font_family(mono)
+                            .text_size(s.px(8.))
+                            .text_color(tone(theme::FG, 0.5))
+                            .child("INTERNAL"),
+                    ),
+            )
+            .child(
+                icons::lock_simple()
+                    .size(s.px(10.))
+                    .text_color(tone(theme::FG, 0.3)),
+            )
+            .child(mcp_status_dot(s, McpStatus::Connected));
+        let name = server.name.to_string();
+        let row = row.on_drag(McpDrag { name }, |drag, _offset, _window, cx| {
+            let name = drag.name.clone();
+            cx.new(move |_| McpDragPreview { name })
+        });
+        with_tooltip(
+            row,
+            "Built-in MCP server, connected. Drag into the context to add its MCP usage",
+        )
+        .into_any_element()
+    }
+
+    fn render_mcp_config_row(
+        s: Scale,
+        index: usize,
+        config: &McpConfig,
+        status: McpStatus,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let mono = theme::mono(cx);
+        let group = SharedString::from(format!("mcp-server-{index}"));
+        let edit_name = config.name.clone();
+        let delete_name = config.name.clone();
+        let edit = Self::small_icon_button(
+            s,
+            view_id("mcp-edit", index, 0),
+            icons::pencil_simple(),
+            tone(theme::FG, 0.55),
+        )
+        .opacity(0.)
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+            this.on_edit_mcp(&edit_name, window, cx);
+        }));
+        let remove = Self::small_icon_button(
+            s,
+            view_id("mcp-remove", index, 0),
+            icons::x(),
+            tone(theme::FG, 0.4),
+        )
+        .opacity(0.)
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+            this.on_delete_mcp(&delete_name, cx);
+        }));
+        let stop = config
+            .process
+            .as_deref()
+            .is_some_and(|process| !process.trim().is_empty())
+            .then(|| {
+                let stop_name = config.name.clone();
+                let button = Self::small_icon_button(
+                    s,
+                    view_id("mcp-stop", index, 0),
+                    icons::power(),
+                    tone(theme::RED, 0.8),
+                )
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .on_click(cx.listener(
+                    move |_this, _event: &ClickEvent, _window, cx| {
+                        Self::on_stop_mcp(&stop_name, cx);
+                    },
+                ));
+                with_tooltip(button, "Stop process")
+            });
+        let row = div()
+            .id(view_id("mcp-server", index, 0))
+            .group(group)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(2.))
+            .pl(s.px(4.))
+            .pr(s.px(4.))
+            .py(s.px(4.))
+            .h(s.px(30.))
+            .rounded(s.px(4.))
+            .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(6.))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .child(
+                        icons::dots_six_vertical()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::FG, 0.35)),
+                    )
+                    .child(
+                        icons::hard_drives()
+                            .size(s.px(12.))
+                            .text_color(tone(theme::FG, 0.55)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono)
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .child(config.name.clone()),
+                    ),
+            )
+            .child(edit)
+            .child(remove)
+            .when_some(stop, gpui::ParentElement::child)
+            .child(mcp_status_dot(s, status));
+        let drag_name = config.name.clone();
+        let row = row.on_drag(McpDrag { name: drag_name }, |drag, _offset, _window, cx| {
+            let name = drag.name.clone();
+            cx.new(move |_| McpDragPreview { name })
+        });
+        with_tooltip(row, mcp_status_tip(status)).into_any_element()
     }
 
     fn render_pinned_dirs(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
@@ -9164,6 +9899,12 @@ impl Render for RinView {
                             this.on_add_project(&drag.path, cx);
                         }))
                         .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                            style.bg(tone(theme::ACCENT, 0.04))
+                        })
+                        .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
+                            this.on_add_mcp(&drag.name, cx);
+                        }))
+                        .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
                             style.bg(tone(theme::ACCENT, 0.04))
                         })
                         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -9809,6 +10550,30 @@ fn usage_slice_arc(percent: f32, offset: f32) -> Svg {
 
 fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
     button.tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
+}
+
+fn mcp_status_color(status: McpStatus) -> Hsla {
+    match status {
+        McpStatus::Connected => rgb(theme::GREEN).into(),
+        McpStatus::Starting => rgb(theme::AMBER).into(),
+        McpStatus::Stopped => rgb(theme::RED).into(),
+    }
+}
+
+fn mcp_status_dot(s: Scale, status: McpStatus) -> Div {
+    div()
+        .flex_none()
+        .size(s.px(6.))
+        .rounded_full()
+        .bg(mcp_status_color(status))
+}
+
+const fn mcp_status_tip(status: McpStatus) -> &'static str {
+    match status {
+        McpStatus::Connected => "Connected. Drag into the context to add its MCP usage",
+        McpStatus::Starting => "Starting. Drag into the context to add its MCP usage",
+        McpStatus::Stopped => "Stopped. Drag into the context to add its MCP usage",
+    }
 }
 
 fn custom_models_from_fetched(fetched: Vec<models::FetchedModel>) -> Vec<CustomModel> {

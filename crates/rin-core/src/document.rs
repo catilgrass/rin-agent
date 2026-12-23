@@ -1,6 +1,7 @@
 //! Session document model: front matter, input block and context elements.
 
 use crate::attachments::Attachment;
+use crate::mcp::McpRef;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ const MARKER_SUFFIX: &str = "-->";
 const ATTACHMENT_PREFIX: &str = "<!-- rin-attachment ";
 /// Prefix of a file fingerprint comment inside an element body.
 const FILE_PREFIX: &str = "<!-- rin-file ";
+/// Prefix of an MCP usage server reference comment inside an element body.
+const MCP_PREFIX: &str = "<!-- rin-mcp ";
 /// Most lines one metadata comment may span when a wrapper broke it.
 const MAX_COMMENT_LINES: usize = 8;
 
@@ -222,6 +225,9 @@ pub struct Element {
     /// File fingerprint this element recorded when it came from a file tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileStamp>,
+    /// MCP server this usage element documents, when it is an MCP usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRef>,
 }
 
 impl Element {
@@ -234,7 +240,15 @@ impl Element {
             body: body.into(),
             attachments: Vec::new(),
             file: None,
+            mcp: None,
         }
+    }
+
+    /// Records the MCP server this usage element documents.
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: McpRef) -> Self {
+        self.mcp = Some(mcp);
+        self
     }
 
     /// Attaches files and images to an element.
@@ -396,6 +410,19 @@ impl Session {
             .collect()
     }
 
+    /// Returns the MCP servers documented by MCP usage elements, in document order.
+    #[must_use]
+    pub fn mcp_servers(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.elements
+            .iter()
+            .filter(|element| element.kind == ElementKind::Mcp)
+            .filter_map(|element| element.mcp.as_ref())
+            .map(|reference| reference.server.clone())
+            .filter(|server| seen.insert(server.clone()))
+            .collect()
+    }
+
     /// Parses a session document from its Markdown form.
     ///
     /// # Errors
@@ -551,6 +578,11 @@ impl Session {
                 let meta = serde_json::to_string(file).expect("file stamp serializes");
                 push_meta_comment(&mut out, FILE_PREFIX, &meta);
             }
+            if let Some(mcp) = &element.mcp {
+                // UNWRAP: McpRef holds only a string, which JSON serializes without error.
+                let meta = serde_json::to_string(mcp).expect("MCP reference serializes");
+                push_meta_comment(&mut out, MCP_PREFIX, &meta);
+            }
         }
         out
     }
@@ -611,6 +643,7 @@ fn flush_element(
     let mut body_end = raw.len();
     let mut attachments: Vec<Attachment> = Vec::new();
     let mut file: Option<FileStamp> = None;
+    let mut mcp: Option<McpRef> = None;
     loop {
         let mut end = body_end;
         while end > 0 && raw[end - 1].trim().is_empty() {
@@ -627,6 +660,7 @@ fn flush_element(
         match comment {
             TrailingComment::Attachment(attachment) => attachments.push(attachment),
             TrailingComment::File(stamp) => file = Some(stamp),
+            TrailingComment::Mcp(reference) => mcp = Some(reference),
         }
         *repaired |= wrapped;
         body_end = start;
@@ -643,6 +677,7 @@ fn flush_element(
     let mut built = Element::new(element.kind, element.round, trim_body(&body_lines))
         .with_attachments(attachments);
     built.file = file;
+    built.mcp = mcp;
     elements.push(built);
 }
 
@@ -714,6 +749,7 @@ fn parse_comment_json<T: DeserializeOwned>(inner: &str) -> Option<T> {
 enum TrailingComment {
     Attachment(Attachment),
     File(FileStamp),
+    Mcp(McpRef),
 }
 
 /// Peels the metadata comment that closes at `end` off the trailing element
@@ -725,10 +761,12 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
     let first = end.saturating_sub(MAX_COMMENT_LINES);
     for start in (first..end).rev() {
         let trimmed = raw[start].trim();
-        let (is_file, prefix) = if trimmed.starts_with(ATTACHMENT_PREFIX) {
-            (false, ATTACHMENT_PREFIX)
+        let prefix = if trimmed.starts_with(ATTACHMENT_PREFIX) {
+            ATTACHMENT_PREFIX
         } else if trimmed.starts_with(FILE_PREFIX) {
-            (true, FILE_PREFIX)
+            FILE_PREFIX
+        } else if trimmed.starts_with(MCP_PREFIX) {
+            MCP_PREFIX
         } else {
             continue;
         };
@@ -737,10 +775,12 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
             return None;
         }
         let wrapped = next > start + 1;
-        let comment = if is_file {
+        let comment = if prefix == ATTACHMENT_PREFIX {
+            TrailingComment::Attachment(parse_comment_json::<Attachment>(&inner)?)
+        } else if prefix == FILE_PREFIX {
             TrailingComment::File(parse_comment_json::<FileStamp>(&inner)?)
         } else {
-            TrailingComment::Attachment(parse_comment_json::<Attachment>(&inner)?)
+            TrailingComment::Mcp(parse_comment_json::<McpRef>(&inner)?)
         };
         return Some((comment, start, wrapped));
     }
@@ -748,7 +788,7 @@ fn peel_meta_comment(raw: &[&str], end: usize) -> Option<(TrailingComment, usize
 }
 
 /// Prefixes a metadata comment line can start with.
-const META_PREFIXES: [&str; 2] = [ATTACHMENT_PREFIX, FILE_PREFIX];
+const META_PREFIXES: [&str; 3] = [ATTACHMENT_PREFIX, FILE_PREFIX, MCP_PREFIX];
 
 fn starts_meta(text: &str) -> bool {
     META_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
@@ -1255,6 +1295,24 @@ read
         let session =
             Session::parse("<!-- rin:mcp -->\n\n- `tool`: description\n").expect("parses");
         assert_eq!(session.elements[0].kind, ElementKind::Mcp);
+    }
+
+    #[test]
+    fn round_trips_mcp_usage_metadata_and_collects_servers() {
+        let session = Session {
+            elements: vec![Element::new(ElementKind::Mcp, None, "tools").with_mcp(
+                crate::mcp::McpRef {
+                    server: "demo".to_string(),
+                },
+            )],
+            ..Session::default()
+        };
+        let rendered = session.render();
+        assert!(rendered.contains("<!-- rin-mcp {"));
+        let parsed = Session::parse(&rendered).expect("parses");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.mcp_servers(), vec!["demo".to_string()]);
+        assert_eq!(parsed.elements[0].body, "tools");
     }
 
     #[test]

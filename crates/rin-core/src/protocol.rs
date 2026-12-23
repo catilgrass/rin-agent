@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -137,6 +137,9 @@ pub struct ChatRequest {
     /// Latest file fingerprints recorded in the session document.
     #[serde(default)]
     pub files: Vec<FileStamp>,
+    /// MCP server names documented by the session's MCP usage elements.
+    #[serde(default)]
+    pub mcps: Vec<String>,
 }
 
 /// Client request to cancel an active stream.
@@ -624,6 +627,7 @@ mod tests {
             projects: vec!["D:\\rin".to_string()],
             queue: "next".to_string(),
             files: Vec::new(),
+            mcps: vec!["rin-mcp-manager".to_string()],
         }));
         round_trip(&Message::Stop(Stop { stream_id: 7 }));
         for (kind, text) in [(DeltaKind::Text, "Hi"), (DeltaKind::Thinking, "Thinking")] {
@@ -735,6 +739,7 @@ mod tests {
             projects: Vec::new(),
             queue: String::new(),
             files: Vec::new(),
+            mcps: Vec::new(),
         }));
     }
 
@@ -765,6 +770,7 @@ mod tests {
                 path: "D:\\rin\\src\\lib.rs".to_string(),
                 hash: "abc123".to_string(),
             }],
+            mcps: Vec::new(),
         }));
     }
 
