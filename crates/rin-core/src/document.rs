@@ -134,6 +134,10 @@ pub fn truncate_tool_result(body: &str) -> String {
     out
 }
 
+/// Title of a context budget hint element.
+pub const BUDGET_HINT_TITLE: &str = "Context budget";
+/// Title of the hint holding a compaction summary.
+pub const COMPACTED_CONTEXT_TITLE: &str = "Compacted Context";
 /// Title of the hint shown when a file tool requires a fresh read first.
 pub const READ_BEFORE_WRITE_HINT: &str = "Please read before write";
 

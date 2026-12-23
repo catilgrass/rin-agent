@@ -36,15 +36,16 @@ use rin_core::models::{
     ModelsConfig, ReasoningEffort,
 };
 use rin_core::{
-    AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
-    DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, IndexReport,
-    InputLock, McpConfig, McpRef, McpStatus, Message, Permission, ProjectIndexReport,
-    ProjectIndexState, READ_BEFORE_WRITE_HINT, ReindexRequest, Session, SessionFile, SessionNode,
-    Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, Timing, UiState, WindowStyle,
-    ZOOM_MAX, ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
-    build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
-    delete_session, fork_session_path, format_duration_ms, format_since_ms, hint_body, home_dir,
-    internal_mcps, is_read_before_write_failure, is_ssh_directory, list_sessions, list_skills,
+    AnsiAttributes, AnsiSpan, Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest,
+    CompactRequest, CompleteRequest, ConfirmReply, DeltaKind, Element, ElementKind, FileStamp,
+    FinishReason, ForkInfo, FrontMatter, IndexReport, InputLock, McpConfig, McpRef, McpStatus,
+    Message, Permission, ProjectIndexReport, ProjectIndexState, READ_BEFORE_WRITE_HINT,
+    ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
+    ThemePreference, Timing, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
+    archive_session, attach_file, attach_image_bytes, build_chat_messages, build_opening,
+    build_project_opening, create_config, delete_config, delete_session, fork_session_path,
+    format_duration_ms, format_since_ms, hint_body, home_dir, internal_mcps,
+    is_read_before_write_failure, is_ssh_directory, list_sessions, list_skills,
     load_pinned_directories, mcp, move_session, new_session_draft_path, new_session_path, now_ms,
     parse_ansi, rename_session, save_pinned_directories, save_ui_state, session_relative_path,
     sessions_dir, should_auto_send, split_hint_body, strip_ansi, strip_dsml_markup, take_lead,
@@ -68,10 +69,6 @@ const TITLE_SYSTEM_PROMPT: &str = "You name chat sessions. Reply with a short pl
 const TITLE_MAX_CHARS: usize = 48;
 /// Longest conversation excerpt sent with a title request.
 const TITLE_EXCERPT_CHARS: usize = 4000;
-/// System prompt used to compact a conversation into a handoff summary.
-const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words. Do not call tools or output tool-call markup.";
-/// Longest transcript sent with one compaction request.
-const COMPACT_MAX_CHARS: usize = 160_000;
 /// Number of lines shown by a half-folded element preview.
 const PREVIEW_COUNT: u16 = 3;
 /// Lines shown by a half-folded element preview.
@@ -523,6 +520,7 @@ struct SessionTask {
     live: Option<LiveStream>,
     pending_confirm: Option<PendingConfirm>,
     pending_question: Option<PendingQuestion>,
+    pending_compaction: Option<String>,
     resume: bool,
     error: Option<String>,
     retry: Option<RequestRetry>,
@@ -778,6 +776,24 @@ impl SessionTask {
         true
     }
 
+    fn on_hint(&mut self, stream_id: u32, body: &str) -> bool {
+        if !self.live_matches(stream_id) {
+            return false;
+        }
+        let mut element = Element::new(ElementKind::Hint, None, body);
+        stamp_element_timing(&self.session.elements, &mut element);
+        self.session.elements.push(element);
+        true
+    }
+
+    fn on_compacted(&mut self, stream_id: u32, summary: String) -> bool {
+        if !self.live_matches(stream_id) {
+            return false;
+        }
+        self.pending_compaction = Some(summary);
+        true
+    }
+
     fn on_confirm(&mut self, stream_id: u32, id: u32, title: String, detail: String) {
         if !self.live_matches(stream_id) {
             return;
@@ -830,10 +846,133 @@ impl SessionTask {
         }
         self.live = None;
         self.pending_confirm = None;
+        self.pending_compaction = None;
         self.resume = false;
         self.error = Some(message);
         self.retry = None;
         true
+    }
+}
+
+fn apply_background_event(
+    path: &Path,
+    task: &mut SessionTask,
+    event: BackendEvent,
+) -> (bool, Option<String>) {
+    let mut title_excerpt = None;
+    let save = match event {
+        BackendEvent::Delta {
+            stream_id,
+            kind,
+            text,
+        } => {
+            task.on_delta(stream_id, kind, &text);
+            false
+        }
+        BackendEvent::Round { stream_id } => {
+            task.on_round(stream_id);
+            false
+        }
+        BackendEvent::Preparing { stream_id, tool } => {
+            task.on_preparing(stream_id, &tool);
+            false
+        }
+        BackendEvent::ToolCall {
+            stream_id,
+            name,
+            summary,
+            arguments,
+        } => task.on_tool_call(stream_id, &name, &summary, &arguments),
+        BackendEvent::ToolOutput { stream_id, text } => {
+            task.on_tool_output(stream_id, &text);
+            false
+        }
+        BackendEvent::ToolResult {
+            stream_id,
+            name,
+            ok,
+            summary,
+            output,
+            file,
+            timing,
+        } => task.on_tool_result(
+            stream_id,
+            &LiveToolResult {
+                name: &name,
+                ok,
+                summary: &summary,
+                output: &output,
+                file: file.as_ref(),
+                timing,
+            },
+        ),
+        BackendEvent::Queue { stream_id, content } => task.on_queue(stream_id, content),
+        BackendEvent::Hint { stream_id, body } => {
+            task.on_hint(stream_id, &body);
+            false
+        }
+        BackendEvent::Compacted { stream_id, summary } => {
+            task.on_compacted(stream_id, summary);
+            false
+        }
+        BackendEvent::Confirm {
+            stream_id,
+            id,
+            title,
+            detail,
+        } => {
+            task.on_confirm(stream_id, id, title, detail);
+            false
+        }
+        BackendEvent::Done { stream_id, .. } => {
+            let (saved, excerpt) = task.on_done(stream_id);
+            title_excerpt = excerpt;
+            apply_background_compaction(path, task, saved)
+        }
+        BackendEvent::Error { stream_id, message } => task.on_error(stream_id, message),
+        BackendEvent::Closed { stream_id, message } => task.on_error(Some(stream_id), message),
+        BackendEvent::Question { .. } => false,
+    };
+    if save && let Err(error) = task.session.save(path) {
+        eprintln!(
+            "rin: cannot save background session `{}`: {error}",
+            path.display()
+        );
+    }
+    (save, title_excerpt)
+}
+
+fn apply_background_compaction(path: &Path, task: &mut SessionTask, saved: bool) -> bool {
+    if !saved {
+        task.pending_compaction = None;
+        return false;
+    }
+    let Some(summary) = task.pending_compaction.take() else {
+        return saved;
+    };
+    let cleaned = strip_dsml_markup(summary.trim());
+    let summary = cleaned.trim();
+    if summary.is_empty() {
+        return saved;
+    }
+    let stem = path.file_stem().map_or_else(
+        || task.session.front.desc.clone().unwrap_or_default(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let input = task.session.input.clone();
+    match archive_session(path) {
+        Ok(_archived) => {
+            let compacted = compacted_session(&task.session, summary, stem.clone(), stem, input);
+            task.session = compacted;
+            true
+        }
+        Err(message) => {
+            eprintln!(
+                "rin: cannot archive background session `{}`: {message}",
+                path.display()
+            );
+            saved
+        }
     }
 }
 
@@ -863,6 +1002,8 @@ const fn backend_event_stream_id(event: &BackendEvent) -> Option<u32> {
         | BackendEvent::Preparing { stream_id, .. }
         | BackendEvent::Queue { stream_id, .. }
         | BackendEvent::Confirm { stream_id, .. }
+        | BackendEvent::Hint { stream_id, .. }
+        | BackendEvent::Compacted { stream_id, .. }
         | BackendEvent::Done { stream_id, .. }
         | BackendEvent::Closed { stream_id, .. } => Some(*stream_id),
         BackendEvent::Error { stream_id, .. } => *stream_id,
@@ -1262,6 +1403,7 @@ pub struct RinView {
     compact_stream: Option<CompactStream>,
     pending_confirm: Option<PendingConfirm>,
     pending_question: Option<PendingQuestion>,
+    pending_compaction: Option<String>,
     tasks: HashMap<PathBuf, SessionTask>,
     resume: bool,
     next_stream_id: u32,
@@ -1283,7 +1425,7 @@ pub struct RinView {
     overlay: Overlay,
     settings: Settings,
     threshold: Entity<SliderState>,
-    threshold_percent: f32,
+    threshold_percent: u8,
     collapsed_folders: BTreeSet<PathBuf>,
     folds: HashMap<usize, FoldState>,
     selected_options: BTreeSet<OptionKey>,
@@ -1445,6 +1587,7 @@ impl RinView {
             compact_stream: None,
             pending_confirm: None,
             pending_question: None,
+            pending_compaction: None,
             tasks: HashMap::new(),
             resume: false,
             next_stream_id: 1,
@@ -1466,7 +1609,7 @@ impl RinView {
             overlay: Overlay::None,
             settings: Settings { auto_compact: true },
             threshold,
-            threshold_percent: 80.,
+            threshold_percent: 80,
             collapsed_folders: BTreeSet::new(),
             folds: HashMap::new(),
             selected_options: BTreeSet::new(),
@@ -2142,7 +2285,7 @@ impl RinView {
 
     fn on_threshold_event(&mut self, event: &SliderEvent, cx: &mut Context<'_, Self>) {
         if let SliderEvent::Change(value) = event {
-            self.threshold_percent = value.end();
+            self.threshold_percent = format!("{:.0}", value.end()).parse().unwrap_or(80);
             cx.notify();
         }
     }
@@ -2850,29 +2993,29 @@ impl RinView {
             Some(session)
         };
         self.stash_current_task();
-        let (session, live, pending_confirm, pending_question, resume, error, retry) =
-            if let Some(task) = restored {
-                (
-                    task.session,
-                    task.live,
-                    task.pending_confirm,
-                    task.pending_question,
-                    task.resume,
-                    task.error,
-                    task.retry,
-                )
-            } else {
-                let Some(session) = loaded else {
-                    return;
-                };
-                (session, None, None, None, false, None, None)
+        let task = if let Some(task) = restored {
+            task
+        } else {
+            let Some(session) = loaded else {
+                return;
             };
-        let queue = session.input.clone();
+            SessionTask {
+                session,
+                live: None,
+                pending_confirm: None,
+                pending_question: None,
+                pending_compaction: None,
+                resume: false,
+                error: None,
+                retry: None,
+            }
+        };
+        let queue = task.session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
             state.focus(window, cx);
         });
-        self.set_session(session);
+        self.set_session(task.session);
         self.current_session = Some(path);
         self.persist_ui_state();
         self.editing = None;
@@ -2885,15 +3028,16 @@ impl RinView {
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
-        self.live = live;
-        self.pending_confirm = pending_confirm;
-        self.pending_question = pending_question;
+        self.live = task.live;
+        self.pending_confirm = task.pending_confirm;
+        self.pending_question = task.pending_question;
+        self.pending_compaction = task.pending_compaction;
         if let Some(pending) = self.pending_question.as_ref() {
             self.folds.insert(pending.element, FoldState::Expanded);
         }
-        self.resume = resume;
-        self.error = error;
-        self.retry = retry;
+        self.resume = task.resume;
+        self.error = task.error;
+        self.retry = task.retry;
         if self.pending_confirm.is_some() {
             self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
         }
@@ -4267,6 +4411,7 @@ impl RinView {
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1);
         let explicit = self.models.selected.is_some();
+        self.pending_compaction = None;
         let request = Message::Chat(ChatRequest {
             stream_id,
             messages,
@@ -4280,6 +4425,8 @@ impl RinView {
             files: self.session.file_stamps(),
             mcps: self.session.mcp_servers(),
             last_command_ms: last_terminal_command_ms(&self.session),
+            auto_compact: self.settings.auto_compact,
+            compact_threshold: self.threshold_percent,
         });
         if let Err(error) = write_message(&mut stream, &request) {
             self.show_error(format!("Cannot send the chat request: {error}"), cx);
@@ -4398,6 +4545,7 @@ impl RinView {
 
     fn stop_stream(&mut self, cx: &mut Context<'_, Self>) {
         self.clear_pending_confirm();
+        self.pending_compaction = None;
         let Some(live) = self.live.take() else {
             return;
         };
@@ -4525,6 +4673,10 @@ impl RinView {
                 title,
                 detail,
             } => self.on_live_confirm(stream_id, id, title, detail, cx),
+            BackendEvent::Hint { stream_id, body } => self.on_live_hint(stream_id, &body, cx),
+            BackendEvent::Compacted { stream_id, summary } => {
+                self.on_live_compacted(stream_id, summary);
+            }
             BackendEvent::Done { stream_id, finish } => {
                 self.on_live_done(stream_id, finish, window, cx);
             }
@@ -4558,85 +4710,11 @@ impl RinView {
             }
             event => event,
         };
-        let mut title_excerpt = None;
-        let save = {
+        let (save, title_excerpt) = {
             let Some(task) = self.tasks.get_mut(path) else {
                 return;
             };
-            let save = match event {
-                BackendEvent::Delta {
-                    stream_id,
-                    kind,
-                    text,
-                } => {
-                    task.on_delta(stream_id, kind, &text);
-                    false
-                }
-                BackendEvent::Round { stream_id } => {
-                    task.on_round(stream_id);
-                    false
-                }
-                BackendEvent::Preparing { stream_id, tool } => {
-                    task.on_preparing(stream_id, &tool);
-                    false
-                }
-                BackendEvent::ToolCall {
-                    stream_id,
-                    name,
-                    summary,
-                    arguments,
-                } => task.on_tool_call(stream_id, &name, &summary, &arguments),
-                BackendEvent::ToolOutput { stream_id, text } => {
-                    task.on_tool_output(stream_id, &text);
-                    false
-                }
-                BackendEvent::ToolResult {
-                    stream_id,
-                    name,
-                    ok,
-                    summary,
-                    output,
-                    file,
-                    timing,
-                } => task.on_tool_result(
-                    stream_id,
-                    &LiveToolResult {
-                        name: &name,
-                        ok,
-                        summary: &summary,
-                        output: &output,
-                        file: file.as_ref(),
-                        timing,
-                    },
-                ),
-                BackendEvent::Queue { stream_id, content } => task.on_queue(stream_id, content),
-                BackendEvent::Confirm {
-                    stream_id,
-                    id,
-                    title,
-                    detail,
-                } => {
-                    task.on_confirm(stream_id, id, title, detail);
-                    false
-                }
-                BackendEvent::Done { stream_id, .. } => {
-                    let (saved, excerpt) = task.on_done(stream_id);
-                    title_excerpt = excerpt;
-                    saved
-                }
-                BackendEvent::Error { stream_id, message } => task.on_error(stream_id, message),
-                BackendEvent::Closed { stream_id, message } => {
-                    task.on_error(Some(stream_id), message)
-                }
-                BackendEvent::Question { .. } => false,
-            };
-            if save && let Err(error) = task.session.save(path) {
-                eprintln!(
-                    "rin: cannot save background session `{}`: {error}",
-                    path.display()
-                );
-            }
-            save
+            apply_background_event(path, task, event)
         };
         if !self.tasks.get(path).is_some_and(SessionTask::is_active) {
             self.tasks.remove(path);
@@ -4750,6 +4828,7 @@ impl RinView {
                     live: self.live.take(),
                     pending_confirm: self.pending_confirm.take(),
                     pending_question: self.pending_question.take(),
+                    pending_compaction: self.pending_compaction.take(),
                     resume: std::mem::take(&mut self.resume),
                     error: self.error.take(),
                     retry,
@@ -4759,6 +4838,7 @@ impl RinView {
         self.live = None;
         self.pending_confirm = None;
         self.pending_question = None;
+        self.pending_compaction = None;
         self.resume = false;
         self.error = None;
         self.retry = None;
@@ -4788,6 +4868,7 @@ impl RinView {
         task.resume = true;
         task.retry = None;
         task.pending_confirm = None;
+        task.pending_compaction = None;
         if let Some(result) = live.streamed_result.as_ref() {
             let index = result.index;
             let body = cancelled_terminal_text(result);
@@ -4877,6 +4958,21 @@ impl RinView {
         };
         self.append_context_text(index, text);
         self.finish_live_update(cx);
+    }
+
+    fn on_live_hint(&mut self, stream_id: u32, body: &str, cx: &mut Context<'_, Self>) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        self.append_context_element(ElementKind::Hint, None, body);
+        self.finish_live_update(cx);
+    }
+
+    fn on_live_compacted(&mut self, stream_id: u32, summary: String) {
+        if self.live.as_ref().is_none_or(|live| live.id != stream_id) {
+            return;
+        }
+        self.pending_compaction = Some(summary);
     }
 
     fn on_live_preparing(&mut self, stream_id: u32, tool: String, cx: &mut Context<'_, Self>) {
@@ -5234,6 +5330,7 @@ impl RinView {
             .live
             .as_ref()
             .and_then(|live| task_time_hint(live.started));
+        let summary = self.pending_compaction.take();
         self.live = None;
         if let Some(body) = time_hint {
             self.append_context_element(ElementKind::Hint, None, body);
@@ -5248,13 +5345,13 @@ impl RinView {
         }
         cx.notify();
         self.maybe_start_title_stream(window, cx);
-        if !finish.allows_auto_send() || self.pending_question.is_some() {
+        if let Some(summary) = summary {
+            let next = self.input.read(cx).value();
+            let continue_after = finish.allows_auto_send() && should_auto_send(&next);
+            self.apply_compaction_summary(&summary, continue_after, window, cx);
             return;
         }
-        if self.should_auto_compact() {
-            let next = self.input.read(cx).value();
-            let continue_after = should_auto_send(&next);
-            self.start_compact(continue_after, window, cx);
+        if !finish.allows_auto_send() || self.pending_question.is_some() {
             return;
         }
         let next = self.input.read(cx).value();
@@ -5319,6 +5416,7 @@ impl RinView {
             self.live = None;
             self.refresh_tail_item(CONTEXT_TAIL_ITEM);
             self.clear_pending_confirm();
+            self.pending_compaction = None;
             self.resume = false;
             self.save_current_session(cx);
             self.on_request_failed(message, window, cx);
@@ -5646,7 +5744,9 @@ impl RinView {
             | BackendEvent::Round { .. }
             | BackendEvent::Preparing { .. }
             | BackendEvent::Queue { .. }
-            | BackendEvent::Confirm { .. } => {}
+            | BackendEvent::Confirm { .. }
+            | BackendEvent::Hint { .. }
+            | BackendEvent::Compacted { .. } => {}
         }
     }
 
@@ -5680,13 +5780,6 @@ impl RinView {
         }
     }
 
-    fn should_auto_compact(&self) -> bool {
-        self.settings.auto_compact
-            && self.compact_stream.is_none()
-            && self.conversation_len() > 0
-            && f32::from(self.usage_percent()) >= self.threshold_percent
-    }
-
     fn conversation_len(&self) -> usize {
         self.session
             .elements
@@ -5717,10 +5810,7 @@ impl RinView {
         if self.compact_stream.is_some() {
             return;
         }
-        let transcript = compact_transcript(&self.session);
-        if transcript.trim().is_empty() {
-            return;
-        }
+        let messages = build_chat_messages(&self.session);
         let mut stream = match client::connect(self.host, self.port) {
             Ok(stream) => stream,
             Err(error) => {
@@ -5730,15 +5820,9 @@ impl RinView {
         };
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1);
-        let request = Message::Complete(CompleteRequest {
+        let request = Message::Compact(CompactRequest {
             stream_id,
-            messages: vec![
-                ChatMessage::system(COMPACT_SYSTEM_PROMPT),
-                ChatMessage::user(
-                    &format!("Summarize this conversation so far:\n\n{transcript}"),
-                    &[],
-                ),
-            ],
+            messages,
             model: self
                 .models
                 .selected
@@ -5832,7 +5916,9 @@ impl RinView {
             | BackendEvent::Round { .. }
             | BackendEvent::Preparing { .. }
             | BackendEvent::Queue { .. }
-            | BackendEvent::Confirm { .. } => {}
+            | BackendEvent::Confirm { .. }
+            | BackendEvent::Hint { .. }
+            | BackendEvent::Compacted { .. } => {}
         }
     }
 
@@ -5856,7 +5942,17 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let cleaned = strip_dsml_markup(stream.buffer.trim());
+        self.apply_compaction_summary(&stream.buffer, stream.continue_after, window, cx);
+    }
+
+    fn apply_compaction_summary(
+        &mut self,
+        raw_summary: &str,
+        continue_after: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let cleaned = strip_dsml_markup(raw_summary.trim());
         let summary = cleaned.trim();
         if summary.is_empty() {
             self.show_error("Compaction returned an empty summary".to_string(), cx);
@@ -5877,35 +5973,8 @@ impl RinView {
             return;
         };
         let parent = self.parent_session_name();
-        let round = self
-            .session
-            .elements
-            .iter()
-            .filter_map(|element| element.round)
-            .max()
-            .unwrap_or(0);
-        let opening: Vec<Element> = self
-            .session
-            .elements
-            .iter()
-            .take_while(|element| {
-                matches!(
-                    element.kind,
-                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
-                )
-            })
-            .cloned()
-            .collect();
-        let mut compacted = Session::new(self.session.front.clone());
-        compacted.input = self.input.read(cx).value().to_string();
-        compacted.front.desc = Some(name);
-        compacted.front.fork = Some(ForkInfo { parent, round });
-        compacted.elements = opening;
-        compacted.push(
-            ElementKind::Hint,
-            Some(1),
-            hint_body("Compacted Context", summary),
-        );
+        let input = self.input.read(cx).value().to_string();
+        let compacted = compacted_session(&self.session, summary, name, parent, input);
         let archived = match archive_session(&path) {
             Ok(archived) => archived,
             Err(message) => {
@@ -5933,6 +6002,7 @@ impl RinView {
         self.selected_options.clear();
         self.pending_question = None;
         self.pending_confirm = None;
+        self.pending_compaction = None;
         self.resume = false;
         self.sheet_form = None;
         self.delete_confirm = None;
@@ -5944,7 +6014,7 @@ impl RinView {
         self.context_list.scroll_to_end();
         self.request_reindex();
         cx.notify();
-        if stream.continue_after {
+        if continue_after {
             let queue = self.input.read(cx).value().to_string();
             if should_auto_send(&queue) {
                 self.toggle_play(window, cx);
@@ -10625,7 +10695,7 @@ impl RinView {
                             .font_family(mono)
                             .text_size(s.px(10.5))
                             .text_color(rgb(theme::fg_dim()))
-                            .child(format!("{threshold:.0}%")),
+                            .child(format!("{threshold}%")),
                     ),
             )
             .into_any_element()
@@ -12242,53 +12312,41 @@ const fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn compact_transcript(session: &Session) -> String {
-    let mut transcript = String::new();
-    for element in &session.elements {
-        let label = match element.kind {
-            ElementKind::User => "User",
-            ElementKind::Assistant => "Assistant",
-            ElementKind::Thinking => "Thinking",
-            ElementKind::Question => "Agent question",
-            ElementKind::Answer => "User answer",
-            ElementKind::Hint => "Hint",
-            ElementKind::ToolCall
-            | ElementKind::ToolResult
-            | ElementKind::System
-            | ElementKind::Skills
-            | ElementKind::Mcp => continue,
-        };
-        let body = if element.kind == ElementKind::Assistant {
-            element
-                .body
-                .split_once(";;")
-                .map_or(element.body.as_str(), |(before, _)| before)
-        } else {
-            element.body.as_str()
-        };
-        let body = strip_ansi(&strip_dsml_markup(body));
-        let body = body.trim();
-        if body.is_empty() {
-            continue;
-        }
-        transcript.push_str(label);
-        transcript.push_str(":\n");
-        transcript.push_str(body);
-        transcript.push_str("\n\n");
-    }
-    if transcript.chars().count() <= COMPACT_MAX_CHARS {
-        return transcript;
-    }
-    let head: String = transcript.chars().take(COMPACT_MAX_CHARS / 4).collect();
-    let tail: String = transcript
-        .chars()
-        .rev()
-        .take(COMPACT_MAX_CHARS * 3 / 4)
-        .collect::<String>()
-        .chars()
-        .rev()
+fn compacted_session(
+    session: &Session,
+    summary: &str,
+    name: String,
+    parent: String,
+    input: String,
+) -> Session {
+    let round = session
+        .elements
+        .iter()
+        .filter_map(|element| element.round)
+        .max()
+        .unwrap_or(0);
+    let opening: Vec<Element> = session
+        .elements
+        .iter()
+        .take_while(|element| {
+            matches!(
+                element.kind,
+                ElementKind::System | ElementKind::Skills | ElementKind::Mcp
+            )
+        })
+        .cloned()
         .collect();
-    format!("{head}\n[...truncated...]\n{tail}")
+    let mut compacted = Session::new(session.front.clone());
+    compacted.input = input;
+    compacted.front.desc = Some(name);
+    compacted.front.fork = Some(ForkInfo { parent, round });
+    compacted.elements = opening;
+    compacted.push(
+        ElementKind::Hint,
+        Some(1),
+        hint_body(COMPACTED_CONTEXT_TITLE, summary),
+    );
+    compacted
 }
 
 fn collect_session_paths(nodes: &[SessionNode]) -> Vec<PathBuf> {
@@ -12915,10 +12973,10 @@ mod tests {
         AUTO_RETRIES, FoldState, LiveStream, LiveToolResult, PREVIEW_CHARS, PREVIEW_LINES,
         RETRY_ADD, RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS,
         WindowMetrics, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, build_index_tree, clean_title,
-        clipboard_paths, compact_transcript, default_fold, drag_text_width, error_display,
-        format_elapsed, format_index_bytes, hint_title, initial_window_state, near_handle,
-        pinned_title_index, preparing_label, preview_fills_area, slash_candidates,
-        startup_session_path, task_time_hint, time_gap_hint, zoom_after,
+        clipboard_paths, default_fold, drag_text_width, error_display, format_elapsed,
+        format_index_bytes, hint_title, initial_window_state, near_handle, pinned_title_index,
+        preparing_label, preview_fills_area, slash_candidates, startup_session_path,
+        task_time_hint, time_gap_hint, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
@@ -13069,6 +13127,7 @@ mod tests {
             }),
             pending_confirm: None,
             pending_question: None,
+            pending_compaction: None,
             resume: false,
             error: None,
             retry: None,
@@ -13136,36 +13195,6 @@ mod tests {
         assert!(excerpt.is_some_and(|text| text.contains("hello")));
         assert!(task.live.is_none());
         assert!(!task.is_active());
-    }
-
-    #[test]
-    fn strips_dsml_markup_from_compaction_transcript() {
-        let mut session = Session::default();
-        session.push(ElementKind::User, Some(1), "hello");
-        session.push(
-            ElementKind::Assistant,
-            Some(1),
-            "Done\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"terminal\"><｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
-        );
-        let transcript = compact_transcript(&session);
-        assert!(transcript.contains("hello"));
-        assert!(transcript.contains("Done"));
-        assert!(!transcript.contains("DSML"), "transcript: {transcript}");
-        assert!(!transcript.contains("pwd"), "transcript: {transcript}");
-    }
-
-    #[test]
-    fn omits_tool_traces_from_compaction_transcript() {
-        let mut session = Session::default();
-        session.push(ElementKind::User, Some(1), "hello");
-        session.push(ElementKind::ToolCall, Some(1), "read_file\n{}");
-        session.push(ElementKind::ToolResult, Some(1), "read, 2 lines\nbody");
-        session.push(ElementKind::Assistant, Some(1), "Done");
-        let transcript = compact_transcript(&session);
-        assert!(transcript.contains("hello"));
-        assert!(transcript.contains("Done"));
-        assert!(!transcript.contains("read_file"));
-        assert!(!transcript.contains("body"));
     }
 
     #[test]

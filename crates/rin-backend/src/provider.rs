@@ -198,7 +198,7 @@ pub fn stream_completion(
     stream_completion_with_config(messages, tools, &config, cancel, emit)
 }
 
-fn stream_completion_with_config(
+pub fn stream_completion_with_config(
     messages: &[ProviderMessage],
     tools: &[ToolSpec],
     config: &ProviderConfig,
@@ -571,6 +571,7 @@ mod tests {
             url: url.to_string(),
             api_key: None,
             reasoning_effort: ReasoningEffort::High,
+            context_window: 1_000_000,
         }
     }
 

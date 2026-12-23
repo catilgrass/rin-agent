@@ -8,11 +8,13 @@ All notable changes to this project will be documented in this file.
 
 - Connect the frontend to an external backend with `--backend=<ip>` and `--port`
 - Add Hint context elements for reload notes, Time hints, read-before-write rejections and compaction summaries
+- Inject a context budget hint when usage crosses each 10% step, including auto-compaction settings and budget advice
 
 ### Changed
 
 - Merge the User and Assistant context usage slices into Chat and count Hints separately
 - Replace inline timing notes with Time hints for tasks over 30 seconds and messages sent over 5 minutes after a session ends
+- Move compaction triggering, transcript building and summary generation into the backend
 
 ### Fixed
 

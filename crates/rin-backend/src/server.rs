@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rin_core::{
-    ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done, FileStamp,
-    FinishReason, FrameError, Message, PROTOCOL_VERSION, PreparingEvent, QuestionEvent, QueueEvent,
-    RoundEvent, ServerError, Stop, Timing, ToolCallEvent, ToolOutputEvent, ToolResultEvent,
-    Welcome, read_message, write_message,
+    ChatRequest, CompactRequest, CompactedEvent, CompleteRequest, ConfirmEvent, ConfirmReply,
+    Delta, DeltaKind, Done, FileStamp, FinishReason, FrameError, HintEvent, Message,
+    PROTOCOL_VERSION, PreparingEvent, QuestionEvent, QueueEvent, RoundEvent, ServerError, Stop,
+    Timing, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
@@ -78,6 +78,7 @@ fn handle_connection_with_timeout(
     loop {
         match read_message(&mut reader) {
             Ok(Some(Message::Chat(request))) => start_stream(request, &writer, &active),
+            Ok(Some(Message::Compact(request))) => start_compact(request, &writer, &active),
             Ok(Some(Message::Complete(request))) => start_complete(request, &writer, &active),
             Ok(Some(Message::Stop(stop))) => cancel_stream(&stop, &active),
             Ok(Some(Message::ConfirmReply(reply))) => reply_confirm(&reply, &active),
@@ -203,6 +204,16 @@ fn start_complete(
     std::thread::spawn(move || run_complete(stream_id, &request, &writer, &control, &active));
 }
 
+fn start_compact(request: CompactRequest, writer: &Arc<Mutex<TcpStream>>, active: &ActiveStreams) {
+    let stream_id = request.stream_id;
+    let Some(control) = register_stream(stream_id, writer, active) else {
+        return;
+    };
+    let writer = Arc::clone(writer);
+    let active = Arc::clone(active);
+    std::thread::spawn(move || run_compact(stream_id, &request, &writer, &control, &active));
+}
+
 fn run_stream(
     stream_id: u32,
     request: &ChatRequest,
@@ -238,6 +249,26 @@ fn run_complete(
     finish_stream(
         stream_id,
         agent::complete(request, control, &mut sink),
+        writer,
+        active,
+    );
+}
+
+fn run_compact(
+    stream_id: u32,
+    request: &CompactRequest,
+    writer: &Arc<Mutex<TcpStream>>,
+    control: &Arc<StreamControl>,
+    active: &ActiveStreams,
+) {
+    let mut sink = StreamSink {
+        writer: Arc::clone(writer),
+        stream_id,
+        control: Arc::clone(control),
+    };
+    finish_stream(
+        stream_id,
+        agent::compact(request, control, &mut sink),
         writer,
         active,
     );
@@ -331,6 +362,20 @@ impl Emitter for StreamSink {
         self.send(&Message::ToolOutput(ToolOutputEvent {
             stream_id: self.stream_id,
             text: text.to_string(),
+        }))
+    }
+
+    fn hint(&mut self, body: &str) -> Result<(), String> {
+        self.send(&Message::Hint(HintEvent {
+            stream_id: self.stream_id,
+            body: body.to_string(),
+        }))
+    }
+
+    fn compacted(&mut self, summary: &str) -> Result<(), String> {
+        self.send(&Message::Compacted(CompactedEvent {
+            stream_id: self.stream_id,
+            summary: summary.to_string(),
         }))
     }
 

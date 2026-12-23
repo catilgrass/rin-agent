@@ -7,6 +7,7 @@
 
 mod agent;
 mod anthropic;
+mod budget;
 mod config;
 mod index;
 mod provider;

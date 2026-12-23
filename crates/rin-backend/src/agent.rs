@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
-    Attachment, ChatMessage, ChatRequest, ChatRole, CompleteRequest, DeltaKind, FileStamp,
-    READ_BEFORE_WRITE_HINT, Timing, canonical_tool_arguments, hint_body,
-    is_read_before_write_failure, mcp, now_ms, tool_result_body, visible_assistant_text,
+    Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, ChatRole, CompactRequest,
+    CompleteRequest, DeltaKind, FileStamp, READ_BEFORE_WRITE_HINT, Timing,
+    canonical_tool_arguments, hint_body, is_read_before_write_failure, mcp, now_ms,
+    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body, visible_assistant_text,
 };
 use serde_json::Value;
 
+use crate::budget;
+use crate::config;
 use crate::index;
 use crate::provider::{
     self, Outcome, ProviderImage, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec,
@@ -26,6 +29,10 @@ use crate::tools::{self, Emitter, ToolContext};
 const MAX_STREAM_ROUNDS: u32 = 64;
 /// User message sent when the provider stops at its length limit.
 const CONTINUE_PROMPT: &str = "Continue exactly where you stopped. Do not repeat earlier content.";
+/// System prompt used to compact a conversation into a handoff summary.
+const COMPACT_SYSTEM_PROMPT: &str = "You compact a conversation into a context handoff. Keep the user's goals, decisions, constraints, file paths, code changes, findings, open questions and next steps. Reply with the summary only, in Markdown, under 800 words. Do not call tools or output tool-call markup.";
+/// Longest transcript sent with one compaction request.
+const COMPACT_MAX_CHARS: usize = 160_000;
 
 struct PendingConfirm {
     id: u32,
@@ -187,6 +194,48 @@ pub fn complete(
     }
 }
 
+/// Streams one compaction summary for a client request.
+///
+/// # Errors
+///
+/// Returns an error message when there is no conversation to compact, the provider
+/// fails or the frame emitter fails.
+pub fn compact(
+    request: &CompactRequest,
+    control: &StreamControl,
+    emitter: &mut dyn Emitter,
+) -> Result<RunOutcome, String> {
+    let transcript = compact_transcript_messages(&request.messages);
+    if transcript.trim().is_empty() {
+        return Err("Nothing to compact".to_string());
+    }
+    let config = config::load_for(
+        request.provider.as_deref(),
+        request.model.as_deref(),
+        request.reasoning_effort,
+    )?;
+    let messages = compaction_messages(&transcript);
+    let mut on_event = |event: StreamEvent| -> Result<(), String> {
+        match event {
+            StreamEvent::Text(text) => emitter.delta(DeltaKind::Text, &text),
+            StreamEvent::Thinking(text) => emitter.delta(DeltaKind::Thinking, &text),
+            StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => Ok(()),
+        }
+    };
+    let outcome = provider::stream_completion_with_config(
+        &messages,
+        &[],
+        &config,
+        control.cancel_token(),
+        &mut on_event,
+    )?;
+    if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
+        Ok(RunOutcome::Stopped)
+    } else {
+        Ok(RunOutcome::Done)
+    }
+}
+
 /// Runs the provider/tool loop for one chat request.
 ///
 /// # Errors
@@ -199,6 +248,11 @@ pub fn run(
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
     index::ensure_started(&request.projects);
+    let config = config::load_for(
+        request.provider.as_deref(),
+        request.model.as_deref(),
+        request.reasoning_effort,
+    )?;
     let mut messages =
         with_workspace_note(provider_messages(&request.messages)?, &request.projects);
     let mut next_call_id = messages
@@ -207,20 +261,9 @@ pub fn run(
         .sum::<usize>();
     let bindings = mcp::bindings_for(&request.mcps);
     let specs = definitions(request.permission, &bindings);
+    let mut last_budget = budget::last_reported_percent(&request.messages);
     let mut queue = request.queue.clone();
-    // Only file attachments enter the tool whitelist: image paths stay visual context and
-    // must not be overwritten in the CAS by file tools.
-    let attachments: Vec<String> = request
-        .messages
-        .iter()
-        .flat_map(|message| {
-            message
-                .attachments
-                .iter()
-                .filter(|attachment| !attachment.is_image())
-                .map(|attachment| attachment.path.clone())
-        })
-        .collect();
+    let attachments = request_attachments(&request.messages);
     let mut files = file_map(&request.files);
     let mut last_command_ms = request.last_command_ms;
     let mut ctx = ToolContext {
@@ -237,20 +280,20 @@ pub fn run(
             return Ok(RunOutcome::Stopped);
         }
         emitter.round(round_index)?;
+        inject_hint(
+            &mut messages,
+            &specs,
+            &config,
+            request,
+            &mut last_budget,
+            emitter,
+        )?;
         let RoundResult {
             outcome,
             calls,
             assistant_text,
             reasoning_content,
-        } = stream_round(
-            &messages,
-            &specs,
-            request.provider.as_deref(),
-            request.model.as_deref(),
-            request.reasoning_effort,
-            control,
-            emitter,
-        )?;
+        } = stream_round(&messages, &specs, &config, control, emitter)?;
         if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
@@ -258,13 +301,7 @@ pub fn run(
         let reasoning_text = reasoning_content.trim();
         let reasoning = (!reasoning_text.is_empty()).then_some(reasoning_text);
         if matches!(outcome, Outcome::Length) {
-            if !assistant_text.is_empty() || reasoning.is_some() {
-                messages.push(ProviderMessage::assistant_with_reasoning(
-                    &assistant_text,
-                    reasoning,
-                ));
-            }
-            messages.push(ProviderMessage::user(CONTINUE_PROMPT));
+            push_length_continue(&mut messages, &assistant_text, reasoning);
             continue;
         }
         let mut ordered = collect_calls(calls, &mut next_call_id);
@@ -272,6 +309,18 @@ pub fn run(
             call.arguments = canonical_tool_arguments(&call.arguments);
         }
         if ordered.is_empty() {
+            maybe_auto_compact(
+                request,
+                &messages,
+                &specs,
+                &config,
+                FinalTurn {
+                    text: &assistant_text,
+                    reasoning: reasoning.unwrap_or(""),
+                },
+                control,
+                emitter,
+            )?;
             return Ok(RunOutcome::Done);
         }
         if let Some(question) = ordered.iter().find(|call| call.name == "question") {
@@ -376,6 +425,20 @@ fn with_workspace_note(
     messages
 }
 
+fn push_length_continue(
+    messages: &mut Vec<ProviderMessage>,
+    assistant_text: &str,
+    reasoning: Option<&str>,
+) {
+    if !assistant_text.is_empty() || reasoning.is_some() {
+        messages.push(ProviderMessage::assistant_with_reasoning(
+            assistant_text,
+            reasoning,
+        ));
+    }
+    messages.push(ProviderMessage::user(CONTINUE_PROMPT));
+}
+
 struct RoundResult {
     outcome: Outcome,
     calls: BTreeMap<usize, ProviderToolCall>,
@@ -386,9 +449,7 @@ struct RoundResult {
 fn stream_round(
     messages: &[ProviderMessage],
     specs: &[ToolSpec],
-    provider: Option<&str>,
-    model: Option<&str>,
-    effort: Option<rin_core::models::ReasoningEffort>,
+    config: &config::ProviderConfig,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<RoundResult, String> {
@@ -438,12 +499,10 @@ fn stream_round(
                 }
             }
         };
-        provider::stream_completion(
+        provider::stream_completion_with_config(
             messages,
             specs,
-            provider,
-            model,
-            effort,
+            config,
             control.cancel_token(),
             &mut on_event,
         )?
@@ -454,6 +513,21 @@ fn stream_round(
         assistant_text,
         reasoning_content,
     })
+}
+
+fn request_attachments(messages: &[ChatMessage]) -> Vec<String> {
+    // Only file attachments enter the tool whitelist: image paths stay visual context and
+    // must not be overwritten in the CAS by file tools.
+    messages
+        .iter()
+        .flat_map(|message| {
+            message
+                .attachments
+                .iter()
+                .filter(|attachment| !attachment.is_image())
+                .map(|attachment| attachment.path.clone())
+        })
+        .collect()
 }
 
 fn file_map(files: &[FileStamp]) -> HashMap<String, String> {
@@ -516,6 +590,200 @@ fn execute_call(
     Ok(outcome)
 }
 
+fn inject_hint(
+    messages: &mut Vec<ProviderMessage>,
+    specs: &[ToolSpec],
+    config: &config::ProviderConfig,
+    request: &ChatRequest,
+    last_percent: &mut u8,
+    emitter: &mut dyn Emitter,
+) -> Result<(), String> {
+    let percent = budget::budget_percent(
+        budget::estimate_tokens(messages, specs),
+        config.context_window,
+    );
+    if !budget::should_inject(*last_percent, percent) {
+        return Ok(());
+    }
+    let body = budget::budget_hint(percent, request.auto_compact, request.compact_threshold);
+    emitter.hint(&body)?;
+    messages.push(ProviderMessage::system(&body));
+    *last_percent = percent;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct FinalTurn<'a> {
+    text: &'a str,
+    reasoning: &'a str,
+}
+
+fn maybe_auto_compact(
+    request: &ChatRequest,
+    messages: &[ProviderMessage],
+    specs: &[ToolSpec],
+    config: &config::ProviderConfig,
+    turn: FinalTurn<'_>,
+    control: &StreamControl,
+    emitter: &mut dyn Emitter,
+) -> Result<(), String> {
+    if !request.auto_compact
+        || !request
+            .messages
+            .iter()
+            .any(|message| message.role != ChatRole::System)
+    {
+        return Ok(());
+    }
+    let tokens = budget::estimate_tokens(messages, specs)
+        .saturating_add(budget::estimate_text(turn.text))
+        .saturating_add(budget::estimate_text(turn.reasoning));
+    let percent = budget::budget_percent(tokens, config.context_window);
+    if percent < request.compact_threshold {
+        return Ok(());
+    }
+    let transcript = compact_transcript_provider(messages, turn.text, turn.reasoning);
+    if transcript.trim().is_empty() {
+        return Ok(());
+    }
+    let summary = match summarize(&transcript, config, control.cancel_token()) {
+        Ok(Some(summary)) => summary,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("rin: auto-compaction failed: {error}");
+            return Ok(());
+        }
+    };
+    let summary = summary.trim();
+    if !summary.is_empty() {
+        emitter.compacted(summary)?;
+    }
+    Ok(())
+}
+
+fn summarize(
+    transcript: &str,
+    config: &config::ProviderConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let messages = compaction_messages(transcript);
+    let mut summary = String::new();
+    let mut on_event = |event: StreamEvent| -> Result<(), String> {
+        if let StreamEvent::Text(text) = event {
+            summary.push_str(&text);
+        }
+        Ok(())
+    };
+    let outcome =
+        provider::stream_completion_with_config(&messages, &[], config, cancel, &mut on_event)?;
+    if matches!(outcome, Outcome::Stopped) || cancel.load(Ordering::Relaxed) {
+        Ok(None)
+    } else {
+        Ok(Some(summary))
+    }
+}
+
+fn compaction_messages(transcript: &str) -> Vec<ProviderMessage> {
+    vec![
+        ProviderMessage::system(COMPACT_SYSTEM_PROMPT),
+        ProviderMessage::user(&format!(
+            "Summarize this conversation so far:\n\n{transcript}"
+        )),
+    ]
+}
+
+fn compact_transcript_messages(messages: &[ChatMessage]) -> String {
+    let mut transcript = String::new();
+    for message in messages {
+        match message.role {
+            ChatRole::User => push_transcript(&mut transcript, "User", &message.text),
+            ChatRole::Assistant => {
+                if let Some(reasoning) = message.reasoning_content.as_deref() {
+                    push_transcript(&mut transcript, "Thinking", reasoning);
+                }
+                push_transcript(&mut transcript, "Assistant", &message.text);
+            }
+            ChatRole::System => {
+                if is_compacted_context(&message.text) {
+                    push_transcript(&mut transcript, "Hint", &message.text);
+                }
+            }
+            ChatRole::Tool => {}
+        }
+    }
+    truncate_transcript(transcript)
+}
+
+fn compact_transcript_provider(
+    messages: &[ProviderMessage],
+    final_text: &str,
+    final_reasoning: &str,
+) -> String {
+    let mut transcript = String::new();
+    for message in messages {
+        match message.role {
+            "user" => {
+                if let Some(text) = &message.content {
+                    push_transcript(&mut transcript, "User", text);
+                }
+            }
+            "assistant" => {
+                if let Some(reasoning) = &message.reasoning_content {
+                    push_transcript(&mut transcript, "Thinking", reasoning);
+                }
+                if let Some(text) = &message.content {
+                    push_transcript(&mut transcript, "Assistant", text);
+                }
+            }
+            "system" => {
+                if let Some(text) = &message.content
+                    && is_compacted_context(text)
+                {
+                    push_transcript(&mut transcript, "Hint", text);
+                }
+            }
+            _ => {}
+        }
+    }
+    push_transcript(&mut transcript, "Thinking", final_reasoning);
+    push_transcript(&mut transcript, "Assistant", final_text);
+    truncate_transcript(transcript)
+}
+
+fn is_compacted_context(text: &str) -> bool {
+    let (title, _) = split_hint_body(text);
+    title == COMPACTED_CONTEXT_TITLE
+}
+
+fn push_transcript(transcript: &mut String, label: &str, text: &str) {
+    let body = strip_ansi(&strip_dsml_markup(text));
+    let body = body.trim();
+    if body.is_empty() {
+        return;
+    }
+    transcript.push_str(label);
+    transcript.push_str(":\n");
+    transcript.push_str(body);
+    transcript.push_str("\n\n");
+}
+
+fn truncate_transcript(mut transcript: String) -> String {
+    if transcript.chars().count() <= COMPACT_MAX_CHARS {
+        return transcript;
+    }
+    let head: String = transcript.chars().take(COMPACT_MAX_CHARS / 4).collect();
+    let tail: String = transcript
+        .chars()
+        .rev()
+        .take(COMPACT_MAX_CHARS * 3 / 4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    transcript = format!("{head}\n[...truncated...]\n{tail}");
+    transcript
+}
+
 fn provider_tool_content(tool: &str, outcome: &tools::ToolOutcome) -> String {
     let output = rin_core::ansi::strip_ansi(&outcome.output);
     if !outcome.ok && is_read_before_write_failure(tool, &output) {
@@ -541,7 +809,10 @@ fn terminal_timing(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_calls, provider_messages, provider_tool_content, with_workspace_note};
+    use super::{
+        collect_calls, compact_transcript_messages, provider_messages, provider_tool_content,
+        with_workspace_note,
+    };
     use crate::provider::{ProviderMessage, ProviderToolCall};
     use base64::Engine as _;
     use rin_core::{Attachment, AttachmentKind, ChatMessage, ChatRole, ChatToolCall};
@@ -619,6 +890,59 @@ mod tests {
             provider_tool_content("terminal", &terminal),
             "terminal grep, FAILED\nFile `a.rs` has not been read in this session."
         );
+    }
+
+    #[test]
+    fn strips_dsml_markup_from_compaction_transcript() {
+        let messages = vec![
+            ChatMessage::user("hello", &[]),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                text: "Done\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"terminal\"><｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+        ];
+        let transcript = compact_transcript_messages(&messages);
+        assert!(transcript.contains("hello"));
+        assert!(transcript.contains("Done"));
+        assert!(!transcript.contains("DSML"), "transcript: {transcript}");
+        assert!(!transcript.contains("pwd"), "transcript: {transcript}");
+    }
+
+    #[test]
+    fn omits_tool_traces_from_compaction_transcript() {
+        let messages = vec![
+            ChatMessage::user("hello", &[]),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                text: "Done".to_string(),
+                reasoning_content: Some("Thinking".to_string()),
+                tool_calls: vec![ChatToolCall {
+                    id: "call_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                text: "read, 2 lines\nbody".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_string()),
+                attachments: Vec::new(),
+            },
+        ];
+        let transcript = compact_transcript_messages(&messages);
+        assert!(transcript.contains("hello"));
+        assert!(transcript.contains("Done"));
+        assert!(transcript.contains("Thinking"));
+        assert!(!transcript.contains("read_file"));
+        assert!(!transcript.contains("body"));
     }
 
     #[test]

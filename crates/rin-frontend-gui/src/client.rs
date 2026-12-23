@@ -56,6 +56,10 @@ pub enum BackendEvent {
         title: String,
         detail: String,
     },
+    /// Context hint injected by the backend.
+    Hint { stream_id: u32, body: String },
+    /// Summary produced by backend auto-compaction.
+    Compacted { stream_id: u32, summary: String },
     /// Stream completion.
     Done {
         stream_id: u32,
@@ -279,6 +283,20 @@ fn stream_event(stream_id: u32, message: Message) -> Option<(BackendEvent, bool)
                 id: confirm.id,
                 title: confirm.title,
                 detail: confirm.detail,
+            },
+            false,
+        ),
+        Message::Hint(hint) if hint.stream_id == stream_id => (
+            BackendEvent::Hint {
+                stream_id,
+                body: hint.body,
+            },
+            false,
+        ),
+        Message::Compacted(compacted) if compacted.stream_id == stream_id => (
+            BackendEvent::Compacted {
+                stream_id,
+                summary: compacted.summary,
             },
             false,
         ),

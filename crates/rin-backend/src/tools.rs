@@ -91,6 +91,10 @@ pub trait Emitter {
     ) -> Result<(), String>;
     /// Replaces the live output of a running tool with a rendered snapshot.
     fn tool_output(&mut self, text: &str) -> Result<(), String>;
+    /// Sends an injected context hint.
+    fn hint(&mut self, body: &str) -> Result<(), String>;
+    /// Sends the summary produced by auto-compaction.
+    fn compacted(&mut self, summary: &str) -> Result<(), String>;
     /// Sends a blocking question element.
     fn question(&mut self, body: &str) -> Result<(), String>;
     /// Sends an input queue replacement.
@@ -1821,6 +1825,14 @@ mod tests {
 
         fn tool_output(&mut self, text: &str) -> Result<(), String> {
             self.snapshots.push(text.to_string());
+            Ok(())
+        }
+
+        fn hint(&mut self, _body: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn compacted(&mut self, _summary: &str) -> Result<(), String> {
             Ok(())
         }
 

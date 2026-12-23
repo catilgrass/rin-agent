@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -63,6 +63,12 @@ pub enum Opcode {
     IndexStatus = 18,
     /// Server project index status snapshot.
     IndexReport = 19,
+    /// Client compaction request.
+    Compact = 20,
+    /// Server injected context hint.
+    Hint = 21,
+    /// Server auto-compaction result.
+    Compacted = 22,
 }
 
 impl Opcode {
@@ -96,6 +102,9 @@ impl Opcode {
             17 => Some(Self::Preparing),
             18 => Some(Self::IndexStatus),
             19 => Some(Self::IndexReport),
+            20 => Some(Self::Compact),
+            21 => Some(Self::Hint),
+            22 => Some(Self::Compacted),
             _ => None,
         }
     }
@@ -153,6 +162,20 @@ pub struct ChatRequest {
     /// Wall-clock milliseconds of the latest terminal command in the context.
     #[serde(default)]
     pub last_command_ms: Option<u64>,
+    /// Whether the user enabled automatic context compaction.
+    #[serde(default = "default_auto_compact")]
+    pub auto_compact: bool,
+    /// Context budget percentage at which auto-compaction runs.
+    #[serde(default = "default_compact_threshold")]
+    pub compact_threshold: u8,
+}
+
+const fn default_auto_compact() -> bool {
+    true
+}
+
+const fn default_compact_threshold() -> u8 {
+    80
 }
 
 /// Client request to cancel an active stream.
@@ -396,6 +419,41 @@ pub struct CompleteRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+/// Client request to compact the conversation into a handoff summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRequest {
+    /// Client-allocated stream identifier.
+    pub stream_id: u32,
+    /// Chat messages to summarize.
+    pub messages: Vec<ChatMessage>,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Hint injected into the model context by the backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HintEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Hint element body.
+    pub body: String,
+}
+
+/// Summary produced by backend auto-compaction at the end of a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactedEvent {
+    /// Stream identifier.
+    pub stream_id: u32,
+    /// Summary text for the compacted context.
+    pub summary: String,
+}
+
 /// One protocol message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -439,6 +497,12 @@ pub enum Message {
     IndexReport(IndexReport),
     /// Client plain completion request without tools.
     Complete(CompleteRequest),
+    /// Client compaction request.
+    Compact(CompactRequest),
+    /// Server injected context hint.
+    Hint(HintEvent),
+    /// Server auto-compaction result.
+    Compacted(CompactedEvent),
 }
 
 /// Error returned when a frame cannot be encoded or decoded.
@@ -514,6 +578,9 @@ impl Message {
             Self::IndexStatus(_) => Opcode::IndexStatus,
             Self::IndexReport(_) => Opcode::IndexReport,
             Self::Complete(_) => Opcode::Complete,
+            Self::Compact(_) => Opcode::Compact,
+            Self::Hint(_) => Opcode::Hint,
+            Self::Compacted(_) => Opcode::Compacted,
         }
     }
 
@@ -545,6 +612,9 @@ impl Message {
             Self::IndexStatus(payload) => encode_payload(Opcode::IndexStatus, payload),
             Self::IndexReport(payload) => encode_payload(Opcode::IndexReport, payload),
             Self::Complete(payload) => encode_payload(Opcode::Complete, payload),
+            Self::Compact(payload) => encode_payload(Opcode::Compact, payload),
+            Self::Hint(payload) => encode_payload(Opcode::Hint, payload),
+            Self::Compacted(payload) => encode_payload(Opcode::Compacted, payload),
         }
     }
 }
@@ -604,6 +674,9 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::IndexStatus => Message::IndexStatus(decode_payload(payload)?),
         Opcode::IndexReport => Message::IndexReport(decode_payload(payload)?),
         Opcode::Complete => Message::Complete(decode_payload(payload)?),
+        Opcode::Compact => Message::Compact(decode_payload(payload)?),
+        Opcode::Hint => Message::Hint(decode_payload(payload)?),
+        Opcode::Compacted => Message::Compacted(decode_payload(payload)?),
     };
     Ok(Some(message))
 }
@@ -668,11 +741,12 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
-        FinishReason, FrameError, Hello, IndexReport, IndexStatusRequest, MAX_FRAME_BYTES, Message,
-        Opcode, PROTOCOL_VERSION, PreparingEvent, ProjectIndexReport, ProjectIndexState,
-        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent, ServerError, Stop,
-        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+        ChatRequest, CompactRequest, CompactedEvent, CompleteRequest, ConfirmEvent, ConfirmReply,
+        Delta, DeltaKind, Done, FinishReason, FrameError, Hello, HintEvent, IndexReport,
+        IndexStatusRequest, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION, PreparingEvent,
+        ProjectIndexReport, ProjectIndexState, QuestionEvent, QueueEvent, ReasoningEffort,
+        ReindexRequest, RoundEvent, ServerError, Stop, ToolCallEvent, ToolOutputEvent,
+        ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::attachments::{Attachment, AttachmentKind};
     use crate::document::{FileStamp, InputLock, Permission};
@@ -764,6 +838,8 @@ mod tests {
             files: Vec::new(),
             mcps: vec!["rin-mcp-manager".to_string()],
             last_command_ms: None,
+            auto_compact: true,
+            compact_threshold: 80,
         }));
     }
 
@@ -849,6 +925,22 @@ mod tests {
             provider: None,
             reasoning_effort: None,
         }));
+        round_trip(&Message::Compact(CompactRequest {
+            stream_id: 7,
+            messages: vec![ChatMessage::user("hello", &[])],
+            model: Some("model".to_string()),
+            provider: Some("deepseek".to_string()),
+            reasoning_effort: Some(ReasoningEffort::Low),
+        }));
+        round_trip(&Message::Hint(HintEvent {
+            stream_id: 7,
+            body: "Context budget\n\nCurrent context budget 25%, user has enabled auto-compaction (80%)."
+                .to_string(),
+        }));
+        round_trip(&Message::Compacted(CompactedEvent {
+            stream_id: 7,
+            summary: "Handoff summary".to_string(),
+        }));
     }
 
     #[test]
@@ -887,6 +979,8 @@ mod tests {
             files: Vec::new(),
             mcps: Vec::new(),
             last_command_ms: Some(1_700_000_000_000),
+            auto_compact: false,
+            compact_threshold: 75,
         }));
     }
 
@@ -920,6 +1014,8 @@ mod tests {
             }],
             mcps: Vec::new(),
             last_command_ms: None,
+            auto_compact: true,
+            compact_threshold: 80,
         }));
     }
 

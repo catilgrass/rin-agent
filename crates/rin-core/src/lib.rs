@@ -37,9 +37,10 @@ pub use directories::{
     load_pinned_directories, save_pinned_directories,
 };
 pub use document::{
-    DocumentError, Element, ElementKind, FileStamp, ForkInfo, FrontMatter, InputLock, Permission,
-    READ_BEFORE_WRITE_HINT, Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, hint_body,
-    is_read_before_write_failure, split_hint_body, tool_result_body, truncate_tool_result,
+    BUDGET_HINT_TITLE, COMPACTED_CONTEXT_TITLE, DocumentError, Element, ElementKind, FileStamp,
+    ForkInfo, FrontMatter, InputLock, Permission, READ_BEFORE_WRITE_HINT, Session,
+    TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, hint_body, is_read_before_write_failure,
+    split_hint_body, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
 pub use mcp::{
@@ -56,11 +57,12 @@ pub use models::{
 pub use opening::{Skill, build_opening, build_project_opening, list_skills};
 pub use paths::{cas_dir, config_dir, home_dir, sessions_dir};
 pub use protocol::{
-    ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, DEFAULT_HOST, DEFAULT_PORT, Delta,
-    DeltaKind, Done, FinishReason, FrameError, Hello, IndexReport, IndexStatusRequest,
-    MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION, PreparingEvent, ProjectIndexReport,
-    ProjectIndexState, QuestionEvent, QueueEvent, ReindexRequest, RoundEvent, ServerError, Stop,
-    ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+    ChatRequest, CompactRequest, CompactedEvent, CompleteRequest, ConfirmEvent, ConfirmReply,
+    DEFAULT_HOST, DEFAULT_PORT, Delta, DeltaKind, Done, FinishReason, FrameError, Hello, HintEvent,
+    IndexReport, IndexStatusRequest, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
+    PreparingEvent, ProjectIndexReport, ProjectIndexState, QuestionEvent, QueueEvent,
+    ReindexRequest, RoundEvent, ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent,
+    Welcome, read_message, write_message,
 };
 pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
 pub use request::{

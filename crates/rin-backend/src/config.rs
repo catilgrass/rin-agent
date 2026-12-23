@@ -57,6 +57,8 @@ pub struct ProviderConfig {
     pub api_key: Option<String>,
     /// Reasoning effort sent with the request.
     pub reasoning_effort: ReasoningEffort,
+    /// Context window of the resolved model in tokens.
+    pub context_window: u32,
 }
 
 /// Loads provider settings with optional provider, model and effort overrides.
@@ -145,6 +147,7 @@ fn from_resolved(
         url,
         api_key,
         reasoning_effort: resolved.effort,
+        context_window: resolved.context_window,
     })
 }
 
@@ -188,6 +191,7 @@ fn resolve_legacy(
         url: chat_completions_url(&base),
         api_key,
         reasoning_effort: effort.unwrap_or_default(),
+        context_window: models::DEFAULT_CONTEXT_WINDOW,
     })
 }
 

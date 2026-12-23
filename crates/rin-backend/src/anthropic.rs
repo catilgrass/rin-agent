@@ -405,6 +405,7 @@ mod tests {
             url: "http://example.test/v1/messages".to_string(),
             api_key: Some("secret".to_string()),
             reasoning_effort: ReasoningEffort::High,
+            context_window: 1_000_000,
         }
     }
 
