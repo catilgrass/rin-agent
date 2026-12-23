@@ -1395,11 +1395,12 @@ fn config_as_value(config: &McpConfig) -> Value {
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 mod tests {
+    #[cfg(windows)]
+    use super::shell_command;
     use super::{
         McpConfig, McpServer, McpStatus, McpTransport, bindings_for, call_tool, config_schema,
         create_config_in, delete_config_in, internal_mcps, load_configs_in, manager_call,
-        probe_status, resolve_cwd, shell_command, update_config_in, usage_for_server,
-        validate_config,
+        probe_status, resolve_cwd, update_config_in, usage_for_server, validate_config,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
