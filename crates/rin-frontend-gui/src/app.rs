@@ -15,9 +15,9 @@ use gpui::{
     ExternalPaths, FocusHandle, Focusable as _, FollowMode, FontStyle, FontWeight, HighlightStyle,
     Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
-    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    StyledText, Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
     WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px, relative,
     rgb, svg,
 };
@@ -212,6 +212,7 @@ enum Overlay {
     Usage,
     Sessions,
     Models,
+    Help,
 }
 
 /// Open state of a popup menu.
@@ -265,6 +266,127 @@ impl FoldState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Element(usize),
+}
+
+/// Direction of a keyboard page or smooth scroll step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollDirection {
+    Up,
+    Down,
+}
+
+/// Three keyboard scrolling speeds selected with Shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollSpeed {
+    Slow,
+    Medium,
+    Fast,
+}
+
+impl ScrollSpeed {
+    const fn next(self) -> Self {
+        match self {
+            Self::Slow => Self::Medium,
+            Self::Medium => Self::Fast,
+            Self::Fast => Self::Slow,
+        }
+    }
+
+    const fn page_factor(self) -> f32 {
+        match self {
+            Self::Slow => 0.55,
+            Self::Medium => 0.85,
+            Self::Fast => 1.25,
+        }
+    }
+
+    const fn smooth_px(self) -> f32 {
+        match self {
+            Self::Slow => 24.,
+            Self::Medium => 48.,
+            Self::Fast => 96.,
+        }
+    }
+}
+
+/// Keyboard scroll and transient element action state in the session scrollview.
+struct ContextViewState {
+    selected: Option<usize>,
+    speed: ScrollSpeed,
+    last_jump: Option<(ScrollDirection, Instant)>,
+    delete_pending: Option<usize>,
+    fork_pending: Option<(usize, Instant)>,
+}
+
+impl Default for ContextViewState {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            speed: ScrollSpeed::Medium,
+            last_jump: None,
+            delete_pending: None,
+            fork_pending: None,
+        }
+    }
+}
+
+impl ContextViewState {
+    fn for_elements(count: usize) -> Self {
+        let mut state = Self::default();
+        state.reset_for_elements(count);
+        state
+    }
+
+    const fn reset_for_elements(&mut self, count: usize) {
+        self.selected = count.checked_sub(1);
+        self.last_jump = None;
+        self.delete_pending = None;
+        self.fork_pending = None;
+    }
+
+    const fn inserted(&mut self, index: usize) {
+        if let Some(selected) = self.selected
+            && selected >= index
+        {
+            self.selected = Some(selected + 1);
+            self.delete_pending = None;
+            self.fork_pending = None;
+        }
+    }
+
+    fn removed(&mut self, index: usize, remaining: usize) {
+        self.selected = match self.selected {
+            Some(selected) if selected == index => {
+                remaining.checked_sub(1).map(|last| index.min(last))
+            }
+            Some(selected) if selected > index => Some(selected - 1),
+            other => other,
+        };
+        if let Some(selected) = self.selected
+            && selected >= remaining
+        {
+            self.selected = remaining.checked_sub(1);
+        }
+        self.last_jump = None;
+        self.delete_pending = None;
+        self.fork_pending = None;
+    }
+}
+
+fn is_context_double_press(
+    last: Option<(ScrollDirection, Instant)>,
+    direction: ScrollDirection,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(last_direction, at)| {
+        last_direction == direction && now.saturating_duration_since(at) <= CONTEXT_DOUBLE_PRESS
+    })
+}
+
+fn is_context_fork_second(last: Option<(usize, Instant)>, index: usize, now: Instant) -> bool {
+    last.is_some_and(|(last_index, at)| {
+        last_index == index && now.saturating_duration_since(at) <= CONTEXT_FORK_PRESS
+    })
 }
 
 /// Live inline editor for one context element.
@@ -363,6 +485,11 @@ struct ProviderRefresh {
     error: Option<String>,
 }
 
+/// How long two up/down presses count as a jump to the top or bottom.
+const CONTEXT_DOUBLE_PRESS: Duration = Duration::from_millis(450);
+/// How long two f presses count as a fork key sequence.
+const CONTEXT_FORK_PRESS: Duration = Duration::from_millis(600);
+
 /// Which context block the delete popup targets.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeleteTarget {
@@ -376,6 +503,238 @@ enum SheetFormKind {
     NewDirectory,
     NewMcp,
     RenameSession,
+}
+
+/// One keyboard-navigable region in the sessions management sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagementRegion {
+    Directories,
+    Mcp,
+    Sessions,
+}
+
+impl ManagementRegion {
+    const ALL: [Self; 3] = [Self::Directories, Self::Mcp, Self::Sessions];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Moves to the neighboring region, wrapping at both ends.
+    const fn step(self, delta: isize) -> Self {
+        if delta < 0 {
+            match self {
+                Self::Directories => Self::Sessions,
+                Self::Mcp => Self::Directories,
+                Self::Sessions => Self::Mcp,
+            }
+        } else {
+            match self {
+                Self::Directories => Self::Mcp,
+                Self::Mcp => Self::Sessions,
+                Self::Sessions => Self::Directories,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManagementItem {
+    Directory(String),
+    InternalMcp(String),
+    McpConfig(String),
+    SessionFolder(PathBuf),
+    Session(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagementCommand {
+    Up,
+    Down,
+    Activate,
+    Delete,
+    Create,
+    Edit,
+    Pause,
+    CancelDelete,
+    ToggleMultiSelect,
+}
+
+fn management_command(key: &str) -> Option<ManagementCommand> {
+    match key {
+        "up" => Some(ManagementCommand::Up),
+        "down" => Some(ManagementCommand::Down),
+        "enter" => Some(ManagementCommand::Activate),
+        "d" | "delete" | "del" => Some(ManagementCommand::Delete),
+        "a" => Some(ManagementCommand::Create),
+        "i" | "f2" => Some(ManagementCommand::Edit),
+        "g" => Some(ManagementCommand::ToggleMultiSelect),
+        "space" => Some(ManagementCommand::Pause),
+        "escape" => Some(ManagementCommand::CancelDelete),
+        _ => None,
+    }
+}
+
+const fn management_item_deletable(item: &ManagementItem) -> bool {
+    matches!(
+        item,
+        ManagementItem::Directory(_) | ManagementItem::McpConfig(_) | ManagementItem::Session(_)
+    )
+}
+
+const fn management_item_editable(item: &ManagementItem) -> bool {
+    matches!(
+        item,
+        ManagementItem::McpConfig(_) | ManagementItem::Session(_)
+    )
+}
+
+fn arm_or_confirm_delete<T: Clone + PartialEq>(pending: &mut Option<T>, selected: T) -> Option<T> {
+    if pending.as_ref() == Some(&selected) {
+        *pending = None;
+        Some(selected)
+    } else {
+        *pending = Some(selected);
+        None
+    }
+}
+
+fn delete_pending_matches_item(
+    pending: Option<&ManagementDeletePending>,
+    item: &ManagementItem,
+) -> bool {
+    match pending {
+        Some(ManagementDeletePending::Item(pending)) => pending == item,
+        Some(ManagementDeletePending::Sessions(paths)) => match item {
+            ManagementItem::Session(path) => paths.contains(path),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+const fn cycle_index(current: usize, len: usize, delta: isize) -> usize {
+    if delta < 0 {
+        (current + len - 1) % len
+    } else {
+        (current + 1) % len
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManagementDeletePending {
+    Item(ManagementItem),
+    Sessions(Vec<PathBuf>),
+}
+
+struct ManagementState {
+    region: ManagementRegion,
+    indices: [usize; 3],
+    scroll: ScrollHandle,
+    scroll_pending: bool,
+    delete_pending: Option<ManagementDeletePending>,
+}
+
+impl Default for ManagementState {
+    fn default() -> Self {
+        Self {
+            region: ManagementRegion::Directories,
+            indices: [0; 3],
+            scroll: ScrollHandle::new(),
+            scroll_pending: false,
+            delete_pending: None,
+        }
+    }
+}
+
+fn step_management_selection(
+    counts: [usize; 3],
+    region: ManagementRegion,
+    mut indices: [usize; 3],
+    delta: isize,
+) -> Option<(ManagementRegion, [usize; 3])> {
+    let total: usize = counts.iter().sum();
+    if total == 0 || delta == 0 {
+        return None;
+    }
+    let current_region = region.index();
+    let current = if counts[current_region] > 0 {
+        let index = indices[current_region].min(counts[current_region] - 1);
+        Some(counts[..current_region].iter().sum::<usize>() + index)
+    } else {
+        None
+    };
+    let next = if let Some(position) = current {
+        let next = if delta < 0 {
+            position.saturating_sub(delta.unsigned_abs())
+        } else {
+            position
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+                .min(total - 1)
+        };
+        if next == position {
+            return None;
+        }
+        next
+    } else if delta > 0 {
+        let next_region = (current_region + 1..counts.len()).find(|&r| counts[r] > 0)?;
+        counts[..next_region].iter().sum::<usize>()
+    } else {
+        let next_region = (0..current_region).rev().find(|&r| counts[r] > 0)?;
+        counts[..next_region].iter().sum::<usize>() + counts[next_region] - 1
+    };
+    let mut remaining = next;
+    for (index, &count) in counts.iter().enumerate() {
+        if remaining < count {
+            indices[index] = remaining;
+            return Some((ManagementRegion::ALL[index], indices));
+        }
+        remaining -= count;
+    }
+    None
+}
+
+fn visible_session_node_count(nodes: &[SessionNode], collapsed: &BTreeSet<PathBuf>) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            SessionNode::Session(_) => 1,
+            SessionNode::Folder(folder) => {
+                1 + if collapsed.contains(&folder.path) {
+                    0
+                } else {
+                    visible_session_node_count(&folder.children, collapsed)
+                }
+            }
+        })
+        .sum()
+}
+
+fn visible_session_items(
+    nodes: &[SessionNode],
+    collapsed: &BTreeSet<PathBuf>,
+) -> Vec<ManagementItem> {
+    let mut items = Vec::new();
+    push_visible_session_items(nodes, collapsed, &mut items);
+    items
+}
+
+fn push_visible_session_items(
+    nodes: &[SessionNode],
+    collapsed: &BTreeSet<PathBuf>,
+    items: &mut Vec<ManagementItem>,
+) {
+    for node in nodes {
+        match node {
+            SessionNode::Session(file) => items.push(ManagementItem::Session(file.path.clone())),
+            SessionNode::Folder(folder) => {
+                items.push(ManagementItem::SessionFolder(folder.path.clone()));
+                if !collapsed.contains(&folder.path) {
+                    push_visible_session_items(&folder.children, collapsed, items);
+                }
+            }
+        }
+    }
 }
 
 /// Inline form in the sessions sheet for a session name or directory path.
@@ -405,10 +764,20 @@ struct McpForm {
 struct SheetSection {
     icon: Svg,
     name: &'static str,
+    region: ManagementRegion,
     hint: Option<&'static str>,
     new_tip: &'static str,
     kind: SheetFormKind,
     multi: bool,
+}
+
+struct SheetChrome {
+    width: Pixels,
+    icon: Svg,
+    title: &'static str,
+    footer: Option<AnyElement>,
+    scroll_handle: Option<ScrollHandle>,
+    session_drop_root: Option<PathBuf>,
 }
 
 /// Session state loaded when the view starts.
@@ -1039,6 +1408,44 @@ struct SlashCompletion {
     dismissed: bool,
 }
 
+/// One executable colon-command action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandAction {
+    Help,
+    Compact,
+    Think(ReasoningEffort),
+    Model { provider: String, model: String },
+    Theme { dark: bool },
+    AutoCompactToggle,
+    AutoCompact { enabled: bool },
+    AutoCompactThreshold(u8),
+}
+
+/// One candidate shown by the colon command bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandCandidate {
+    label: String,
+    detail: String,
+    action: CommandAction,
+}
+
+/// Model metadata needed to build `:model` candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandModel {
+    provider: String,
+    model: String,
+    provider_name: String,
+    model_name: String,
+}
+
+/// Active bottom-docked command bar state.
+struct CommandLine {
+    input: Entity<TextareaState>,
+    _subscription: Subscription,
+    selected: usize,
+    error: Option<String>,
+}
+
 impl SlashCompletion {
     const fn new(skills: Vec<Skill>) -> Self {
         Self {
@@ -1385,6 +1792,7 @@ pub struct RinView {
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
+    command_line: Option<CommandLine>,
     pending_attachments: Vec<Attachment>,
     models: ModelsConfig,
     selection: ModelSelection,
@@ -1397,6 +1805,7 @@ pub struct RinView {
     slash: SlashCompletion,
     editing: Option<ElementEditor>,
     context_list: ListState,
+    context_view: ContextViewState,
     stick: bool,
     live: Option<LiveStream>,
     title_stream: Option<TitleStream>,
@@ -1423,6 +1832,7 @@ pub struct RinView {
     index_report: Option<IndexReport>,
     index_error: Option<String>,
     overlay: Overlay,
+    management: ManagementState,
     settings: Settings,
     threshold: Entity<SliderState>,
     threshold_percent: u8,
@@ -1435,11 +1845,14 @@ pub struct RinView {
 }
 
 impl RinView {
-    fn subscribe_completion_keys(cx: &mut Context<'_, Self>) -> Subscription {
+    fn subscribe_window_keys(cx: &mut Context<'_, Self>) -> Subscription {
         let view = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
             let handled = view
-                .update(cx, |view, cx| view.on_completion_key(event, window, cx))
+                .update(cx, |view, cx| {
+                    view.on_completion_key(event, window, cx)
+                        || view.on_navigation_key(event, window, cx)
+                })
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
@@ -1496,6 +1909,7 @@ impl RinView {
                 this.on_input_event(input, window, event, cx);
             },
         );
+        input.update(cx, |state, cx| state.focus(window, cx));
         (input, subscription)
     }
 
@@ -1539,24 +1953,23 @@ impl RinView {
         let start_minimized = ui_state.window_minimized && window_style != WindowStyle::TilingWm;
         let initial_queue = startup.session.input.clone();
         let (input, subscription) = Self::new_input_state(window, &initial_queue, cx);
-        let slash_subscription = Self::subscribe_completion_keys(cx);
+        let slash_subscription = Self::subscribe_window_keys(cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = Self::quit_subscription(cx);
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
         let (pinned_dirs, pinned_error) = pinned_directories_or_error();
         let mcp_configs = mcp::load_configs();
-        input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
         let context_list = context_list_for(&startup.session);
         let mut usage = sample::UsageCache::new(&startup.session);
         usage.set_tail(usage_tail_for(&startup.session));
-        // The first frame measures Markdown after the initial scroll request, so one follow-up
-        // pass keeps the bottom pinned once the real content height is known.
+        // The first frame measures Markdown after the initial scroll request, so one follow-up pass keeps the bottom pinned.
         cx.on_next_frame(window, move |this, window, cx| {
             this.finish_startup(window, cx, start_minimized);
         });
         let mut view = Self {
+            context_view: ContextViewState::for_elements(startup.session.elements.len()),
             session: startup.session,
             current_session: startup.path,
             session_tree: startup.tree,
@@ -1569,6 +1982,7 @@ impl RinView {
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
+            command_line: None,
             pending_attachments: Vec::new(),
             models: models_config,
             selection,
@@ -1607,6 +2021,7 @@ impl RinView {
             index_report: None,
             index_error: None,
             overlay: Overlay::None,
+            management: ManagementState::default(),
             settings: Settings { auto_compact: true },
             threshold,
             threshold_percent: 80,
@@ -1894,6 +2309,711 @@ impl RinView {
         }
     }
 
+    fn command_candidates(&self, cx: &Context<'_, Self>) -> Vec<CommandCandidate> {
+        let text = self
+            .command_line
+            .as_ref()
+            .map_or_else(String::new, |line| line.input.read(cx).value().to_string());
+        let models: Vec<CommandModel> = models::available_models(&self.models)
+            .into_iter()
+            .filter(|entry| self.model_picker_shows(entry))
+            .map(|entry| CommandModel {
+                provider: entry.provider,
+                model: entry.model,
+                provider_name: entry.provider_name,
+                model_name: entry.model_name,
+            })
+            .collect();
+        filter_command_candidates(command_candidates_for(&models), &text)
+    }
+
+    fn open_command_line(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                this.on_command_line_event(event, window, cx);
+            },
+        );
+        input.update(cx, |state, cx| {
+            state.set_value(":", window, cx);
+            state.set_selected_range(1..1, cx);
+            state.focus(window, cx);
+        });
+        self.command_line = Some(CommandLine {
+            input,
+            _subscription: subscription,
+            selected: 0,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn on_command_line_event(
+        &mut self,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                if let Some(line) = self.command_line.as_mut() {
+                    line.selected = 0;
+                    line.error = None;
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => self.execute_command_line(window, cx),
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    fn on_command_line_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return false;
+        }
+        match key.as_str() {
+            "escape" => {
+                self.command_line = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            "up" | "down" => {
+                let count = self.command_candidates(cx).len();
+                if let Some(line) = self.command_line.as_mut()
+                    && count > 0
+                {
+                    line.selected = if key == "up" {
+                        (line.selected + count - 1) % count
+                    } else {
+                        (line.selected + 1) % count
+                    };
+                    line.error = None;
+                }
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.execute_command_line(window, cx);
+                true
+            }
+            "tab" => {
+                self.accept_command_candidate(window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn accept_command_candidate(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let candidates = self.command_candidates(cx);
+        let selected = self.command_line.as_ref().map_or(0, |line| line.selected);
+        let Some(candidate) = candidates.get(selected).cloned() else {
+            return;
+        };
+        let label = candidate.label;
+        let cursor = label.len();
+        if let Some(line) = self.command_line.as_mut() {
+            line.input.update(cx, |state, cx| {
+                state.set_value(label, window, cx);
+                state.set_selected_range(cursor..cursor, cx);
+            });
+            line.selected = 0;
+            line.error = None;
+        }
+        cx.notify();
+    }
+
+    fn execute_command_line(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let candidates = self.command_candidates(cx);
+        let selected = self.command_line.as_ref().map_or(0, |line| line.selected);
+        let Some(candidate) = candidates
+            .get(selected.min(candidates.len().saturating_sub(1)))
+            .cloned()
+        else {
+            if let Some(line) = self.command_line.as_mut() {
+                line.error = Some("No matching command".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        self.run_command(candidate.action, window, cx);
+    }
+
+    fn execute_command_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let candidates = self.command_candidates(cx);
+        if let Some(candidate) = candidates.get(index).cloned() {
+            self.run_command(candidate.action, window, cx);
+        }
+    }
+
+    fn run_command(
+        &mut self,
+        action: CommandAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.command_line = None;
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        self.focus.focus(window, cx);
+        match action {
+            CommandAction::Help => {
+                self.overlay = Overlay::Help;
+            }
+            CommandAction::Compact => self.compact_now(window, cx),
+            CommandAction::Think(effort) => self.on_effort_pick(effort, cx),
+            CommandAction::Model { provider, model } => {
+                self.on_model_pick(provider, model, cx);
+            }
+            CommandAction::Theme { dark } => {
+                self.theme = if dark {
+                    ThemePreference::Dark
+                } else {
+                    ThemePreference::Light
+                };
+                let dark = self
+                    .theme
+                    .resolve(theme::appearance_is_dark(window.appearance()));
+                self.apply_theme(dark, cx);
+                self.persist_ui_state();
+            }
+            CommandAction::AutoCompactToggle => {
+                self.settings.auto_compact = !self.settings.auto_compact;
+            }
+            CommandAction::AutoCompact { enabled } => {
+                self.settings.auto_compact = enabled;
+            }
+            CommandAction::AutoCompactThreshold(value) => {
+                if (50..=95).contains(&value) {
+                    self.threshold_percent = value;
+                    let value = f32::from(value);
+                    self.threshold.update(cx, |state, cx| {
+                        state.set_value(value, window, cx);
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_navigation_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        if self.delete_confirm.is_some()
+            || self.model_picker.is_open()
+            || self.effort_menu.is_open()
+        {
+            return false;
+        }
+        if self.command_line.is_some() {
+            return self.on_command_line_key(event, window, cx);
+        }
+        if self.overlay == Overlay::Help {
+            if key == "escape" && !modifiers.modified() {
+                self.overlay = Overlay::None;
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+            return true;
+        }
+        if self.sheet_form.is_some() {
+            return self.on_sheet_form_key(&key, modifiers.modified(), window, cx);
+        }
+        if self.mcp_form.is_some() {
+            return self.on_mcp_form_key(&key, modifiers.modified(), window, cx);
+        }
+        if self.provider_form.is_some() || self.provider_editor.is_some() {
+            return self.on_provider_form_key(&key, modifiers.modified(), window, cx);
+        }
+        if self.editing.is_some() {
+            if !modifiers.modified() && key == "escape" {
+                self.cancel_edit(cx);
+                self.focus.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        let input_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.shift
+            && !modifiers.platform
+            && !modifiers.function
+        {
+            if self.overlay == Overlay::Sessions && matches!(key.as_str(), "up" | "down") {
+                self.switch_management_region(if key == "up" { -1 } else { 1 }, cx);
+                return true;
+            }
+            return false;
+        }
+        if self.overlay == Overlay::Sessions {
+            if modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && !modifiers.platform
+                && !modifiers.function
+            {
+                match key.as_str() {
+                    "n" => {
+                        self.open_management_create(window, cx);
+                        return true;
+                    }
+                    "a" => {
+                        self.enter_multi_select_all(cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if !modifiers.modified() && self.handle_management_key(&key, window, cx) {
+                return true;
+            }
+        }
+        if self.overlay != Overlay::None && !modifiers.modified() && key == "escape" {
+            self.dismiss_overlay(true, window, cx);
+            return true;
+        }
+        if modifiers.modified() {
+            return false;
+        }
+        match key.as_str() {
+            "left" | "right" => {
+                if self.overlay == Overlay::None && input_focused {
+                    return false;
+                }
+                let target = if key == "left" {
+                    Overlay::Sessions
+                } else {
+                    Overlay::Models
+                };
+                self.toggle_overlay_from_navigation(target, window, cx);
+                true
+            }
+            "escape" if self.overlay == Overlay::None && input_focused => {
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_sheet_form_key(
+        &mut self,
+        key: &str,
+        modified: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if modified {
+            return false;
+        }
+        match key {
+            "escape" => {
+                self.sheet_form = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.submit_sheet_form(window, cx);
+                if self.sheet_form.is_none() && self.overlay == Overlay::Sessions {
+                    self.focus.focus(window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_mcp_form_key(
+        &mut self,
+        key: &str,
+        modified: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if modified {
+            return false;
+        }
+        match key {
+            "escape" => {
+                self.mcp_form = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.submit_mcp_form(cx);
+                if self.mcp_form.is_none() && self.overlay == Overlay::Sessions {
+                    self.focus.focus(window, cx);
+                }
+                true
+            }
+            "up" => {
+                self.move_mcp_form_focus(-1, window, cx);
+                true
+            }
+            "down" => {
+                self.move_mcp_form_focus(1, window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_provider_form_key(
+        &mut self,
+        key: &str,
+        modified: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if modified || key != "escape" {
+            return false;
+        }
+        self.provider_form = None;
+        self.provider_editor = None;
+        self.provider_refresh = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn move_mcp_form_focus(&self, delta: isize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(form) = self.mcp_form.as_ref() else {
+            return;
+        };
+        let fields = [
+            form.name.clone(),
+            form.url.clone(),
+            form.start.clone(),
+            form.stop.clone(),
+            form.process.clone(),
+            form.cwd.clone(),
+        ];
+        let Some(current) = fields
+            .iter()
+            .position(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        else {
+            fields[0].update(cx, |state, cx| state.focus(window, cx));
+            return;
+        };
+        let len = fields.len();
+        let next = cycle_index(current, len, delta);
+        fields[next].update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    fn handle_management_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(command) = management_command(key) else {
+            return false;
+        };
+        match command {
+            ManagementCommand::Up => self.move_management_selection(-1, cx),
+            ManagementCommand::Down => self.move_management_selection(1, cx),
+            ManagementCommand::Activate => {
+                if self.multi_select {
+                    self.toggle_management_checked(cx);
+                } else {
+                    self.activate_management_selected(window, cx);
+                }
+                true
+            }
+            ManagementCommand::Delete => {
+                self.handle_management_delete_key(window, cx);
+                true
+            }
+            ManagementCommand::Create => {
+                self.open_management_create(window, cx);
+                true
+            }
+            ManagementCommand::Edit => {
+                if self.multi_select {
+                    return false;
+                }
+                self.edit_management_selected(window, cx);
+                true
+            }
+            ManagementCommand::ToggleMultiSelect => {
+                self.on_toggle_multi_select(cx);
+                true
+            }
+            ManagementCommand::Pause => {
+                self.pause_management_selected(cx);
+                true
+            }
+            ManagementCommand::CancelDelete => {
+                if self.management.delete_pending.take().is_some() {
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn activate_management_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
+        let Some(item) = self.selected_management_item() else {
+            return;
+        };
+        match item {
+            ManagementItem::Directory(path) => self.on_add_project(&path, cx),
+            ManagementItem::InternalMcp(name) | ManagementItem::McpConfig(name) => {
+                self.on_add_mcp(&name, cx);
+            }
+            ManagementItem::SessionFolder(path) => self.on_toggle_folder(path, cx),
+            ManagementItem::Session(path) => self.open_session(path, window, cx),
+        }
+    }
+
+    fn open_management_create(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
+        let kind = match self.management.region {
+            ManagementRegion::Directories => SheetFormKind::NewDirectory,
+            ManagementRegion::Mcp => SheetFormKind::NewMcp,
+            ManagementRegion::Sessions => SheetFormKind::NewSession,
+        };
+        self.on_toggle_sheet_form(kind, window, cx);
+    }
+
+    fn edit_management_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
+        let Some(item) = self.selected_management_item() else {
+            return;
+        };
+        if !management_item_editable(&item) {
+            return;
+        }
+        match item {
+            ManagementItem::McpConfig(name) => self.on_edit_mcp(&name, window, cx),
+            ManagementItem::Session(path) => self.start_rename(path, window, cx),
+            _ => {}
+        }
+    }
+
+    fn pause_management_selected(&mut self, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
+        let Some(ManagementItem::Session(path)) = self.selected_management_item() else {
+            return;
+        };
+        if self.session_is_running(&path) {
+            self.pause_session(&path, cx);
+        }
+    }
+
+    fn toggle_management_checked(&mut self, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
+        if let Some(ManagementItem::Session(path)) = self.selected_management_item() {
+            self.on_toggle_checked(path, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn enter_multi_select_all(&mut self, cx: &mut Context<'_, Self>) {
+        self.multi_select = true;
+        self.management.region = ManagementRegion::Sessions;
+        self.management.scroll_pending = true;
+        self.management.delete_pending = None;
+        self.sheet_form = None;
+        self.mcp_form = None;
+        self.on_select_all_sessions(cx);
+    }
+
+    fn handle_management_delete_key(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.multi_select {
+            let paths: Vec<PathBuf> = self.checked_sessions.iter().cloned().collect();
+            if paths.is_empty() {
+                self.management.delete_pending = None;
+                cx.notify();
+                return;
+            }
+            let selected = ManagementDeletePending::Sessions(paths);
+            if let Some(ManagementDeletePending::Sessions(paths)) =
+                arm_or_confirm_delete(&mut self.management.delete_pending, selected)
+            {
+                self.delete_sessions(&paths, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(item) = self.selected_management_item() else {
+            self.management.delete_pending = None;
+            return;
+        };
+        if !management_item_deletable(&item) {
+            self.management.delete_pending = None;
+            cx.notify();
+            return;
+        }
+        let selected = ManagementDeletePending::Item(item);
+        if let Some(ManagementDeletePending::Item(item)) =
+            arm_or_confirm_delete(&mut self.management.delete_pending, selected)
+        {
+            match item {
+                ManagementItem::Directory(path) => {
+                    if let Some(index) = self.pinned_dirs.iter().position(|entry| entry == &path) {
+                        self.on_remove_pinned(index, cx);
+                    }
+                }
+                ManagementItem::McpConfig(name) => self.on_delete_mcp(&name, cx),
+                ManagementItem::Session(path) => self.delete_sessions(&[path], window, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn selected_management_item(&self) -> Option<ManagementItem> {
+        let region = self.management.region;
+        let index = self.management_selection(region)?;
+        self.management_item_at(region, index)
+    }
+
+    fn management_item_at(&self, region: ManagementRegion, index: usize) -> Option<ManagementItem> {
+        match region {
+            ManagementRegion::Directories => self
+                .pinned_dirs
+                .get(index)
+                .cloned()
+                .map(ManagementItem::Directory),
+            ManagementRegion::Mcp => {
+                let internal = internal_mcps();
+                if index < internal.len() {
+                    internal
+                        .get(index)
+                        .map(|server| ManagementItem::InternalMcp(server.name.to_string()))
+                } else {
+                    self.mcp_configs
+                        .get(index - internal.len())
+                        .map(|config| ManagementItem::McpConfig(config.name.clone()))
+                }
+            }
+            ManagementRegion::Sessions => {
+                visible_session_items(&self.session_tree, &self.collapsed_folders)
+                    .into_iter()
+                    .nth(index)
+            }
+        }
+    }
+
+    fn management_delete_matches(&self, item: &ManagementItem) -> bool {
+        delete_pending_matches_item(self.management.delete_pending.as_ref(), item)
+    }
+
+    const fn editing_form_open(&self) -> bool {
+        self.sheet_form.is_some()
+            || self.mcp_form.is_some()
+            || self.provider_form.is_some()
+            || self.provider_editor.is_some()
+    }
+
+    fn management_count(&self, region: ManagementRegion) -> usize {
+        match region {
+            ManagementRegion::Directories => self.pinned_dirs.len(),
+            ManagementRegion::Mcp => internal_mcps().len() + self.mcp_configs.len(),
+            ManagementRegion::Sessions => {
+                visible_session_node_count(&self.session_tree, &self.collapsed_folders)
+            }
+        }
+    }
+
+    fn management_selection(&self, region: ManagementRegion) -> Option<usize> {
+        if self.overlay != Overlay::Sessions || self.management.region != region {
+            return None;
+        }
+        let count = self.management_count(region);
+        (count > 0).then(|| self.management.indices[region.index()].min(count - 1))
+    }
+
+    fn is_management_row_selected(&self, region: ManagementRegion, index: usize) -> bool {
+        self.management_selection(region) == Some(index)
+    }
+
+    fn activate_management_region(&mut self, region: ManagementRegion, cx: &mut Context<'_, Self>) {
+        if self.overlay == Overlay::Sessions && self.management.region != region {
+            self.management.region = region;
+            self.management.delete_pending = None;
+            cx.notify();
+        }
+    }
+
+    fn switch_management_region(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
+        let next = self.management.region.step(delta);
+        if next != self.management.region {
+            self.management.region = next;
+            self.management.scroll_pending = true;
+            self.management.delete_pending = None;
+            cx.notify();
+        }
+    }
+
+    fn move_management_selection(&mut self, delta: isize, cx: &mut Context<'_, Self>) -> bool {
+        let counts = [
+            self.management_count(ManagementRegion::Directories),
+            self.management_count(ManagementRegion::Mcp),
+            self.management_count(ManagementRegion::Sessions),
+        ];
+        let Some((region, indices)) = step_management_selection(
+            counts,
+            self.management.region,
+            self.management.indices,
+            delta,
+        ) else {
+            return false;
+        };
+        self.management.region = region;
+        self.management.indices = indices;
+        self.management.scroll_pending = true;
+        self.management.delete_pending = None;
+        cx.notify();
+        true
+    }
+
+    fn toggle_overlay_from_navigation(
+        &mut self,
+        overlay: Overlay,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let closing = self.overlay == overlay;
+        self.toggle_overlay(overlay, window, cx);
+        if closing && self.overlay == Overlay::None {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn slash_menu(&self, cx: &Context<'_, Self>) -> Option<SlashMenu> {
         if self.slash.dismissed || self.overlay != Overlay::None {
             return None;
@@ -2112,6 +3232,7 @@ impl RinView {
                 self.cancel_delete(window, cx);
                 return;
             }
+            return;
         }
         if key == "escape" && (self.model_picker.is_open() || self.effort_menu.is_open()) {
             cx.stop_propagation();
@@ -2120,9 +3241,13 @@ impl RinView {
             cx.notify();
             return;
         }
+        if self.context_scroll_active(window, cx) && self.on_context_scroll_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.modifiers.modified()
             || self.overlay != Overlay::Sessions
-            || self.sheet_form.is_some()
+            || self.editing_form_open()
         {
             return;
         }
@@ -2867,11 +3992,13 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.command_line = None;
         self.overlay = if self.overlay == overlay {
             Overlay::None
         } else {
             overlay
         };
+        self.management.delete_pending = None;
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
         if self.overlay != Overlay::Sessions {
@@ -2886,6 +4013,7 @@ impl RinView {
             self.provider_refresh = None;
         }
         if self.overlay == Overlay::Sessions {
+            self.management.scroll_pending = true;
             self.refresh_sessions(cx);
             self.refresh_mcps();
             self.focus.focus(window, cx);
@@ -2898,8 +4026,20 @@ impl RinView {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.dismiss_overlay(false, window, cx);
+    }
+
+    fn dismiss_overlay(
+        &mut self,
+        focus_root: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let was_help = self.overlay == Overlay::Help;
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
+            self.command_line = None;
+            self.management.delete_pending = None;
             self.sheet_form = None;
             self.mcp_form = None;
             self.provider_form = None;
@@ -2909,7 +4049,11 @@ impl RinView {
             self.effort_menu = MenuState::Closed;
             self.multi_select = false;
             self.checked_sessions.clear();
-            self.input.update(cx, |state, cx| state.focus(window, cx));
+            if focus_root || was_help {
+                self.focus.focus(window, cx);
+            } else {
+                self.input.update(cx, |state, cx| state.focus(window, cx));
+            }
             cx.notify();
         }
     }
@@ -2962,6 +4106,7 @@ impl RinView {
     }
 
     fn open_session(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         if self.current_session.as_deref() == Some(path.as_path()) {
             self.overlay = Overlay::None;
             self.sheet_form = None;
@@ -3062,6 +4207,7 @@ impl RinView {
     }
 
     fn on_toggle_folder(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         if !self.collapsed_folders.remove(&path) {
             self.collapsed_folders.insert(path);
         }
@@ -3173,6 +4319,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.management.delete_pending = None;
         if kind == SheetFormKind::NewMcp {
             if self.mcp_form.is_some() {
                 self.mcp_form = None;
@@ -3275,6 +4422,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.management.delete_pending = None;
         let (editing, headers, name, url, start, stop, process, cwd) = match config {
             Some(config) => {
                 let editing = Some(config.name.clone());
@@ -3439,6 +4587,7 @@ impl RinView {
     }
 
     fn on_delete_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         if let Err(error) = delete_config(name) {
             self.show_error(error, cx);
             return;
@@ -3639,6 +4788,7 @@ impl RinView {
     }
 
     fn on_remove_pinned(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         if index >= self.pinned_dirs.len() {
             return;
         }
@@ -3817,6 +4967,7 @@ impl RinView {
     }
 
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         let name = sessions_dir()
             .as_deref()
             .and_then(|root| session_relative_path(root, &path))
@@ -3969,6 +5120,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.management.delete_pending = None;
         if paths.is_empty() {
             return;
         }
@@ -4041,8 +5193,11 @@ impl RinView {
 
     fn on_toggle_multi_select(&mut self, cx: &mut Context<'_, Self>) {
         self.multi_select = !self.multi_select;
+        self.management.delete_pending = None;
         if self.multi_select {
             self.sheet_form = None;
+            self.management.region = ManagementRegion::Sessions;
+            self.management.scroll_pending = true;
         } else {
             self.checked_sessions.clear();
         }
@@ -4050,6 +5205,7 @@ impl RinView {
     }
 
     fn on_toggle_checked(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         if !self.checked_sessions.remove(&path) {
             self.checked_sessions.insert(path);
         }
@@ -4057,6 +5213,7 @@ impl RinView {
     }
 
     fn on_select_all_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         self.checked_sessions = collect_session_paths(&self.session_tree)
             .into_iter()
             .collect();
@@ -4064,6 +5221,7 @@ impl RinView {
     }
 
     fn on_deselect_all_sessions(&mut self, cx: &mut Context<'_, Self>) {
+        self.management.delete_pending = None;
         self.checked_sessions.clear();
         cx.notify();
     }
@@ -6182,6 +7340,8 @@ impl RinView {
 
     fn set_session(&mut self, session: Session) {
         self.session = session;
+        self.context_view
+            .reset_for_elements(self.session.elements.len());
         self.pending_attachments.clear();
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
@@ -6207,6 +7367,7 @@ impl RinView {
     fn insert_context_element(&mut self, index: usize, element: Element) {
         let index = index.min(self.session.elements.len());
         self.session.elements.insert(index, element);
+        self.context_view.inserted(index);
         if let Some(inserted) = self.session.elements.get(index) {
             self.usage.borrow_mut().insert(index, inserted);
         }
@@ -6247,6 +7408,8 @@ impl RinView {
         }
         self.context_list.splice(index..index + 1, 0);
         let removed = self.session.elements.remove(index);
+        self.context_view
+            .removed(index, self.session.elements.len());
         self.usage.borrow_mut().remove(index);
         Some(removed)
     }
@@ -6306,6 +7469,348 @@ impl RinView {
             self.context_list.scroll_to_end();
         }
         cx.notify();
+    }
+
+    fn context_scroll_active(&self, window: &Window, cx: &Context<'_, Self>) -> bool {
+        self.overlay == Overlay::None
+            && self.command_line.is_none()
+            && self.editing.is_none()
+            && !self.editing_form_open()
+            && !self.model_picker.is_open()
+            && !self.effort_menu.is_open()
+            && !self.input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn on_context_scroll_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && !modifiers.function
+            && key == "c"
+        {
+            self.stop_terminal_task(cx);
+            return true;
+        }
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return false;
+        }
+        if key == ":" || (key == ";" && modifiers.shift) {
+            self.open_command_line(window, cx);
+            return true;
+        }
+        if key == "shift" {
+            self.cycle_context_scroll_speed(cx);
+            return true;
+        }
+        if modifiers.shift {
+            if matches!(key.as_str(), "up" | "down" | "pageup" | "pagedown") {
+                self.cycle_context_scroll_speed(cx);
+                return true;
+            }
+            if key == "i" {
+                self.focus_input_editor(window, cx);
+                return true;
+            }
+            return false;
+        }
+        match key.as_str() {
+            "up" => self.handle_context_direction(ScrollDirection::Up, event.is_held, cx),
+            "down" => self.handle_context_direction(ScrollDirection::Down, event.is_held, cx),
+            "pageup" => {
+                self.page_context_scroll(ScrollDirection::Up, cx);
+                true
+            }
+            "pagedown" => {
+                self.page_context_scroll(ScrollDirection::Down, cx);
+                true
+            }
+            "enter" => {
+                self.continue_playback(window, cx);
+                true
+            }
+            "i" | "f2" => {
+                self.edit_selected_context_element(window, cx);
+                true
+            }
+            "space" => {
+                self.fold_selected_context_element(cx);
+                true
+            }
+            "d" => {
+                self.handle_context_delete_key(window, cx);
+                true
+            }
+            "f" => {
+                self.handle_context_fork_key(window, cx);
+                true
+            }
+            "escape" => self.cancel_context_pending(cx),
+            _ => false,
+        }
+    }
+
+    fn cycle_context_scroll_speed(&mut self, cx: &mut Context<'_, Self>) {
+        self.context_view.speed = self.context_view.speed.next();
+        cx.notify();
+    }
+
+    fn stop_terminal_task(&mut self, cx: &mut Context<'_, Self>) {
+        if self
+            .live
+            .as_ref()
+            .and_then(|live| live.streamed_result.as_ref())
+            .is_some()
+        {
+            self.stop_stream(cx);
+        }
+    }
+
+    fn continue_playback(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        if self.live.is_none() && self.compact_stream.is_none() && !self.is_retrying() {
+            self.toggle_play(window, cx);
+        }
+    }
+
+    fn handle_context_direction(
+        &mut self,
+        direction: ScrollDirection,
+        held: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let now = Instant::now();
+        self.clear_context_transient();
+        if held {
+            self.context_view.last_jump = None;
+            let distance = context_smooth_distance(self.context_view.speed);
+            self.scroll_context_by(direction, distance, cx);
+            return true;
+        }
+        if is_context_double_press(self.context_view.last_jump, direction, now) {
+            self.context_view.last_jump = None;
+            self.jump_context_extreme(direction, cx);
+        } else {
+            self.context_view.last_jump = Some((direction, now));
+            let viewport = self.context_list.viewport_bounds().size.height;
+            let distance = context_page_distance(viewport, self.context_view.speed);
+            self.scroll_context_by(direction, distance, cx);
+        }
+        true
+    }
+
+    fn page_context_scroll(&mut self, direction: ScrollDirection, cx: &mut Context<'_, Self>) {
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        let viewport = self.context_list.viewport_bounds().size.height;
+        let distance = context_page_distance(viewport, self.context_view.speed);
+        self.scroll_context_by(direction, distance, cx);
+    }
+
+    fn scroll_context_by(
+        &mut self,
+        direction: ScrollDirection,
+        distance: Pixels,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let distance = match direction {
+            ScrollDirection::Up => -distance,
+            ScrollDirection::Down => distance,
+        };
+        self.context_list.scroll_by(distance);
+        self.sync_context_selection_to_viewport();
+        cx.notify();
+    }
+
+    fn jump_context_extreme(&mut self, direction: ScrollDirection, cx: &mut Context<'_, Self>) {
+        let len = self.session.elements.len();
+        self.clear_context_transient();
+        match direction {
+            ScrollDirection::Up => {
+                if len > 0 {
+                    self.context_list.scroll_to_reveal_item(0);
+                }
+                self.set_context_selection((len > 0).then_some(0));
+            }
+            ScrollDirection::Down => {
+                self.context_list.scroll_to_end();
+                self.set_context_selection(len.checked_sub(1));
+            }
+        }
+        self.ensure_context_selection_visible();
+        cx.notify();
+    }
+
+    fn set_context_selection(&mut self, selected: Option<usize>) {
+        let previous = self.context_view.selected;
+        if previous == selected {
+            return;
+        }
+        self.context_view.selected = selected;
+        self.context_view.delete_pending = None;
+        self.context_view.fork_pending = None;
+        if let Some(index) = previous {
+            self.refresh_context_item(index);
+        }
+        if let Some(index) = selected {
+            self.refresh_context_item(index);
+        }
+    }
+
+    fn sync_context_selection_to_viewport(&mut self) {
+        let len = self.session.elements.len();
+        if len == 0 {
+            self.set_context_selection(None);
+            return;
+        }
+        let top = self.context_list.logical_scroll_top().item_ix.min(len - 1);
+        self.set_context_selection(Some(top));
+        self.ensure_context_selection_visible();
+    }
+
+    fn ensure_context_selection_visible(&self) {
+        let Some(index) = self.context_view.selected else {
+            return;
+        };
+        if index >= self.session.elements.len() {
+            return;
+        }
+        let viewport = self.context_list.viewport_bounds();
+        if let Some(bounds) = self.context_list.bounds_for_item(index)
+            && (bounds.bottom() <= viewport.top() || bounds.top() >= viewport.bottom())
+        {
+            self.context_list.scroll_to_reveal_item(index);
+        }
+    }
+
+    fn clear_context_transient(&mut self) {
+        let had_delete = self.context_view.delete_pending.take().is_some();
+        self.context_view.fork_pending = None;
+        if had_delete && let Some(index) = self.context_view.selected {
+            self.refresh_context_item(index);
+        }
+    }
+
+    fn fold_selected_context_element(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(index) = self.context_view.selected else {
+            return;
+        };
+        if index >= self.session.elements.len() {
+            return;
+        }
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        self.cycle_fold(index, cx);
+        if !self.context_list.is_following_tail() {
+            self.context_list.scroll_to_reveal_item(index);
+        }
+        cx.notify();
+    }
+
+    fn edit_selected_context_element(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(index) = self.context_view.selected else {
+            self.focus_input_editor(window, cx);
+            return;
+        };
+        if index >= self.session.elements.len() {
+            return;
+        }
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        self.on_begin_edit(EditTarget::Element(index), window, cx);
+    }
+
+    fn focus_input_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.clear_context_transient();
+        self.context_view.last_jump = None;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn handle_context_delete_key(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(index) = self.context_view.selected else {
+            self.clear_context_transient();
+            return;
+        };
+        if index >= self.session.elements.len() || self.live.is_some() {
+            self.clear_context_transient();
+            cx.notify();
+            return;
+        }
+        self.context_view.fork_pending = None;
+        self.context_view.last_jump = None;
+        if self.context_view.delete_pending == Some(index) {
+            self.context_view.delete_pending = None;
+            self.delete_context_element(index, window, cx);
+        } else {
+            self.context_view.delete_pending = Some(index);
+            self.refresh_context_item(index);
+            cx.notify();
+        }
+    }
+
+    fn delete_context_element(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.delete_confirm = Some(DeleteTarget::Element(index));
+        self.confirm_delete(window, cx);
+        self.focus.focus(window, cx);
+        if let Some(selected) = self.context_view.selected {
+            self.refresh_context_item(selected);
+        }
+        self.ensure_context_selection_visible();
+        cx.notify();
+    }
+
+    fn handle_context_fork_key(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(index) = self.context_view.selected else {
+            self.clear_context_transient();
+            return;
+        };
+        if index >= self.session.elements.len() || self.live.is_some() {
+            self.clear_context_transient();
+            cx.notify();
+            return;
+        }
+        if self.context_view.delete_pending.take().is_some() {
+            self.refresh_context_item(index);
+        }
+        self.context_view.last_jump = None;
+        let now = Instant::now();
+        if is_context_fork_second(self.context_view.fork_pending, index, now) {
+            self.context_view.fork_pending = None;
+            self.fork_session_at(Some(index), window, cx);
+        } else {
+            self.context_view.fork_pending = Some((index, now));
+            cx.notify();
+        }
+    }
+
+    fn cancel_context_pending(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let selected = self.context_view.selected;
+        let had_delete = self.context_view.delete_pending.take().is_some();
+        let had_fork = self.context_view.fork_pending.take().is_some();
+        if had_delete && let Some(index) = selected {
+            self.refresh_context_item(index);
+        }
+        if had_delete || had_fork {
+            self.context_view.last_jump = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<'_, Self>) {
@@ -7321,7 +8826,21 @@ impl RinView {
             Vec::new()
         };
         let popup = (self.delete_confirm == Some(target)).then(|| Self::delete_popup(s, cx));
-        Self::element_row(s, row_id, gutter, actions, body, None, popup)
+        let selected = self.context_view.selected == Some(index);
+        let deleting =
+            self.context_view.delete_pending == Some(index) || self.delete_confirm == Some(target);
+        let row = Self::element_row(s, row_id, gutter, actions, body, None, popup);
+        if selected || deleting {
+            div()
+                .w_full()
+                .rounded(s.px(4.))
+                .when(selected, |row| row.bg(tone(theme::accent(), 0.10)))
+                .when(deleting, |row| row.bg(tone(theme::red(), 0.18)))
+                .child(row)
+                .into_any_element()
+        } else {
+            row
+        }
     }
 
     fn element_body(
@@ -8454,11 +9973,15 @@ impl RinView {
         }
         Self::sheet_frame(
             s,
-            s.px(340.),
-            icons::gear_six(),
-            "Models",
-            body.into_any_element(),
-            None,
+            SheetChrome {
+                width: s.px(340.),
+                icon: icons::gear_six(),
+                title: "Models",
+                footer: None,
+                scroll_handle: None,
+                session_drop_root: None,
+            },
+            vec![body.into_any_element()],
             cx,
         )
     }
@@ -9984,7 +11507,244 @@ impl RinView {
             )
     }
 
-    fn render_overlay(&self, window: &Window, cx: &Context<'_, Self>) -> Option<AnyElement> {
+    fn render_command_bar(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let line = self.command_line.as_ref()?;
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        let candidates = self.command_candidates(cx);
+        let selected = line.selected.min(candidates.len().saturating_sub(1));
+        let window_len = 7_usize;
+        let start = selected
+            .saturating_sub(3)
+            .min(candidates.len().saturating_sub(window_len));
+        let end = (start + window_len).min(candidates.len());
+        let rows = candidates
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|(index, candidate)| {
+                Self::render_command_candidate(s, &mono, index, candidate, index == selected, cx)
+            });
+        let candidates_box = (!candidates.is_empty()).then(|| {
+            div()
+                .id("command-candidates")
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(s.px(1.))
+                .p(s.px(4.))
+                .rounded(s.px(6.))
+                .bg(rgb(theme::bg_chrome()))
+                .border_1()
+                .border_color(rgb(theme::line_strong()))
+                .shadow_lg()
+                .children(rows)
+        });
+        let input = Textarea::new(&line.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .font_family(mono)
+            .text_size(s.px(11.5))
+            .line_height(s.px(18.))
+            .text_color(rgb(theme::fg_strong()));
+        let mut card = div()
+            .id("command-card")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(s.px(4.))
+            .w_full()
+            .max_w(s.px(760.));
+        if let Some(candidates_box) = candidates_box {
+            card = card.child(candidates_box);
+        }
+        card = card.child(
+            div()
+                .id("command-input")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(7.))
+                .px(s.px(9.))
+                .py(s.px(6.))
+                .rounded(s.px(6.))
+                .bg(rgb(theme::bg_raised()))
+                .border_1()
+                .border_color(rgb(theme::line_focus()))
+                .shadow_lg()
+                .child(
+                    icons::terminal_window()
+                        .size(s.px(13.))
+                        .text_color(tone(theme::fg(), 0.55)),
+                )
+                .child(input),
+        );
+        if let Some(error) = line.error.as_deref() {
+            card = card.child(
+                div()
+                    .px(s.px(4.))
+                    .text_size(s.px(10.5))
+                    .text_color(tone(theme::red(), 0.95))
+                    .child(error.to_string()),
+            );
+        }
+        Some(
+            div()
+                .id("command-bar")
+                .occlude()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .px(s.px(16.))
+                .pb(s.px(10.))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn render_command_candidate(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        candidate: &CommandCandidate,
+        active: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .id(("command-candidate", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(8.))
+            .px(s.px(8.))
+            .py(s.px(4.))
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .when(active, |row| row.bg(tone(theme::accent(), 0.16)))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.execute_command_index(index, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono.clone())
+                    .text_size(s.px(11.))
+                    .text_color(rgb(if active {
+                        theme::fg_strong()
+                    } else {
+                        theme::fg()
+                    }))
+                    .child(candidate.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(s.px(10.))
+                    .text_color(rgb(theme::fg_faint()))
+                    .child(candidate.detail.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_help_popup(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        let left = div()
+            .flex()
+            .flex_col()
+            .gap(s.px(10.))
+            .flex_1()
+            .min_w_0()
+            .child(help_section(s, &mono, "Navigation", HELP_NAVIGATION))
+            .child(help_section(s, &mono, "Session scroll", HELP_SCROLLING))
+            .child(help_section(s, &mono, "Element actions", HELP_ELEMENTS));
+        let right = div()
+            .flex()
+            .flex_col()
+            .gap(s.px(10.))
+            .flex_1()
+            .min_w_0()
+            .child(help_section(
+                s,
+                &mono,
+                "Sessions management",
+                HELP_MANAGEMENT,
+            ))
+            .child(help_section(s, &mono, "Commands", HELP_COMMANDS));
+        div()
+            .id("help-popup")
+            .occlude()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .pt(s.px(52.))
+            .pb(s.px(18.))
+            .child(
+                div()
+                    .id("help-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap(s.px(10.))
+                    .w_full()
+                    .max_w(s.px(780.))
+                    .max_h(relative(0.88))
+                    .overflow_y_scroll()
+                    .rounded(s.px(8.))
+                    .bg(rgb(theme::bg_chrome()))
+                    .border_1()
+                    .border_color(rgb(theme::line_strong()))
+                    .shadow_2xl()
+                    .px(s.px(14.))
+                    .py(s.px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(s.px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::fg_strong()))
+                                    .child("Keyboard shortcuts"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(s.px(10.5))
+                                    .text_color(rgb(theme::fg_faint()))
+                                    .child("Press Esc to close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(s.px(18.))
+                            .child(left)
+                            .child(right),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_overlay(&mut self, window: &Window, cx: &Context<'_, Self>) -> Option<AnyElement> {
         match self.overlay {
             Overlay::None => None,
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
@@ -9992,6 +11752,7 @@ impl RinView {
             Overlay::Usage => Some(self.render_usage_popover(window, cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
             Overlay::Models => Some(self.render_models_sheet(cx)),
+            Overlay::Help => Some(self.render_help_popup(cx)),
         }
     }
 
@@ -10733,7 +12494,7 @@ impl RinView {
             )
     }
 
-    fn render_sessions_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_sessions_sheet(&mut self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let directory_form = self
             .sheet_form
@@ -10743,68 +12504,181 @@ impl RinView {
             .sheet_form
             .as_ref()
             .is_some_and(|form| form.kind == SheetFormKind::NewSession);
-        let mut body = div().flex().flex_col().child(self.section_head(
+        let active_region = self.management.region;
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mut selected_child_index = None;
+        let mut active_header_index = None;
+
+        let base = children.len();
+        let (directory_children, selected) = self.render_directory_section(s, directory_form, cx);
+        if active_region == ManagementRegion::Directories {
+            active_header_index = Some(base);
+        }
+        if let Some(index) = selected {
+            selected_child_index = Some(base + index);
+        }
+        children.extend(directory_children);
+
+        let base = children.len();
+        let (mcp_children, selected) = self.render_mcp_section(s, cx);
+        if active_region == ManagementRegion::Mcp {
+            active_header_index = Some(base);
+        }
+        if let Some(index) = selected {
+            selected_child_index = Some(base + index);
+        }
+        children.extend(mcp_children);
+
+        let base = children.len();
+        let (session_children, selected) = self.render_session_section(s, session_form, cx);
+        if active_region == ManagementRegion::Sessions {
+            active_header_index = Some(base);
+        }
+        if let Some(index) = selected {
+            selected_child_index = Some(base + index);
+        }
+        children.extend(session_children);
+
+        if self.management.scroll_pending {
+            if let Some(index) = selected_child_index.or(active_header_index) {
+                self.management.scroll.scroll_to_item(index);
+            }
+            self.management.scroll_pending = false;
+        }
+        let footer = Some(self.render_sessions_footer(s, cx));
+        Self::sheet_frame(
+            s,
+            SheetChrome {
+                width: s.px(248.),
+                icon: icons::tree_structure(),
+                title: "Sessions",
+                footer,
+                scroll_handle: Some(self.management.scroll.clone()),
+                session_drop_root: sessions_dir(),
+            },
+            children,
+            cx,
+        )
+    }
+
+    fn render_directory_section(
+        &self,
+        s: Scale,
+        form_open: bool,
+        cx: &Context<'_, Self>,
+    ) -> (Vec<AnyElement>, Option<usize>) {
+        let mut children = vec![self.section_head(
             s,
             SheetSection {
                 icon: icons::star(),
                 name: "Pinned directories",
+                region: ManagementRegion::Directories,
                 hint: Some("Drag a row into the context to associate it as a project"),
                 new_tip: "New directory",
                 kind: SheetFormKind::NewDirectory,
                 multi: false,
             },
             cx,
-        ));
-        if directory_form {
-            body = body.child(self.render_sheet_form(s, cx));
-        }
-        body = body
-            .child(self.render_pinned_dirs(s, cx))
-            .child(self.section_head(
-                s,
-                SheetSection {
-                    icon: icons::hard_drives(),
-                    name: "MCP servers",
-                    hint: Some("Drag a row into the context to add its MCP usage"),
-                    new_tip: "New MCP server",
-                    kind: SheetFormKind::NewMcp,
-                    multi: false,
-                },
+        )];
+        if form_open {
+            let form = self.render_sheet_form(s, cx);
+            children.push(Self::region_hover(
+                "directory-form-region",
+                ManagementRegion::Directories,
+                form,
                 cx,
             ));
-        if self.mcp_form.is_some() {
-            body = body.child(self.render_mcp_form(s, cx));
         }
-        body = body
-            .child(self.render_mcp_servers(s, cx))
-            .child(self.section_head(
-                s,
-                SheetSection {
-                    icon: icons::chat_dots(),
-                    name: "Sessions",
-                    hint: None,
-                    new_tip: "New session",
-                    kind: SheetFormKind::NewSession,
-                    multi: true,
-                },
-                cx,
-            ));
-        if session_form {
-            body = body.child(self.render_sheet_form(s, cx));
-        }
-        let body = body
-            .child(self.render_session_tree(s, cx))
-            .into_any_element();
-        let footer = Some(self.render_sessions_footer(s, cx));
-        Self::sheet_frame(
+        let rows_start = children.len();
+        let selected = self
+            .management_selection(ManagementRegion::Directories)
+            .map(|index| rows_start + index);
+        children.extend(self.render_pinned_dirs(s, cx));
+        (children, selected)
+    }
+
+    fn render_mcp_section(
+        &self,
+        s: Scale,
+        cx: &Context<'_, Self>,
+    ) -> (Vec<AnyElement>, Option<usize>) {
+        let mut children = vec![self.section_head(
             s,
-            s.px(248.),
-            icons::tree_structure(),
-            "Sessions",
-            body,
-            footer,
+            SheetSection {
+                icon: icons::hard_drives(),
+                name: "MCP servers",
+                region: ManagementRegion::Mcp,
+                hint: Some("Drag a row into the context to add its MCP usage"),
+                new_tip: "New MCP server",
+                kind: SheetFormKind::NewMcp,
+                multi: false,
+            },
             cx,
-        )
+        )];
+        if self.mcp_form.is_some() {
+            let form = self.render_mcp_form(s, cx);
+            children.push(Self::region_hover(
+                "mcp-form-region",
+                ManagementRegion::Mcp,
+                form,
+                cx,
+            ));
+        }
+        let rows_start = children.len();
+        let selected = self
+            .management_selection(ManagementRegion::Mcp)
+            .map(|index| rows_start + index);
+        children.extend(self.render_mcp_servers(s, cx));
+        (children, selected)
+    }
+
+    fn render_session_section(
+        &self,
+        s: Scale,
+        form_open: bool,
+        cx: &Context<'_, Self>,
+    ) -> (Vec<AnyElement>, Option<usize>) {
+        let mut children = vec![self.section_head(
+            s,
+            SheetSection {
+                icon: icons::chat_dots(),
+                name: "Sessions",
+                region: ManagementRegion::Sessions,
+                hint: None,
+                new_tip: "New session",
+                kind: SheetFormKind::NewSession,
+                multi: true,
+            },
+            cx,
+        )];
+        if form_open {
+            let form = self.render_sheet_form(s, cx);
+            children.push(Self::region_hover(
+                "session-form-region",
+                ManagementRegion::Sessions,
+                form,
+                cx,
+            ));
+        }
+        let rows_start = children.len();
+        let selected = self
+            .management_selection(ManagementRegion::Sessions)
+            .map(|index| rows_start + index);
+        children.extend(self.render_session_rows(s, cx));
+        (children, selected)
+    }
+
+    fn region_hover(
+        id: &'static str,
+        region: ManagementRegion,
+        child: AnyElement,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .on_hover(management_region_hover(region, cx))
+            .child(child)
+            .into_any_element()
     }
 
     fn section_head(&self, s: Scale, section: SheetSection, cx: &Context<'_, Self>) -> AnyElement {
@@ -10815,6 +12689,8 @@ impl RinView {
                 .as_ref()
                 .is_some_and(|form| form.kind == kind),
         };
+        let focused = self.overlay == Overlay::Sessions && self.management.region == section.region;
+        let region = section.region;
         let kind = section.kind;
         let new_button = with_tooltip(
             div()
@@ -10839,6 +12715,7 @@ impl RinView {
             section.new_tip,
         );
         let mut row = div()
+            .id(SharedString::from(format!("sec-head-{}", section.name)))
             .flex()
             .flex_row()
             .items_center()
@@ -10847,13 +12724,19 @@ impl RinView {
             .pb(s.px(3.))
             .pl(s.px(8.))
             .pr(s.px(6.))
-            .text_color(rgb(theme::fg_dim()))
-            .child(
-                section
-                    .icon
-                    .size(s.px(10.))
-                    .text_color(tone(theme::fg(), 0.55)),
-            )
+            .rounded(s.px(3.))
+            .when(focused, |row| row.bg(tone(theme::accent(), 0.10)))
+            .on_hover(management_region_hover(region, cx))
+            .text_color(rgb(if focused {
+                theme::accent()
+            } else {
+                theme::fg_dim()
+            }))
+            .child(section.icon.size(s.px(10.)).text_color(if focused {
+                rgb(theme::accent()).into()
+            } else {
+                tone(theme::fg(), 0.55)
+            }))
             .child(div().flex_1().text_size(s.px(10.5)).child(section.name));
         if let Some(hint) = section.hint {
             row = row.child(with_tooltip(
@@ -11063,27 +12946,40 @@ impl RinView {
         column.into_any_element()
     }
 
-    fn render_mcp_servers(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        let mut rows: Vec<AnyElement> = internal_mcps()
-            .iter()
-            .enumerate()
-            .map(|(index, server)| Self::render_internal_mcp_row(s, index, server, cx))
-            .collect();
-        rows.extend(self.mcp_configs.iter().enumerate().map(|(index, config)| {
+    fn render_mcp_servers(&self, s: Scale, cx: &Context<'_, Self>) -> Vec<AnyElement> {
+        let internal = internal_mcps();
+        let mut rows = Vec::with_capacity(internal.len() + self.mcp_configs.len());
+        for (index, server) in internal.iter().enumerate() {
+            let selected = self.is_management_row_selected(ManagementRegion::Mcp, index);
+            let deleting = self
+                .management_delete_matches(&ManagementItem::InternalMcp(server.name.to_string()));
+            rows.push(Self::render_internal_mcp_row(
+                s, index, server, selected, deleting, cx,
+            ));
+        }
+        let offset = internal.len();
+        for (index, config) in self.mcp_configs.iter().enumerate() {
             let status = self
                 .mcp_status
                 .get(&config.name)
                 .copied()
                 .unwrap_or(McpStatus::Starting);
-            Self::render_mcp_config_row(s, index, config, status, cx)
-        }));
-        div().flex().flex_col().children(rows).into_any_element()
+            let selected = self.is_management_row_selected(ManagementRegion::Mcp, offset + index);
+            let deleting =
+                self.management_delete_matches(&ManagementItem::McpConfig(config.name.clone()));
+            rows.push(Self::render_mcp_config_row(
+                s, index, config, status, selected, deleting, cx,
+            ));
+        }
+        rows
     }
 
     fn render_internal_mcp_row(
         s: Scale,
         index: usize,
         server: &rin_core::InternalMcp,
+        selected: bool,
+        deleting: bool,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let mono = theme::mono(cx);
@@ -11100,7 +12996,12 @@ impl RinView {
             .py(s.px(4.))
             .h(s.px(30.))
             .rounded(s.px(4.))
-            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .when(!deleting, |row| {
+                row.hover(|style| style.bg(rgb(theme::bg_hover())))
+            })
+            .when(selected, management_selected_style)
+            .when(deleting, management_delete_style)
+            .on_hover(management_region_hover(ManagementRegion::Mcp, cx))
             .child(
                 icons::dots_six_vertical()
                     .size(s.px(10.))
@@ -11160,6 +13061,8 @@ impl RinView {
         index: usize,
         config: &McpConfig,
         status: McpStatus,
+        selected: bool,
+        deleting: bool,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let mono = theme::mono(cx);
@@ -11221,7 +13124,12 @@ impl RinView {
             .py(s.px(4.))
             .h(s.px(30.))
             .rounded(s.px(4.))
-            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .when(!deleting, |row| {
+                row.hover(|style| style.bg(rgb(theme::bg_hover())))
+            })
+            .when(selected, management_selected_style)
+            .when(deleting, management_delete_style)
+            .on_hover(management_region_hover(ManagementRegion::Mcp, cx))
             .child(
                 div()
                     .flex()
@@ -11259,178 +13167,205 @@ impl RinView {
         with_tooltip(row, mcp_status_tip(status)).into_any_element()
     }
 
-    fn render_pinned_dirs(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+    fn render_pinned_dirs(&self, s: Scale, cx: &Context<'_, Self>) -> Vec<AnyElement> {
         if self.pinned_dirs.is_empty() {
-            return div()
-                .px(s.px(14.))
-                .py(s.px(6.))
-                .text_size(s.px(10.5))
-                .text_color(rgb(theme::fg_faint()))
-                .child("No pinned directories")
-                .into_any_element();
+            return vec![
+                div()
+                    .id("pinned-dirs-empty")
+                    .px(s.px(14.))
+                    .py(s.px(6.))
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::fg_faint()))
+                    .on_hover(management_region_hover(ManagementRegion::Directories, cx))
+                    .child("No pinned directories")
+                    .into_any_element(),
+            ];
         }
         let mono = theme::mono(cx);
-        let rows = self.pinned_dirs.iter().enumerate().map(|(index, path)| {
-            let icon = if is_ssh_directory(path) {
-                icons::globe()
-            } else {
-                icons::desktop()
-            };
-            let row_group = SharedString::from(format!("pinned-dir-{index}"));
-            let click_area = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(s.px(6.))
-                .flex_1()
-                .min_w_0()
-                .cursor_pointer()
-                .child(
-                    icons::dots_six_vertical()
-                        .size(s.px(10.))
-                        .text_color(tone(theme::fg(), 0.35)),
-                )
-                .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono.clone())
-                        .text_size(s.px(10.5))
-                        .text_color(rgb(theme::fg_dim()))
-                        .child(path.clone()),
-                );
-            let remove = Self::small_icon_button(
-                s,
-                view_id("pinned-remove", index, 0),
-                icons::x(),
-                tone(theme::fg(), 0.4),
-            )
-            .opacity(0.)
-            .group_hover(row_group.clone(), |style| style.opacity(1.))
-            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                this.on_remove_pinned(index, cx);
-            }));
-            let row = div()
-                .id(("pinned-dir", index))
-                .group(row_group)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(s.px(2.))
-                .pl(s.px(4.))
-                .pr(s.px(2.))
-                .py(s.px(4.))
-                .rounded(s.px(4.))
-                .hover(|style| style.bg(rgb(theme::bg_hover())))
-                .child(click_area)
-                .child(remove);
-            let row = row.on_drag(
-                DirectoryDrag { path: path.clone() },
-                |drag, _offset, _window, cx| {
-                    let path = drag.path.clone();
-                    cx.new(move |_| DirectoryDragPreview { path })
-                },
-            );
-            with_tooltip(row, "Drag into the context to associate as a project").into_any_element()
-        });
-        div().flex().flex_col().children(rows).into_any_element()
-    }
-
-    fn render_session_tree(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        if self.session_tree.is_empty() {
-            return div()
-                .px(s.px(14.))
-                .py(s.px(6.))
-                .text_size(s.px(10.5))
-                .text_color(rgb(theme::fg_faint()))
-                .child("No sessions")
-                .into_any_element();
-        }
-        let Some(root) = sessions_dir() else {
-            return self.render_session_nodes(s, &self.session_tree, cx);
-        };
-        div()
-            .id("session-tree-drop")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
-                this.on_move_session(&drag.path, &root, cx);
-            }))
-            .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
-                style.bg(tone(theme::accent(), 0.04))
-            })
-            .child(self.render_session_nodes(s, &self.session_tree, cx))
-            .into_any_element()
-    }
-
-    fn render_session_nodes(
-        &self,
-        s: Scale,
-        nodes: &[SessionNode],
-        cx: &Context<'_, Self>,
-    ) -> AnyElement {
-        let items = nodes.iter().map(|node| match node {
-            SessionNode::Session(file) => self.session_row(s, file, cx),
-            SessionNode::Folder(folder) => {
-                let collapsed = self.collapsed_folders.contains(&folder.path);
-                let caret = if collapsed {
-                    icons::caret_right()
+        self.pinned_dirs
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let selected =
+                    self.is_management_row_selected(ManagementRegion::Directories, index);
+                let deleting =
+                    self.management_delete_matches(&ManagementItem::Directory(path.clone()));
+                let icon = if is_ssh_directory(path) {
+                    icons::globe()
                 } else {
-                    icons::caret_down()
+                    icons::desktop()
                 };
-                let path = folder.path.clone();
-                let folder_row = div()
-                    .id(SharedString::from(format!(
-                        "tree-folder-{}",
-                        folder.path.display()
-                    )))
+                let row_group = SharedString::from(format!("pinned-dir-{index}"));
+                let click_area = div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(s.px(6.))
-                    .h(s.px(30.))
-                    .pl(s.px(4.))
-                    .pr(s.px(4.))
-                    .rounded(s.px(4.))
+                    .flex_1()
+                    .min_w_0()
                     .cursor_pointer()
-                    .font_family(theme::mono(cx))
-                    .text_size(s.px(10.5))
-                    .text_color(rgb(theme::fg_dim()))
-                    .hover(|style| style.bg(rgb(theme::bg_hover())))
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                        this.on_toggle_folder(path.clone(), cx);
-                    }))
-                    .child(caret.size(s.px(10.)).text_color(tone(theme::fg(), 0.55)))
                     .child(
-                        icons::folder_simple()
-                            .size(s.px(12.))
-                            .text_color(tone(theme::fg(), 0.55)),
+                        icons::dots_six_vertical()
+                            .size(s.px(10.))
+                            .text_color(tone(theme::fg(), 0.35)),
                     )
-                    .child(div().min_w_0().truncate().child(folder.name.clone()));
-                let drop_dir = folder.path.clone();
-                let folder_row = folder_row
-                    .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
-                        this.on_move_session(&drag.path, &drop_dir, cx);
-                    }))
-                    .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::accent(), 0.16))
-                    });
-                let mut branch = div().flex().flex_col().child(folder_row);
-                if !collapsed {
-                    branch = branch.child(div().pl(s.px(14.)).child(self.render_session_nodes(
-                        s,
-                        &folder.children,
-                        cx,
-                    )));
+                    .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::fg_dim()))
+                            .child(path.clone()),
+                    );
+                let remove = Self::small_icon_button(
+                    s,
+                    view_id("pinned-remove", index, 0),
+                    icons::x(),
+                    tone(theme::fg(), 0.4),
+                )
+                .opacity(0.)
+                .group_hover(row_group.clone(), |style| style.opacity(1.))
+                .on_click(cx.listener(
+                    move |this, _event: &ClickEvent, _window, cx| {
+                        this.on_remove_pinned(index, cx);
+                    },
+                ));
+                let row = div()
+                    .id(("pinned-dir", index))
+                    .group(row_group)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(2.))
+                    .pl(s.px(4.))
+                    .pr(s.px(2.))
+                    .py(s.px(4.))
+                    .rounded(s.px(4.))
+                    .when(!deleting, |row| {
+                        row.hover(|style| style.bg(rgb(theme::bg_hover())))
+                    })
+                    .when(selected, management_selected_style)
+                    .when(deleting, management_delete_style)
+                    .on_hover(management_region_hover(ManagementRegion::Directories, cx))
+                    .child(click_area)
+                    .child(remove);
+                let row = row.on_drag(
+                    DirectoryDrag { path: path.clone() },
+                    |drag, _offset, _window, cx| {
+                        let path = drag.path.clone();
+                        cx.new(move |_| DirectoryDragPreview { path })
+                    },
+                );
+                with_tooltip(row, "Drag into the context to associate as a project")
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_session_rows(&self, s: Scale, cx: &Context<'_, Self>) -> Vec<AnyElement> {
+        if self.session_tree.is_empty() {
+            return vec![
+                div()
+                    .id("sessions-empty")
+                    .px(s.px(14.))
+                    .py(s.px(6.))
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::fg_faint()))
+                    .on_hover(management_region_hover(ManagementRegion::Sessions, cx))
+                    .child("No sessions")
+                    .into_any_element(),
+            ];
+        }
+        let mut rows = Vec::new();
+        let mut index = 0;
+        self.push_session_rows(s, &self.session_tree, 0, &mut index, &mut rows, cx);
+        rows
+    }
+
+    fn push_session_rows(
+        &self,
+        s: Scale,
+        nodes: &[SessionNode],
+        depth: usize,
+        index: &mut usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &Context<'_, Self>,
+    ) {
+        for node in nodes {
+            match node {
+                SessionNode::Session(file) => {
+                    let selected =
+                        self.is_management_row_selected(ManagementRegion::Sessions, *index);
+                    let deleting =
+                        self.management_delete_matches(&ManagementItem::Session(file.path.clone()));
+                    *index += 1;
+                    rows.push(self.session_row(s, file, depth, selected, deleting, cx));
                 }
-                branch.into_any_element()
+                SessionNode::Folder(folder) => {
+                    let selected =
+                        self.is_management_row_selected(ManagementRegion::Sessions, *index);
+                    let deleting = self.management_delete_matches(&ManagementItem::SessionFolder(
+                        folder.path.clone(),
+                    ));
+                    *index += 1;
+                    let collapsed = self.collapsed_folders.contains(&folder.path);
+                    let caret = if collapsed {
+                        icons::caret_right()
+                    } else {
+                        icons::caret_down()
+                    };
+                    let path = folder.path.clone();
+                    let folder_row = div()
+                        .id(SharedString::from(format!(
+                            "tree-folder-{}",
+                            folder.path.display()
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s.px(6.))
+                        .h(s.px(30.))
+                        .pl(session_depth_px(s, depth))
+                        .pr(s.px(4.))
+                        .rounded(s.px(4.))
+                        .cursor_pointer()
+                        .font_family(theme::mono(cx))
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::fg_dim()))
+                        .when(!deleting, |row| {
+                            row.hover(|style| style.bg(rgb(theme::bg_hover())))
+                        })
+                        .when(selected, management_selected_style)
+                        .when(deleting, management_delete_style)
+                        .on_hover(management_region_hover(ManagementRegion::Sessions, cx))
+                        .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                            this.on_toggle_folder(path.clone(), cx);
+                        }))
+                        .child(caret.size(s.px(10.)).text_color(tone(theme::fg(), 0.55)))
+                        .child(
+                            icons::folder_simple()
+                                .size(s.px(12.))
+                                .text_color(tone(theme::fg(), 0.55)),
+                        )
+                        .child(div().min_w_0().truncate().child(folder.name.clone()));
+                    let drop_dir = folder.path.clone();
+                    let folder_row = folder_row
+                        .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
+                            this.on_move_session(&drag.path, &drop_dir, cx);
+                        }))
+                        .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
+                            style.bg(tone(theme::accent(), 0.16))
+                        });
+                    rows.push(folder_row.into_any_element());
+                    if !collapsed {
+                        self.push_session_rows(s, &folder.children, depth + 1, index, rows, cx);
+                    }
+                }
             }
-        });
-        div().flex().flex_col().children(items).into_any_element()
+        }
     }
 
     fn render_sessions_footer(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
@@ -11522,7 +13457,15 @@ impl RinView {
             .into_any_element()
     }
 
-    fn session_row(&self, s: Scale, file: &SessionFile, cx: &Context<'_, Self>) -> AnyElement {
+    fn session_row(
+        &self,
+        s: Scale,
+        file: &SessionFile,
+        depth: usize,
+        selected: bool,
+        deleting: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
         let renaming = self.sheet_form.as_ref().is_some_and(|form| {
             form.kind == SheetFormKind::RenameSession
                 && form.target.as_deref() == Some(file.path.as_path())
@@ -11546,7 +13489,7 @@ impl RinView {
             .items_center()
             .gap(s.px(6.))
             .h(s.px(30.))
-            .pl(s.px(4.))
+            .pl(session_depth_px(s, depth))
             .pr(s.px(4.))
             .rounded(s.px(4.))
             .cursor_pointer()
@@ -11555,13 +13498,18 @@ impl RinView {
             .text_color(rgb(theme::fg_dim()))
             .when(self.multi_select && checked, |row| {
                 row.bg(tone(theme::accent(), 0.16))
+                    .text_color(rgb(theme::fg_strong()))
             })
             .when(!self.multi_select && active, |row| {
                 row.bg(tone(theme::accent(), 0.13))
             })
-            .when(!(active || (self.multi_select && checked)), |row| {
-                row.hover(|style| style.bg(rgb(theme::bg_hover())))
-            })
+            .when(selected, management_selected_style)
+            .when(deleting, management_delete_style)
+            .when(
+                !(active || selected || deleting || (self.multi_select && checked)),
+                |row| row.hover(|style| style.bg(rgb(theme::bg_hover()))),
+            )
+            .on_hover(management_region_hover(ManagementRegion::Sessions, cx))
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                 if this.multi_select {
                     this.on_toggle_checked(path.clone(), cx);
@@ -11770,13 +13718,18 @@ impl RinView {
 
     fn sheet_frame(
         s: Scale,
-        width: Pixels,
-        icon: Svg,
-        title: &'static str,
-        body: AnyElement,
-        footer: Option<AnyElement>,
+        chrome: SheetChrome,
+        body: Vec<AnyElement>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
+        let SheetChrome {
+            width,
+            icon,
+            title,
+            footer,
+            scroll_handle,
+            session_drop_root,
+        } = chrome;
         let close = with_tooltip(
             Self::small_icon_button(s, "sheet-left-close", icons::x(), tone(theme::fg(), 0.6)),
             "Close",
@@ -11820,19 +13773,29 @@ impl RinView {
             .border_1()
             .border_color(rgb(theme::line_strong()))
             .shadow_2xl();
-        let frame = frame.child(head).child(
-            div()
-                .id("sheet-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pt(s.px(6.))
-                .pb(s.px(10.))
-                .px(s.px(4.))
-                .child(body),
-        );
+        let mut body_div = div()
+            .id("sheet-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt(s.px(6.))
+            .pb(s.px(10.))
+            .px(s.px(4.));
+        if let Some(handle) = scroll_handle {
+            body_div = body_div.track_scroll(&handle);
+        }
+        if let Some(root) = session_drop_root {
+            body_div = body_div
+                .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
+                    this.on_move_session(&drag.path, &root, cx);
+                }))
+                .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
+                    style.bg(tone(theme::accent(), 0.04))
+                });
+        }
+        let frame = frame.child(head).child(body_div.children(body));
         let frame = match footer {
             Some(footer) => frame.child(footer),
             None => frame,
@@ -11929,6 +13892,9 @@ impl Render for RinView {
         if let Some(overlay) = overlay {
             root = root.child(overlay);
         }
+        if let Some(command_bar) = self.render_command_bar(cx) {
+            root = root.child(command_bar);
+        }
         root.child(Self::zoom_canvas(cx))
     }
 }
@@ -11947,6 +13913,105 @@ fn load_skills(projects: &[String]) -> Vec<Skill> {
         by_name.insert(skill.name.to_lowercase(), skill);
     }
     by_name.into_values().collect()
+}
+
+fn command_candidates_for(models: &[CommandModel]) -> Vec<CommandCandidate> {
+    let mut candidates = Vec::new();
+    let mut push = |label: String, detail: String, action: CommandAction| {
+        candidates.push(CommandCandidate {
+            label,
+            detail,
+            action,
+        });
+    };
+    push(
+        ":help".to_string(),
+        "Show all keyboard shortcuts".to_string(),
+        CommandAction::Help,
+    );
+    push(
+        ":compact".to_string(),
+        "Compact the conversation into a new session".to_string(),
+        CommandAction::Compact,
+    );
+    for effort in ReasoningEffort::ALL {
+        push(
+            format!(":think {}", effort.wire()),
+            format!("Set reasoning effort to {}", effort.name()),
+            CommandAction::Think(effort),
+        );
+    }
+    for model in models {
+        push(
+            format!(":model {}", model.model_name),
+            format!("{} ({})", model.provider_name, model.model),
+            CommandAction::Model {
+                provider: model.provider.clone(),
+                model: model.model.clone(),
+            },
+        );
+    }
+    push(
+        ":theme day".to_string(),
+        "Use the light theme".to_string(),
+        CommandAction::Theme { dark: false },
+    );
+    push(
+        ":theme night".to_string(),
+        "Use the dark theme".to_string(),
+        CommandAction::Theme { dark: true },
+    );
+    push(
+        ":auto-compact".to_string(),
+        "Toggle automatic context compaction".to_string(),
+        CommandAction::AutoCompactToggle,
+    );
+    push(
+        ":auto-compact on".to_string(),
+        "Enable automatic context compaction".to_string(),
+        CommandAction::AutoCompact { enabled: true },
+    );
+    push(
+        ":auto-compact off".to_string(),
+        "Disable automatic context compaction".to_string(),
+        CommandAction::AutoCompact { enabled: false },
+    );
+    for percent in 50..=95 {
+        push(
+            format!(":auto-compact-threshold {percent}"),
+            format!("Compact at {percent}% context usage"),
+            CommandAction::AutoCompactThreshold(percent),
+        );
+    }
+    candidates
+}
+
+fn filter_command_candidates(
+    candidates: Vec<CommandCandidate>,
+    text: &str,
+) -> Vec<CommandCandidate> {
+    let Some(rest) = text.trim().strip_prefix(':') else {
+        return Vec::new();
+    };
+    let query = rest
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if query.is_empty() {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .label
+                .strip_prefix(':')
+                .unwrap_or(&candidate.label)
+                .to_lowercase()
+                .starts_with(&query)
+        })
+        .collect()
 }
 
 fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandidate> {
@@ -12687,6 +14752,161 @@ fn usage_slice_arc(percent: f32, offset: f32) -> Svg {
     svg().data(ring.as_bytes())
 }
 
+fn management_selected_style(row: Stateful<Div>) -> Stateful<Div> {
+    row.bg(tone(theme::accent(), 0.20))
+        .border_1()
+        .border_color(tone(theme::accent(), 0.6))
+}
+
+fn management_delete_style(row: Stateful<Div>) -> Stateful<Div> {
+    row.bg(tone(theme::red(), 0.18))
+        .border_1()
+        .border_color(tone(theme::red(), 0.75))
+        .text_color(rgb(theme::red()))
+}
+
+fn management_region_hover(
+    region: ManagementRegion,
+    cx: &Context<'_, RinView>,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    cx.listener(move |this: &mut RinView, hovered: &bool, _window, cx| {
+        if *hovered {
+            this.activate_management_region(region, cx);
+        }
+    })
+}
+
+fn session_depth_px(s: Scale, depth: usize) -> Pixels {
+    let depth = f32::from(u16::try_from(depth).unwrap_or(u16::MAX));
+    s.px(depth.mul_add(14., 4.))
+}
+
+fn context_page_distance(viewport: Pixels, speed: ScrollSpeed) -> Pixels {
+    px(viewport.as_f32().max(120.) * speed.page_factor())
+}
+
+const fn context_smooth_distance(speed: ScrollSpeed) -> Pixels {
+    px(speed.smooth_px())
+}
+
+const HELP_NAVIGATION: &[(&str, &str)] = &[
+    (
+        "Left, Right",
+        "Switch or close the Sessions and Models panels",
+    ),
+    (
+        "Alt + Up, Alt + Down",
+        "Switch the active management region",
+    ),
+    ("Hover", "Activate the hovered management region"),
+    ("Esc", "Close popups, cancel forms, or leave the editor"),
+    (":", "Open the bottom command bar"),
+];
+
+const HELP_MANAGEMENT: &[(&str, &str)] = &[
+    ("Up, Down", "Move between groups and rows"),
+    ("Enter", "Drag in a directory or MCP, or open a session"),
+    (
+        "d d, Delete twice",
+        "Delete the selected item after red confirmation",
+    ),
+    ("a, Ctrl+N", "Create a directory, MCP server, or session"),
+    ("i, F2", "Edit an MCP server or rename a session"),
+    ("Space", "Pause the selected running session"),
+    ("g", "Toggle session multi-select"),
+    ("Ctrl+A", "Enter multi-select and select all sessions"),
+    ("Enter in multi-select", "Toggle the current session check"),
+];
+
+const HELP_SCROLLING: &[(&str, &str)] = &[
+    (
+        "Up, Down",
+        "Page once; double press jumps to the top or bottom",
+    ),
+    ("Hold Up or Down", "Smooth scroll continuously"),
+    ("PageUp, PageDown", "Page up or down"),
+    ("Shift", "Cycle slow, medium, and fast scroll speed"),
+    ("Shift + I", "Focus the user input box"),
+    ("Ctrl+C", "Stop the current terminal task"),
+    ("Enter", "Continue playback"),
+];
+
+const HELP_ELEMENTS: &[(&str, &str)] = &[
+    ("Space", "Fold or unfold the selected element"),
+    ("d d", "Delete the selected element after red confirmation"),
+    ("f f", "Fork the session at the selected element"),
+    ("i, F2", "Edit the selected element"),
+];
+
+const HELP_COMMANDS: &[(&str, &str)] = &[
+    (":help", "Open this keyboard shortcut popup"),
+    (":compact", "Compact the conversation"),
+    (
+        ":think <level>",
+        "Set off, low, high, or max reasoning effort",
+    ),
+    (":model <name>", "Select a model"),
+    (":theme day, :theme night", "Set the light or dark theme"),
+    (":auto-compact", "Toggle automatic context compaction"),
+    (
+        ":auto-compact on, off",
+        "Enable or disable automatic compaction",
+    ),
+    (
+        ":auto-compact-threshold <50-95>",
+        "Set the compaction threshold",
+    ),
+    ("Up, Down in command bar", "Choose a candidate"),
+    ("Tab in command bar", "Complete the selected candidate"),
+    ("Enter in command bar", "Run the selected command"),
+    ("Esc in command bar", "Cancel the command bar"),
+];
+
+fn help_section(
+    s: Scale,
+    mono: &SharedString,
+    title: &'static str,
+    rows: &[(&'static str, &'static str)],
+) -> AnyElement {
+    let rows = rows.iter().map(|(key, description)| {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(s.px(118.))
+                    .font_family(mono.clone())
+                    .text_size(s.px(10.))
+                    .text_color(rgb(theme::accent()))
+                    .child(*key),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::fg_dim()))
+                    .child(*description),
+            )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(s.px(4.))
+        .child(
+            div()
+                .text_size(s.px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme::fg_strong()))
+                .child(title),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
 fn with_tooltip(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
     button.tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
 }
@@ -12970,25 +15190,428 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RETRIES, FoldState, LiveStream, LiveToolResult, PREVIEW_CHARS, PREVIEW_LINES,
-        RETRY_ADD, RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS,
-        WindowMetrics, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, build_index_tree, clean_title,
-        clipboard_paths, default_fold, drag_text_width, error_display, format_elapsed,
-        format_index_bytes, hint_title, initial_window_state, near_handle, pinned_title_index,
-        preparing_label, preview_fills_area, slash_candidates, startup_session_path,
-        task_time_hint, time_gap_hint, zoom_after,
+        AUTO_RETRIES, CONTEXT_FORK_PRESS, CommandAction, CommandModel, ContextViewState, FoldState,
+        LiveStream, LiveToolResult, ManagementCommand, ManagementDeletePending, ManagementItem,
+        ManagementRegion, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry, ResizeDrag,
+        ResizeSide, ScrollDirection, ScrollSpeed, SessionTask, TITLE_MAX_CHARS, WindowMetrics,
+        ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines, arm_or_confirm_delete, build_index_tree,
+        clean_title, clipboard_paths, command_candidates_for, context_page_distance,
+        context_smooth_distance, cycle_index, default_fold, delete_pending_matches_item,
+        drag_text_width, error_display, filter_command_candidates, format_elapsed,
+        format_index_bytes, hint_title, initial_window_state, is_context_double_press,
+        is_context_fork_second, management_command, management_item_deletable,
+        management_item_editable, near_handle, pinned_title_index, preparing_label,
+        preview_fills_area, slash_candidates, startup_session_path, step_management_selection,
+        task_time_hint, time_gap_hint, visible_session_items, visible_session_node_count,
+        zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
     use rin_core::{
-        DeltaKind, Element, ElementKind, Session, Skill, Timing, UiState, WindowStyle,
-        list_sessions, new_session_draft_path, tool_result_body,
+        DeltaKind, Element, ElementKind, ReasoningEffort, Session, SessionFile, SessionFolder,
+        SessionNode, Skill, Timing, UiState, WindowStyle, list_sessions, new_session_draft_path,
+        tool_result_body,
     };
+    use std::collections::BTreeSet;
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    #[test]
+    fn management_region_steps_wrap_in_order() {
+        assert_eq!(ManagementRegion::Directories.step(1), ManagementRegion::Mcp);
+        assert_eq!(ManagementRegion::Mcp.step(1), ManagementRegion::Sessions);
+        assert_eq!(
+            ManagementRegion::Sessions.step(1),
+            ManagementRegion::Directories
+        );
+        assert_eq!(
+            ManagementRegion::Directories.step(-1),
+            ManagementRegion::Sessions
+        );
+    }
+
+    #[test]
+    fn management_selection_moves_across_groups_and_skips_empty_ones() {
+        assert_eq!(
+            step_management_selection([2, 0, 1], ManagementRegion::Directories, [0, 0, 0], 1),
+            Some((ManagementRegion::Directories, [1, 0, 0]))
+        );
+        assert_eq!(
+            step_management_selection([2, 0, 1], ManagementRegion::Directories, [1, 0, 0], 1),
+            Some((ManagementRegion::Sessions, [1, 0, 0]))
+        );
+        assert_eq!(
+            step_management_selection([2, 0, 1], ManagementRegion::Sessions, [1, 0, 0], -1),
+            Some((ManagementRegion::Directories, [1, 0, 0]))
+        );
+        assert_eq!(
+            step_management_selection([2, 0, 1], ManagementRegion::Sessions, [1, 0, 0], 1),
+            None
+        );
+        assert_eq!(
+            step_management_selection([0, 2, 1], ManagementRegion::Directories, [0, 0, 0], 1),
+            Some((ManagementRegion::Mcp, [0, 0, 0]))
+        );
+        assert_eq!(
+            step_management_selection([0, 2, 1], ManagementRegion::Directories, [0, 0, 0], -1),
+            None
+        );
+        assert_eq!(
+            step_management_selection([0, 2, 1], ManagementRegion::Sessions, [0, 0, 0], -1),
+            Some((ManagementRegion::Mcp, [0, 1, 0]))
+        );
+    }
+
+    #[test]
+    fn management_command_maps_keyboard_actions() {
+        assert_eq!(management_command("up"), Some(ManagementCommand::Up));
+        assert_eq!(management_command("down"), Some(ManagementCommand::Down));
+        assert_eq!(
+            management_command("enter"),
+            Some(ManagementCommand::Activate)
+        );
+        assert_eq!(management_command("d"), Some(ManagementCommand::Delete));
+        assert_eq!(
+            management_command("delete"),
+            Some(ManagementCommand::Delete)
+        );
+        assert_eq!(management_command("del"), Some(ManagementCommand::Delete));
+        assert_eq!(management_command("a"), Some(ManagementCommand::Create));
+        assert_eq!(management_command("i"), Some(ManagementCommand::Edit));
+        assert_eq!(management_command("f2"), Some(ManagementCommand::Edit));
+        assert_eq!(
+            management_command("g"),
+            Some(ManagementCommand::ToggleMultiSelect)
+        );
+        assert_eq!(management_command("space"), Some(ManagementCommand::Pause));
+        assert_eq!(
+            management_command("escape"),
+            Some(ManagementCommand::CancelDelete)
+        );
+        assert_eq!(management_command("x"), None);
+    }
+
+    #[test]
+    fn management_delete_requires_two_presses_and_resets_on_other_item() {
+        let directory = ManagementItem::Directory("a".to_string());
+        let session = ManagementItem::Session(PathBuf::from("s.md"));
+        assert!(management_item_deletable(&directory));
+        assert!(management_item_deletable(&session));
+        assert!(!management_item_deletable(&ManagementItem::InternalMcp(
+            "builtin".to_string()
+        )));
+        assert!(!management_item_deletable(&ManagementItem::SessionFolder(
+            PathBuf::from("folder")
+        )));
+        assert!(management_item_editable(&ManagementItem::McpConfig(
+            "server".to_string()
+        )));
+        assert!(management_item_editable(&session));
+        assert!(!management_item_editable(&directory));
+        assert!(!management_item_editable(&ManagementItem::SessionFolder(
+            PathBuf::from("folder")
+        )));
+
+        let mut pending = None;
+        let selected = ManagementDeletePending::Item(directory);
+        assert_eq!(arm_or_confirm_delete(&mut pending, selected.clone()), None);
+        assert_eq!(pending, Some(selected));
+        let other = ManagementDeletePending::Item(ManagementItem::McpConfig("server".to_string()));
+        assert_eq!(arm_or_confirm_delete(&mut pending, other.clone()), None);
+        assert_eq!(pending, Some(other.clone()));
+        assert_eq!(
+            arm_or_confirm_delete(&mut pending, other.clone()),
+            Some(other)
+        );
+        assert_eq!(pending, None);
+
+        let sessions =
+            ManagementDeletePending::Sessions(vec![PathBuf::from("a.md"), PathBuf::from("b.md")]);
+        assert_eq!(arm_or_confirm_delete(&mut pending, sessions.clone()), None);
+        assert_eq!(pending, Some(sessions.clone()));
+        assert_eq!(
+            arm_or_confirm_delete(&mut pending, sessions.clone()),
+            Some(sessions)
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn delete_pending_highlights_item_or_checked_sessions() {
+        let item_pending = Some(ManagementDeletePending::Item(ManagementItem::McpConfig(
+            "server".to_string(),
+        )));
+        assert!(delete_pending_matches_item(
+            item_pending.as_ref(),
+            &ManagementItem::McpConfig("server".to_string())
+        ));
+        assert!(!delete_pending_matches_item(
+            item_pending.as_ref(),
+            &ManagementItem::McpConfig("other".to_string())
+        ));
+
+        let sessions_pending = Some(ManagementDeletePending::Sessions(vec![
+            PathBuf::from("a.md"),
+            PathBuf::from("b.md"),
+        ]));
+        assert!(delete_pending_matches_item(
+            sessions_pending.as_ref(),
+            &ManagementItem::Session(PathBuf::from("a.md"))
+        ));
+        assert!(!delete_pending_matches_item(
+            sessions_pending.as_ref(),
+            &ManagementItem::Session(PathBuf::from("c.md"))
+        ));
+        assert!(!delete_pending_matches_item(
+            sessions_pending.as_ref(),
+            &ManagementItem::Directory("a.md".to_string())
+        ));
+    }
+
+    #[test]
+    fn mcp_form_focus_cycles_fields() {
+        assert_eq!(cycle_index(0, 6, -1), 5);
+        assert_eq!(cycle_index(5, 6, 1), 0);
+        assert_eq!(cycle_index(2, 6, 1), 3);
+    }
+
+    #[test]
+    fn visible_session_items_preserve_tree_order_and_collapse() {
+        let tree = vec![
+            SessionNode::Folder(SessionFolder {
+                name: "a".to_string(),
+                path: PathBuf::from("a"),
+                children: vec![
+                    SessionNode::Session(SessionFile {
+                        name: "one".to_string(),
+                        path: PathBuf::from("a/one.md"),
+                    }),
+                    SessionNode::Folder(SessionFolder {
+                        name: "b".to_string(),
+                        path: PathBuf::from("a/b"),
+                        children: vec![SessionNode::Session(SessionFile {
+                            name: "two".to_string(),
+                            path: PathBuf::from("a/b/two.md"),
+                        })],
+                    }),
+                ],
+            }),
+            SessionNode::Session(SessionFile {
+                name: "top".to_string(),
+                path: PathBuf::from("top.md"),
+            }),
+        ];
+        let mut collapsed = BTreeSet::new();
+        assert_eq!(
+            visible_session_items(&tree, &collapsed),
+            vec![
+                ManagementItem::SessionFolder(PathBuf::from("a")),
+                ManagementItem::Session(PathBuf::from("a/one.md")),
+                ManagementItem::SessionFolder(PathBuf::from("a/b")),
+                ManagementItem::Session(PathBuf::from("a/b/two.md")),
+                ManagementItem::Session(PathBuf::from("top.md")),
+            ]
+        );
+        collapsed.insert(PathBuf::from("a"));
+        assert_eq!(
+            visible_session_items(&tree, &collapsed),
+            vec![
+                ManagementItem::SessionFolder(PathBuf::from("a")),
+                ManagementItem::Session(PathBuf::from("top.md")),
+            ]
+        );
+    }
+
+    #[test]
+    fn context_scroll_speed_cycles_and_orders() {
+        assert_eq!(ScrollSpeed::Slow.next(), ScrollSpeed::Medium);
+        assert_eq!(ScrollSpeed::Medium.next(), ScrollSpeed::Fast);
+        assert_eq!(ScrollSpeed::Fast.next(), ScrollSpeed::Slow);
+        assert!(ScrollSpeed::Slow.page_factor() < ScrollSpeed::Medium.page_factor());
+        assert!(ScrollSpeed::Medium.page_factor() < ScrollSpeed::Fast.page_factor());
+        assert!(
+            context_smooth_distance(ScrollSpeed::Slow).as_f32()
+                < context_smooth_distance(ScrollSpeed::Medium).as_f32()
+        );
+        assert!(
+            context_smooth_distance(ScrollSpeed::Medium).as_f32()
+                < context_smooth_distance(ScrollSpeed::Fast).as_f32()
+        );
+        let viewport = px(400.);
+        assert!(
+            context_page_distance(viewport, ScrollSpeed::Slow).as_f32()
+                < context_page_distance(viewport, ScrollSpeed::Medium).as_f32()
+        );
+    }
+
+    #[test]
+    fn context_double_press_detects_top_and_bottom_jumps() {
+        let now = Instant::now();
+        assert!(!is_context_double_press(None, ScrollDirection::Up, now));
+        assert!(is_context_double_press(
+            Some((ScrollDirection::Up, now)),
+            ScrollDirection::Up,
+            now + Duration::from_millis(100)
+        ));
+        assert!(!is_context_double_press(
+            Some((ScrollDirection::Up, now)),
+            ScrollDirection::Down,
+            now + Duration::from_millis(100)
+        ));
+        assert!(!is_context_double_press(
+            Some((ScrollDirection::Up, now)),
+            ScrollDirection::Up,
+            now + Duration::from_millis(500)
+        ));
+    }
+
+    #[test]
+    fn context_fork_second_press_detects_sequence() {
+        let now = Instant::now();
+        assert!(is_context_fork_second(
+            Some((2, now)),
+            2,
+            now + Duration::from_millis(100)
+        ));
+        assert!(!is_context_fork_second(
+            Some((2, now)),
+            3,
+            now + Duration::from_millis(100)
+        ));
+        assert!(!is_context_fork_second(
+            Some((2, now)),
+            2,
+            now + CONTEXT_FORK_PRESS + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn context_selection_adjusts_for_insert_and_remove() {
+        let mut state = ContextViewState::for_elements(3);
+        assert_eq!(state.selected, Some(2));
+        state.speed = ScrollSpeed::Fast;
+        state.delete_pending = Some(2);
+        state.fork_pending = Some((2, Instant::now()));
+        state.inserted(1);
+        assert_eq!(state.selected, Some(3));
+        assert_eq!(state.delete_pending, None);
+        assert_eq!(state.fork_pending, None);
+        state.inserted(5);
+        assert_eq!(state.selected, Some(3));
+        state.removed(3, 3);
+        assert_eq!(state.selected, Some(2));
+        state.removed(0, 2);
+        assert_eq!(state.selected, Some(1));
+        state.reset_for_elements(0);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.speed, ScrollSpeed::Fast);
+    }
+
+    #[test]
+    fn command_candidates_filter_and_validate_arguments() {
+        let models = vec![CommandModel {
+            provider: "custom".to_string(),
+            model: "deepseek-chat".to_string(),
+            provider_name: "Custom".to_string(),
+            model_name: "DeepSeek Chat".to_string(),
+        }];
+        let all = command_candidates_for(&models);
+        let thresholds: Vec<u8> = all
+            .iter()
+            .filter_map(|candidate| match candidate.action {
+                CommandAction::AutoCompactThreshold(value) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thresholds.len(), 46);
+        assert_eq!(thresholds.first(), Some(&50));
+        assert_eq!(thresholds.last(), Some(&95));
+        assert_eq!(filter_command_candidates(all.clone(), "").len(), 0);
+
+        let theme = filter_command_candidates(all.clone(), ":theme d");
+        assert_eq!(theme.len(), 1);
+        assert_eq!(theme[0].label, ":theme day");
+        assert_eq!(theme[0].action, CommandAction::Theme { dark: false });
+        assert_eq!(
+            filter_command_candidates(all.clone(), ":theme   day"),
+            theme
+        );
+
+        let compact = filter_command_candidates(all.clone(), ":compact");
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].action, CommandAction::Compact);
+
+        let think = filter_command_candidates(all.clone(), ":think h");
+        assert_eq!(think.len(), 1);
+        assert_eq!(think[0].action, CommandAction::Think(ReasoningEffort::High));
+
+        let model = filter_command_candidates(all.clone(), ":model deep");
+        assert_eq!(model.len(), 1);
+        assert_eq!(
+            model[0].action,
+            CommandAction::Model {
+                provider: "custom".to_string(),
+                model: "deepseek-chat".to_string(),
+            }
+        );
+
+        let auto_off = filter_command_candidates(all.clone(), ":auto-compact off");
+        assert_eq!(auto_off.len(), 1);
+        assert_eq!(
+            auto_off[0].action,
+            CommandAction::AutoCompact { enabled: false }
+        );
+        let auto_toggle = filter_command_candidates(all.clone(), ":auto-compact");
+        assert_eq!(auto_toggle[0].label, ":auto-compact");
+        assert_eq!(auto_toggle[0].action, CommandAction::AutoCompactToggle);
+
+        let threshold = filter_command_candidates(all.clone(), ":auto-compact-threshold 95");
+        assert_eq!(threshold.len(), 1);
+        assert_eq!(threshold[0].action, CommandAction::AutoCompactThreshold(95));
+        assert_eq!(
+            filter_command_candidates(all.clone(), ":auto-compact-threshold 99").len(),
+            0
+        );
+        assert_eq!(filter_command_candidates(all, ":unknown").len(), 0);
+    }
+
+    #[test]
+    fn hidden_session_children_are_not_counted() {
+        let tree = vec![
+            SessionNode::Folder(SessionFolder {
+                name: "a".to_string(),
+                path: PathBuf::from("a"),
+                children: vec![
+                    SessionNode::Session(SessionFile {
+                        name: "one".to_string(),
+                        path: PathBuf::from("a/one.md"),
+                    }),
+                    SessionNode::Folder(SessionFolder {
+                        name: "b".to_string(),
+                        path: PathBuf::from("a/b"),
+                        children: vec![SessionNode::Session(SessionFile {
+                            name: "two".to_string(),
+                            path: PathBuf::from("a/b/two.md"),
+                        })],
+                    }),
+                ],
+            }),
+            SessionNode::Session(SessionFile {
+                name: "top".to_string(),
+                path: PathBuf::from("top.md"),
+            }),
+        ];
+        let mut collapsed = BTreeSet::new();
+        assert_eq!(visible_session_node_count(&tree, &collapsed), 5);
+        collapsed.insert(PathBuf::from("a"));
+        assert_eq!(visible_session_node_count(&tree, &collapsed), 2);
+        collapsed.clear();
+        collapsed.insert(PathBuf::from("a/b"));
+        assert_eq!(visible_session_node_count(&tree, &collapsed), 4);
+    }
 
     #[test]
     fn tiling_wm_ignores_saved_window_placement() {
