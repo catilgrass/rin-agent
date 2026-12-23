@@ -82,6 +82,13 @@ fn handle_connection_with_timeout(
             Ok(Some(Message::Stop(stop))) => cancel_stream(&stop, &active),
             Ok(Some(Message::ConfirmReply(reply))) => reply_confirm(&reply, &active),
             Ok(Some(Message::Reindex(request))) => index::rebuild(&request.projects),
+            Ok(Some(Message::IndexStatus(request))) => {
+                let report = index::status(&request.projects);
+                if let Err(error) = send(&writer, &Message::IndexReport(report)) {
+                    eprintln!("rin: backend send failed: {error}");
+                    break;
+                }
+            }
             Ok(Some(Message::Hello(_))) => {
                 if let Err(error) = send_error(&writer, None, "connection is already authenticated")
                 {
@@ -426,7 +433,8 @@ mod tests {
     use super::{finish_message, handle_connection, handle_connection_with_timeout};
     use crate::agent::RunOutcome;
     use rin_core::{
-        Done, FinishReason, Hello, Message, PROTOCOL_VERSION, read_message, write_message,
+        Done, FinishReason, Hello, IndexStatusRequest, Message, PROTOCOL_VERSION,
+        ProjectIndexState, read_message, write_message,
     };
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -484,6 +492,43 @@ mod tests {
             finish_message(1, Err("failed".to_string())),
             Message::Error(error) if error.stream_id == Some(1)
         ));
+    }
+
+    #[test]
+    fn answers_index_status_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            handle_connection(stream, None).expect("handles the connection");
+        });
+        let mut client = TcpStream::connect(addr).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets read timeout");
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("sets write timeout");
+        let hello = Message::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        });
+        write_message(&mut client, &hello).expect("writes the hello frame");
+        let welcome = read_message(&mut client).expect("reads the reply frame");
+        assert!(matches!(welcome, Some(Message::Welcome(_))));
+        let request = Message::IndexStatus(IndexStatusRequest {
+            projects: vec!["ssh://example/project".to_string()],
+        });
+        write_message(&mut client, &request).expect("writes the index request");
+        let reply = read_message(&mut client).expect("reads the index report");
+        assert!(matches!(
+            reply,
+            Some(Message::IndexReport(report))
+                if report.projects.len() == 1
+                    && report.projects[0].state == ProjectIndexState::Remote
+        ));
+        drop(client);
+        server.join().expect("joins the server thread");
     }
 
     #[test]

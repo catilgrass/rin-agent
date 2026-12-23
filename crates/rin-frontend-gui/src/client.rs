@@ -5,8 +5,8 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rin_core::{
-    DeltaKind, FileStamp, FinishReason, Hello, Message, PROTOCOL_VERSION, ToolResultEvent,
-    read_message, write_message,
+    DeltaKind, FileStamp, FinishReason, Hello, IndexReport, IndexStatusRequest, Message,
+    PROTOCOL_VERSION, ToolResultEvent, read_message, write_message,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -146,6 +146,36 @@ pub fn connect(host: IpAddr, port: u16) -> Result<TcpStream, String> {
         .set_write_timeout(None)
         .map_err(|error| format!("Cannot configure backend connection: {error}"))?;
     Ok(socket)
+}
+
+/// Requests a project index snapshot from the backend.
+///
+/// # Errors
+///
+/// Returns a message when the backend cannot be reached, rejects the request,
+/// or closes the connection before replying.
+pub fn query_index_status(
+    host: IpAddr,
+    port: u16,
+    projects: &[String],
+) -> Result<IndexReport, String> {
+    let mut socket = connect(host, port)?;
+    let request = Message::IndexStatus(IndexStatusRequest {
+        projects: projects.to_vec(),
+    });
+    write_message(&mut socket, &request)
+        .map_err(|error| format!("Cannot request index status: {error}"))?;
+    loop {
+        match read_message(&mut socket) {
+            Ok(Some(Message::IndexReport(report))) => return Ok(report),
+            Ok(Some(Message::Error(error))) => return Err(error.message),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err("Backend closed the connection before replying".to_string());
+            }
+            Err(error) => return Err(format!("Cannot read index status: {error}")),
+        }
+    }
 }
 
 /// Reads frames for one stream on a worker thread and forwards them as events.

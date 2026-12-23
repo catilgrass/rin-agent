@@ -10,6 +10,8 @@ All notable changes to this project will be documented in this file.
 - Pause a running session from its icon in the session list
 - Show MCP server status on the server icon and drop the lock and trailing status dot
 - Match session rows in the Sessions sidebar to the rows above and shrink the INTERNAL badge
+- Open a project index page from the title bar with scan progress, file tree and indexed size
+- Match the project index title bar button size to the neighboring buttons
 
 ### Fixed
 

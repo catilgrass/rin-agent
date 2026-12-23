@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rin_core::is_ssh_directory;
+use rin_core::{IndexReport, ProjectIndexReport, ProjectIndexState, is_ssh_directory};
 
 /// Most files kept in one project index.
 const MAX_FILES: usize = 8000;
@@ -41,6 +41,13 @@ struct IndexedFile {
 struct ProjectIndex {
     files: Vec<IndexedFile>,
     complete: bool,
+    bytes: u64,
+}
+
+/// Scan progress kept while a project build is running.
+#[derive(Clone, Copy, Default)]
+struct BuildProgress {
+    scanned_files: u32,
 }
 
 /// Cached index state and the watcher that keeps it fresh.
@@ -51,6 +58,7 @@ struct Entry {
     dirty: bool,
     last_start: Option<Instant>,
     watcher: Option<RecommendedWatcher>,
+    progress: BuildProgress,
 }
 
 /// One search result line.
@@ -105,6 +113,7 @@ pub fn ensure_started(projects: &[String]) {
             } else {
                 entry.building = true;
                 entry.last_start = Some(now);
+                entry.progress = BuildProgress::default();
                 true
             };
             drop(map);
@@ -121,13 +130,116 @@ pub fn ensure_started(projects: &[String]) {
 
 /// Clears cached indexes and starts rebuilding the given projects.
 pub fn rebuild(projects: &[String]) {
-    {
-        let mut map = lock();
-        for project in projects {
-            map.remove(project);
+    let mut builds = Vec::new();
+    let now = Instant::now();
+    for project in projects {
+        if is_ssh_directory(project) {
+            continue;
+        }
+        let key = project.clone();
+        let root = PathBuf::from(project);
+        let start = {
+            let mut map = lock();
+            let entry = map.entry(key.clone()).or_insert_with(|| Entry {
+                watcher: start_watcher(key.clone(), root.clone()),
+                ..Entry::default()
+            });
+            let start = if entry.building {
+                entry.dirty = true;
+                false
+            } else {
+                entry.building = true;
+                entry.last_start = Some(now);
+                entry.progress = BuildProgress::default();
+                true
+            };
+            drop(map);
+            start
+        };
+        if start {
+            builds.push((key, root));
         }
     }
-    ensure_started(projects);
+    for (key, root) in builds {
+        spawn_build(key, root);
+    }
+}
+
+/// Returns the current index state for the given projects.
+pub fn status(projects: &[String]) -> IndexReport {
+    let map = lock();
+    report_from(&map, projects)
+}
+
+fn report_from(map: &HashMap<String, Entry>, projects: &[String]) -> IndexReport {
+    let projects = projects
+        .iter()
+        .map(|project| project_report(map.get(project), project))
+        .collect();
+    IndexReport { projects }
+}
+
+fn project_report(entry: Option<&Entry>, project: &str) -> ProjectIndexReport {
+    if is_ssh_directory(project) {
+        return ProjectIndexReport {
+            path: project.to_string(),
+            state: ProjectIndexState::Remote,
+            scanned_files: 0,
+            indexed_files: 0,
+            indexed_bytes: 0,
+            files: Vec::new(),
+        };
+    }
+    let Some(entry) = entry else {
+        return ProjectIndexReport {
+            path: project.to_string(),
+            state: ProjectIndexState::Missing,
+            scanned_files: 0,
+            indexed_files: 0,
+            indexed_bytes: 0,
+            files: Vec::new(),
+        };
+    };
+    let state = if entry.building {
+        ProjectIndexState::Building
+    } else {
+        match &entry.index {
+            Some(index) if index.complete => ProjectIndexState::Ready,
+            Some(_) => ProjectIndexState::Partial,
+            None => ProjectIndexState::Missing,
+        }
+    };
+    let (indexed_files, indexed_bytes, files) = entry.index.as_ref().map_or_else(
+        || (0, 0, Vec::new()),
+        |index| {
+            let files = index
+                .files
+                .iter()
+                .map(|file| relative_display(project, &file.path, &file.display))
+                .collect();
+            (
+                u32::try_from(index.files.len()).unwrap_or(u32::MAX),
+                index.bytes,
+                files,
+            )
+        },
+    );
+    ProjectIndexReport {
+        path: project.to_string(),
+        state,
+        scanned_files: entry.progress.scanned_files,
+        indexed_files,
+        indexed_bytes,
+        files,
+    }
+}
+
+fn relative_display(project: &str, path: &Path, fallback: &str) -> String {
+    let display = path.strip_prefix(project).map_or_else(
+        |_| fallback.to_string(),
+        |relative| relative.display().to_string(),
+    );
+    display.replace('\\', "/")
 }
 
 fn start_watcher(key: String, root: PathBuf) -> Option<RecommendedWatcher> {
@@ -158,6 +270,7 @@ fn start_watcher(key: String, root: PathBuf) -> Option<RecommendedWatcher> {
                         } else {
                             entry.building = true;
                             entry.last_start = Some(Instant::now());
+                            entry.progress = BuildProgress::default();
                             true
                         }
                     }
@@ -174,7 +287,13 @@ fn start_watcher(key: String, root: PathBuf) -> Option<RecommendedWatcher> {
 
 fn spawn_build(key: String, root: PathBuf) {
     std::thread::spawn(move || {
-        let index = build_index(&root);
+        let progress_key = key.clone();
+        let index = build_index_tracked(&root, |scanned| {
+            let mut map = lock();
+            if let Some(entry) = map.get_mut(&progress_key) {
+                entry.progress.scanned_files = scanned;
+            }
+        });
         let mut map = lock();
         let Some(entry) = map.get_mut(&key) else {
             return;
@@ -184,6 +303,7 @@ fn spawn_build(key: String, root: PathBuf) {
             entry.dirty = false;
             entry.building = true;
             entry.last_start = Some(Instant::now());
+            entry.progress = BuildProgress::default();
             drop(map);
             spawn_build(key, root);
         } else {
@@ -281,11 +401,18 @@ fn search_indexes(
     (hits, timed_out)
 }
 
+#[cfg(test)]
 fn build_index(root: &Path) -> ProjectIndex {
+    build_index_tracked(root, |_| {})
+}
+
+fn build_index_tracked(root: &Path, mut progress: impl FnMut(u32)) -> ProjectIndex {
     let start = Instant::now();
     let mut complete = true;
-    let mut directories: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut directories: Vec<(PathBuf, Vec<(PathBuf, u64)>)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0_u32;
+    let mut last_report = Instant::now();
     while let Some(dir) = stack.pop() {
         if start.elapsed() > BUILD_BUDGET {
             complete = false;
@@ -305,12 +432,17 @@ fn build_index(root: &Path) -> ProjectIndex {
             };
             if file_type.is_dir() {
                 stack.push(entry.path());
-            } else if file_type.is_file()
-                && entry
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.len() <= MAX_FILE_BYTES)
-            {
-                files.push(entry.path());
+            } else if file_type.is_file() {
+                let size = entry.metadata().map_or(u64::MAX, |metadata| metadata.len());
+                scanned = scanned.saturating_add(1);
+                if size <= MAX_FILE_BYTES {
+                    files.push((entry.path(), size));
+                }
+                if scanned.is_multiple_of(64) || last_report.elapsed() >= Duration::from_millis(100)
+                {
+                    progress(scanned);
+                    last_report = Instant::now();
+                }
             }
         }
         if !files.is_empty() {
@@ -318,27 +450,36 @@ fn build_index(root: &Path) -> ProjectIndex {
             directories.push((dir, files));
         }
     }
+    progress(scanned);
     directories.sort_by_key(|(_, files)| files.len());
     let mut indexed = Vec::new();
+    let mut bytes = 0_u64;
     'collect: for (_, files) in directories {
-        for path in files {
+        for (path, size) in files {
             if indexed.len() >= MAX_FILES {
                 complete = false;
                 break 'collect;
             }
             let display = path.display().to_string();
+            bytes = bytes.saturating_add(size);
             indexed.push(IndexedFile { path, display });
         }
     }
     ProjectIndex {
         files: indexed,
         complete,
+        bytes,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_index, search_indexes};
+    use super::{
+        BuildProgress, Entry, IndexedFile, ProjectIndex, build_index, project_report, report_from,
+        search_indexes,
+    };
+    use rin_core::ProjectIndexState;
+    use std::collections::HashMap;
     use std::fs;
     use std::time::Duration;
     use tempfile::tempdir;
@@ -362,6 +503,50 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, small.join("three.txt").display().to_string());
         assert_eq!(hits[0].line, Some(2));
+    }
+
+    #[test]
+    fn reports_state_size_and_relative_paths() {
+        let root = tempdir().expect("temp dir");
+        let project = root.path().display().to_string();
+        let path = root.path().join("src").join("main.rs");
+        let index = ProjectIndex {
+            files: vec![IndexedFile {
+                path: path.clone(),
+                display: path.display().to_string(),
+            }],
+            complete: true,
+            bytes: 42,
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            project.clone(),
+            Entry {
+                index: Some(index),
+                building: false,
+                dirty: false,
+                last_start: None,
+                watcher: None,
+                progress: BuildProgress { scanned_files: 3 },
+            },
+        );
+        let report = report_from(
+            &map,
+            &[project.clone(), "ssh://example/project".to_string()],
+        );
+        assert_eq!(report.projects.len(), 2);
+        let first = &report.projects[0];
+        assert_eq!(first.path, project);
+        assert_eq!(first.state, ProjectIndexState::Ready);
+        assert_eq!(first.scanned_files, 3);
+        assert_eq!(first.indexed_files, 1);
+        assert_eq!(first.indexed_bytes, 42);
+        assert_eq!(first.files, vec!["src/main.rs".to_string()]);
+        assert_eq!(report.projects[1].state, ProjectIndexState::Remote);
+        assert_eq!(
+            project_report(None, &project).state,
+            ProjectIndexState::Missing
+        );
     }
 
     #[test]

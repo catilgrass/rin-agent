@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -58,6 +58,10 @@ pub enum Opcode {
     Round = 16,
     /// Server notice that the model is composing a tool call.
     Preparing = 17,
+    /// Client project index status request.
+    IndexStatus = 18,
+    /// Server project index status snapshot.
+    IndexReport = 19,
 }
 
 impl Opcode {
@@ -89,6 +93,8 @@ impl Opcode {
             15 => Some(Self::ToolOutput),
             16 => Some(Self::Round),
             17 => Some(Self::Preparing),
+            18 => Some(Self::IndexStatus),
+            19 => Some(Self::IndexReport),
             _ => None,
         }
     }
@@ -319,6 +325,53 @@ pub struct ReindexRequest {
     pub projects: Vec<String>,
 }
 
+/// Client request for the current project index state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatusRequest {
+    /// Project directories to report.
+    pub projects: Vec<String>,
+}
+
+/// Lifecycle state of one project index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectIndexState {
+    /// The project has not been indexed yet.
+    Missing,
+    /// The backend is scanning or rebuilding the project.
+    Building,
+    /// The index covers every discovered file within the limits.
+    Ready,
+    /// The index stopped at a time or file-count limit.
+    Partial,
+    /// The project is remote and is not indexed locally.
+    Remote,
+}
+
+/// One project's index state, size and relative file list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIndexReport {
+    /// Project directory.
+    pub path: String,
+    /// Current index state.
+    pub state: ProjectIndexState,
+    /// Files discovered during the latest scan.
+    pub scanned_files: u32,
+    /// Files currently listed in the index.
+    pub indexed_files: u32,
+    /// Total bytes of the indexed files.
+    pub indexed_bytes: u64,
+    /// Indexed paths relative to the project root.
+    pub files: Vec<String>,
+}
+
+/// Snapshot of the requested project indexes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReport {
+    /// One entry per requested project.
+    pub projects: Vec<ProjectIndexReport>,
+}
+
 /// Client request for a streamed completion without tools or an agent loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteRequest {
@@ -373,6 +426,10 @@ pub enum Message {
     ConfirmReply(ConfirmReply),
     /// Client index rebuild request.
     Reindex(ReindexRequest),
+    /// Client project index status request.
+    IndexStatus(IndexStatusRequest),
+    /// Server project index status snapshot.
+    IndexReport(IndexReport),
     /// Client plain completion request without tools.
     Complete(CompleteRequest),
 }
@@ -447,6 +504,8 @@ impl Message {
             Self::Confirm(_) => Opcode::Confirm,
             Self::ConfirmReply(_) => Opcode::ConfirmReply,
             Self::Reindex(_) => Opcode::Reindex,
+            Self::IndexStatus(_) => Opcode::IndexStatus,
+            Self::IndexReport(_) => Opcode::IndexReport,
             Self::Complete(_) => Opcode::Complete,
         }
     }
@@ -476,6 +535,8 @@ impl Message {
             Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
             Self::ConfirmReply(payload) => encode_payload(Opcode::ConfirmReply, payload),
             Self::Reindex(payload) => encode_payload(Opcode::Reindex, payload),
+            Self::IndexStatus(payload) => encode_payload(Opcode::IndexStatus, payload),
+            Self::IndexReport(payload) => encode_payload(Opcode::IndexReport, payload),
             Self::Complete(payload) => encode_payload(Opcode::Complete, payload),
         }
     }
@@ -533,6 +594,8 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
         Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
         Opcode::ConfirmReply => Message::ConfirmReply(decode_payload(payload)?),
         Opcode::Reindex => Message::Reindex(decode_payload(payload)?),
+        Opcode::IndexStatus => Message::IndexStatus(decode_payload(payload)?),
+        Opcode::IndexReport => Message::IndexReport(decode_payload(payload)?),
         Opcode::Complete => Message::Complete(decode_payload(payload)?),
     };
     Ok(Some(message))
@@ -599,10 +662,10 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 mod tests {
     use super::{
         ChatRequest, CompleteRequest, ConfirmEvent, ConfirmReply, Delta, DeltaKind, Done,
-        FinishReason, FrameError, Hello, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION,
-        PreparingEvent, QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent,
-        ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message,
-        write_message,
+        FinishReason, FrameError, Hello, IndexReport, IndexStatusRequest, MAX_FRAME_BYTES, Message,
+        Opcode, PROTOCOL_VERSION, PreparingEvent, ProjectIndexReport, ProjectIndexState,
+        QuestionEvent, QueueEvent, ReasoningEffort, ReindexRequest, RoundEvent, ServerError, Stop,
+        ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
     };
     use crate::attachments::{Attachment, AttachmentKind};
     use crate::document::{FileStamp, InputLock, Permission};
@@ -652,6 +715,23 @@ mod tests {
         round_trip(&Message::Preparing(PreparingEvent {
             stream_id: 7,
             tool: "edit_file".to_string(),
+        }));
+    }
+
+    #[test]
+    fn round_trips_index_messages() {
+        round_trip(&Message::IndexStatus(IndexStatusRequest {
+            projects: vec!["D:\\rin".to_string()],
+        }));
+        round_trip(&Message::IndexReport(IndexReport {
+            projects: vec![ProjectIndexReport {
+                path: "D:\\rin".to_string(),
+                state: ProjectIndexState::Ready,
+                scanned_files: 4,
+                indexed_files: 3,
+                indexed_bytes: 120,
+                files: vec!["src/main.rs".to_string()],
+            }],
         }));
     }
 

@@ -37,16 +37,16 @@ use rin_core::models::{
 };
 use rin_core::{
     AnsiAttributes, AnsiSpan, Attachment, ChatMessage, ChatRequest, CompleteRequest, ConfirmReply,
-    DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, InputLock,
-    McpConfig, McpRef, McpStatus, Message, Permission, ReindexRequest, Session, SessionFile,
-    SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX,
-    ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
-    build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
-    delete_session, fork_session_path, home_dir, internal_mcps, is_ssh_directory, list_sessions,
-    list_skills, load_pinned_directories, mcp, move_session, new_session_draft_path,
-    new_session_path, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
-    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
-    take_lead, tool_result_body, update_config, write_message,
+    DeltaKind, Element, ElementKind, FileStamp, FinishReason, ForkInfo, FrontMatter, IndexReport,
+    InputLock, McpConfig, McpRef, McpStatus, Message, Permission, ProjectIndexReport,
+    ProjectIndexState, ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop,
+    TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
+    archive_session, attach_file, attach_image_bytes, build_chat_messages, build_opening,
+    build_project_opening, create_config, delete_config, delete_session, fork_session_path,
+    home_dir, internal_mcps, is_ssh_directory, list_sessions, list_skills, load_pinned_directories,
+    mcp, move_session, new_session_draft_path, new_session_path, parse_ansi, rename_session,
+    save_pinned_directories, save_ui_state, session_relative_path, sessions_dir, should_auto_send,
+    strip_ansi, strip_dsml_markup, take_lead, tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -91,6 +91,14 @@ const RETRY_ADD: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How often the sidebar probes configured MCP servers for reachability.
 const MCP_STATUS_POLL: Duration = Duration::from_secs(2);
+/// How often the open project index popover refreshes its snapshot.
+const INDEX_POLL: Duration = Duration::from_millis(250);
+/// Animation period of the index progress bar sweep.
+const INDEX_BAR_TRAVEL: Duration = Duration::from_millis(1100);
+/// Largest number of indexed paths fed into one rendered tree.
+const INDEX_TREE_FILES_MAX: usize = 300;
+/// Largest number of tree rows rendered for one project.
+const INDEX_TREE_ROWS_MAX: usize = 420;
 /// Fixed rows after the context elements: tail, error, confirm, input and assistant settings.
 const CONTEXT_TRAILING_ITEMS: usize = 5;
 /// Item offsets of the fixed rows after the context elements.
@@ -197,6 +205,7 @@ impl HandleReveal {
 enum Overlay {
     None,
     Permissions,
+    Index,
     Usage,
     Sessions,
     Models,
@@ -1221,6 +1230,8 @@ pub struct RinView {
     window_height: f32,
     window_drag: WindowDrag,
     usage: RefCell<sample::UsageCache>,
+    index_report: Option<IndexReport>,
+    index_error: Option<String>,
     overlay: Overlay,
     settings: Settings,
     threshold: Entity<SliderState>,
@@ -1338,6 +1349,7 @@ impl RinView {
         // pass keeps the bottom pinned once the real content height is known.
         cx.on_next_frame(window, |this, _window, cx| {
             Self::start_mcp_status_poll(cx);
+            Self::start_index_status_poll(cx);
             if this.stick {
                 this.context_list.scroll_to_end();
                 cx.notify();
@@ -1390,6 +1402,8 @@ impl RinView {
             window_height,
             window_drag: WindowDrag::default(),
             usage: RefCell::new(usage),
+            index_report: None,
+            index_error: None,
             overlay: Overlay::None,
             settings: Settings { auto_compact: true },
             threshold,
@@ -1674,6 +1688,56 @@ impl RinView {
                     break;
                 }
                 cx.background_executor().timer(MCP_STATUS_POLL).await;
+            }
+        })
+        .detach();
+    }
+
+    fn start_index_status_poll(cx: &Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let open = this.update(cx, |view, _cx| {
+                    (view.overlay == Overlay::Index)
+                        .then(|| (view.host, view.port, view.session.front.projects.clone()))
+                });
+                let Ok(Some((host, port, projects))) = open else {
+                    if open.is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(INDEX_POLL).await;
+                    continue;
+                };
+                let report = cx
+                    .background_executor()
+                    .spawn(async move { client::query_index_status(host, port, &projects) })
+                    .await;
+                let updated = this.update(cx, |view, cx| {
+                    if view.overlay != Overlay::Index {
+                        return true;
+                    }
+                    match report {
+                        Ok(report) => {
+                            let same = view.index_report.as_ref() == Some(&report);
+                            view.index_error = None;
+                            view.index_report = Some(report);
+                            if !same {
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            let same = view.index_error.as_deref() == Some(error.as_str());
+                            view.index_error = Some(error);
+                            if !same {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    true
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(INDEX_POLL).await;
             }
         })
         .detach();
@@ -6156,7 +6220,7 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
-        let reindex = Self::reindex_button(s, cx);
+        let reindex = self.reindex_button(cx);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
@@ -6554,37 +6618,17 @@ impl RinView {
             .into_any_element()
     }
 
-    fn reindex_button(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        with_tooltip(
-            div()
-                .id("index-rebuild")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .flex_none()
-                .size(s.px(20.))
-                .rounded(s.px(4.))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
-                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                    if this.session.front.projects.is_empty() {
-                        this.show_error(
-                            "Associate a project before rebuilding the index".to_string(),
-                            cx,
-                        );
-                        return;
-                    }
-                    this.request_reindex();
-                }))
-                .child(
-                    icons::database()
-                        .size(s.px(11.))
-                        .text_color(tone(theme::FG, 0.55)),
-                ),
-            "Rebuild project index",
-        )
-        .into_any_element()
+    fn reindex_button(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let button = Self::icon_button(s, "top-index", icons::database(), tone(theme::FG, 0.55))
+            .when(self.overlay == Overlay::Index, |button| {
+                button.bg(rgb(theme::BG_HOVER))
+            });
+        with_tooltip(button, "Project index")
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.toggle_overlay(Overlay::Index, window, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
@@ -9465,6 +9509,7 @@ impl RinView {
         match self.overlay {
             Overlay::None => None,
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
+            Overlay::Index => Some(self.render_index_popover(cx)),
             Overlay::Usage => Some(self.render_usage_popover(window, cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
             Overlay::Models => Some(self.render_models_sheet(cx)),
@@ -9526,6 +9571,354 @@ impl RinView {
             top,
             s.px(SURFACE_RISE),
         )
+    }
+
+    fn render_index_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let mono = theme::mono(cx);
+        let top = s.px(40.);
+        let header = Self::render_index_header(s);
+        let body = self.render_index_body(s, &mono);
+        let footer = self.render_index_footer(s, &mono, cx);
+        let popover = div()
+            .id("index-pop")
+            .occlude()
+            .absolute()
+            .top(top)
+            .right(s.px(8.))
+            .w(s.px(340.))
+            .p(s.px(10.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_RAISED))
+            .border_1()
+            .border_color(rgb(theme::LINE_STRONG))
+            .rounded(s.px(6.))
+            .shadow_lg()
+            .child(header)
+            .child(
+                div()
+                    .id("index-pop-body")
+                    .flex()
+                    .flex_col()
+                    .max_h(s.px(360.))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .when_some(footer, gpui::ParentElement::child);
+        animate_popover("index-pop-enter", popover, top, s.px(SURFACE_RISE))
+    }
+
+    fn render_index_header(s: Scale) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .pb(s.px(6.))
+            .child(
+                icons::database()
+                    .size(s.px(13.))
+                    .text_color(rgb(theme::ACCENT)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(s.px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::FG_STRONG))
+                    .child("Project index"),
+            )
+            .into_any_element()
+    }
+
+    fn render_index_body(&self, s: Scale, mono: &SharedString) -> AnyElement {
+        let projects = &self.session.front.projects;
+        let mut body = div().flex().flex_col().gap(s.px(8.)).min_w_0();
+        if let Some(error) = self.index_error.as_deref() {
+            body = body.child(
+                div()
+                    .px(s.px(4.))
+                    .text_size(s.px(10.))
+                    .text_color(tone(theme::RED, 0.95))
+                    .child(error.to_string()),
+            );
+        }
+        if projects.is_empty() {
+            body = body.child(
+                div()
+                    .px(s.px(4.))
+                    .py(s.px(4.))
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::FG_DIM))
+                    .child("Associate a project before rebuilding the index"),
+            );
+        } else {
+            for (index, path) in projects.iter().enumerate() {
+                let status = self.index_report.as_ref().and_then(|report| {
+                    report.projects.iter().find(|project| &project.path == path)
+                });
+                body = body.child(Self::render_index_project(s, mono, index, path, status));
+            }
+        }
+        body.into_any_element()
+    }
+
+    fn render_index_footer(
+        &self,
+        s: Scale,
+        mono: &SharedString,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if self.session.front.projects.is_empty() {
+            return None;
+        }
+        let total_files: u32 = self.index_report.as_ref().map_or(0, |report| {
+            report
+                .projects
+                .iter()
+                .map(|project| project.indexed_files)
+                .sum()
+        });
+        let total_bytes: u64 = self.index_report.as_ref().map_or(0, |report| {
+            report
+                .projects
+                .iter()
+                .map(|project| project.indexed_bytes)
+                .sum()
+        });
+        let rebuild = with_tooltip(
+            div()
+                .id("index-rebuild-now")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(4.))
+                .px(s.px(7.))
+                .py(s.px(4.))
+                .rounded(s.px(4.))
+                .border_1()
+                .border_color(rgb(theme::LINE))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                    this.request_reindex();
+                    cx.notify();
+                }))
+                .child(
+                    icons::arrow_clockwise()
+                        .size(s.px(11.))
+                        .text_color(tone(theme::FG, 0.7)),
+                )
+                .child(
+                    div()
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::FG_DIM))
+                        .child("Rebuild"),
+                ),
+            "Rebuild the project index",
+        );
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(s.px(6.))
+                .mt(s.px(6.))
+                .pt(s.px(6.))
+                .border_t_1()
+                .border_color(rgb(theme::LINE))
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(s.px(10.))
+                        .text_color(rgb(theme::FG_FAINT))
+                        .child(format!(
+                            "{total_files} files, {}",
+                            format_index_bytes(total_bytes)
+                        )),
+                )
+                .child(rebuild)
+                .into_any_element(),
+        )
+    }
+
+    fn render_index_project(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        path: &str,
+        status: Option<&ProjectIndexReport>,
+    ) -> AnyElement {
+        let state = status.map_or(ProjectIndexState::Missing, |status| status.state);
+        let (state_label, state_color) = index_state_label(state);
+        let mut card = div().flex().flex_col().gap(s.px(4.)).min_w_0();
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s.px(6.))
+                .min_w_0()
+                .child(
+                    icons::folder_simple()
+                        .size(s.px(11.))
+                        .text_color(tone(theme::FG, 0.55)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(s.px(10.5))
+                        .text_color(rgb(theme::FG_DIM))
+                        .child(path.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(mono.clone())
+                        .text_size(s.px(9.5))
+                        .text_color(state_color)
+                        .child(state_label),
+                ),
+        );
+        let Some(status) = status else {
+            return card.into_any_element();
+        };
+        if state == ProjectIndexState::Building {
+            card = card.child(Self::render_index_progress(s, mono, index, status));
+        } else {
+            card = card.child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(s.px(9.5))
+                    .text_color(rgb(theme::FG_FAINT))
+                    .child(index_project_detail(status)),
+            );
+        }
+        if !status.files.is_empty() {
+            card = card.child(Self::render_index_tree(s, mono, index, &status.files));
+        }
+        card.into_any_element()
+    }
+
+    fn render_index_progress(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        status: &ProjectIndexReport,
+    ) -> AnyElement {
+        let scanned = status.scanned_files;
+        let text = if scanned == 0 {
+            "Starting scan...".to_string()
+        } else {
+            format!("Scanning {scanned} files...")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(s.px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .child(
+                        icons::circle_notch()
+                            .size(s.px(10.))
+                            .text_color(rgb(theme::ACCENT))
+                            .with_timed_transformation(
+                                TimedTransformation::rotation(
+                                    PREPARING_SPIN,
+                                    Transformation::default(),
+                                )
+                                .with_max_fps(30.),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(s.px(9.5))
+                            .text_color(rgb(theme::FG_DIM))
+                            .child(text),
+                    ),
+            )
+            .child(Self::index_progress_bar(s, index))
+            .into_any_element()
+    }
+
+    fn index_progress_bar(s: Scale, index: usize) -> AnyElement {
+        let width = s.px(72.);
+        let travel = s.px(240.);
+        let animation = Animation::new(INDEX_BAR_TRAVEL)
+            .repeat_synced()
+            .with_max_fps(30.);
+        div()
+            .relative()
+            .h(s.px(3.))
+            .w_full()
+            .rounded_full()
+            .bg(rgb(theme::LINE))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(0.))
+                    .h_full()
+                    .w(width)
+                    .rounded_full()
+                    .bg(rgb(theme::ACCENT))
+                    .with_animation(
+                        ("index-progress-bar", index),
+                        animation,
+                        move |bar, delta| bar.left(travel * delta),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_index_tree(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        files: &[String],
+    ) -> AnyElement {
+        let mut sorted: Vec<String> = files.to_vec();
+        sorted.sort();
+        let total = sorted.len();
+        sorted.truncate(INDEX_TREE_FILES_MAX);
+        let tree = build_index_tree(&sorted);
+        let mut rows = Vec::new();
+        let mut budget = INDEX_TREE_ROWS_MAX;
+        push_index_tree_rows(s, mono, &tree, 0, &mut rows, &mut budget);
+        let mut container = div()
+            .id(SharedString::from(format!("index-tree-{index}")))
+            .flex()
+            .flex_col()
+            .max_h(s.px(170.))
+            .overflow_y_scroll()
+            .rounded(s.px(4.))
+            .border_1()
+            .border_color(rgb(theme::LINE))
+            .py(s.px(3.))
+            .children(rows);
+        if total > INDEX_TREE_FILES_MAX {
+            container = container.child(
+                div()
+                    .px(s.px(6.))
+                    .py(s.px(2.))
+                    .font_family(mono.clone())
+                    .text_size(s.px(9.))
+                    .text_color(rgb(theme::FG_FAINT))
+                    .child(format!("Showing {INDEX_TREE_FILES_MAX} of {total} files")),
+            );
+        }
+        container.into_any_element()
     }
 
     fn render_usage_popover(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
@@ -11723,6 +12116,151 @@ const fn mcp_status_tip(status: McpStatus) -> &'static str {
     }
 }
 
+/// Nested directory tree built from relative index paths.
+#[derive(Default)]
+struct IndexTree {
+    directories: BTreeMap<String, Self>,
+    files: Vec<String>,
+}
+
+fn index_state_label(state: ProjectIndexState) -> (&'static str, Hsla) {
+    match state {
+        ProjectIndexState::Missing => ("Not built", rgb(theme::FG_FAINT).into()),
+        ProjectIndexState::Building => ("Indexing", rgb(theme::AMBER).into()),
+        ProjectIndexState::Ready => ("Ready", rgb(theme::GREEN).into()),
+        ProjectIndexState::Partial => ("Partial", rgb(theme::AMBER).into()),
+        ProjectIndexState::Remote => ("Remote", rgb(theme::FG_FAINT).into()),
+    }
+}
+
+fn index_project_detail(status: &ProjectIndexReport) -> String {
+    match status.state {
+        ProjectIndexState::Ready => format!(
+            "{} indexed · {}",
+            status.indexed_files,
+            format_index_bytes(status.indexed_bytes)
+        ),
+        ProjectIndexState::Partial => format!(
+            "{} of {} indexed · {}",
+            status.indexed_files,
+            status.scanned_files,
+            format_index_bytes(status.indexed_bytes)
+        ),
+        ProjectIndexState::Remote => "Remote project, not indexed locally".to_string(),
+        ProjectIndexState::Missing => "Index has not been built yet".to_string(),
+        ProjectIndexState::Building => format!("Scanning {} files...", status.scanned_files),
+    }
+}
+
+fn build_index_tree(files: &[String]) -> IndexTree {
+    let mut root = IndexTree::default();
+    for file in files {
+        let mut parts = file.split('/').filter(|part| !part.is_empty()).peekable();
+        let mut node = &mut root;
+        while let Some(part) = parts.next() {
+            if parts.peek().is_some() {
+                node = node.directories.entry(part.to_string()).or_default();
+            } else {
+                node.files.push(part.to_string());
+            }
+        }
+    }
+    root
+}
+
+fn push_index_tree_rows(
+    s: Scale,
+    mono: &SharedString,
+    node: &IndexTree,
+    depth: usize,
+    rows: &mut Vec<AnyElement>,
+    budget: &mut usize,
+) {
+    for (name, child) in &node.directories {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        rows.push(index_tree_row(
+            s,
+            mono,
+            depth,
+            icons::folder_simple(),
+            name,
+            true,
+        ));
+        push_index_tree_rows(s, mono, child, depth + 1, rows, budget);
+    }
+    for name in &node.files {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        rows.push(index_tree_row(
+            s,
+            mono,
+            depth,
+            icons::file_text(),
+            name,
+            false,
+        ));
+    }
+}
+
+fn index_tree_row(
+    s: Scale,
+    mono: &SharedString,
+    depth: usize,
+    icon: Svg,
+    name: &str,
+    directory: bool,
+) -> AnyElement {
+    let depth = f32::from(u16::try_from(depth).unwrap_or(u16::MAX));
+    let color: Hsla = if directory {
+        rgb(theme::FG_DIM).into()
+    } else {
+        tone(theme::FG, 0.62)
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(s.px(4.))
+        .h(s.px(17.))
+        .pl(s.px(depth.mul_add(10., 4.)))
+        .pr(s.px(4.))
+        .child(
+            icon.size(s.px(10.))
+                .text_color(tone(theme::FG, if directory { 0.5 } else { 0.35 })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(mono.clone())
+                .text_size(s.px(9.5))
+                .text_color(color)
+                .child(name.to_string()),
+        )
+        .into_any_element()
+}
+
+fn format_index_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{}.{} KB", bytes / KB, bytes % KB * 10 / KB)
+    } else if bytes < GB {
+        format!("{}.{} MB", bytes / MB, bytes % MB * 10 / MB)
+    } else {
+        format!("{}.{} GB", bytes / GB, bytes % GB * 10 / GB)
+    }
+}
+
 fn preparing_label(tool: &str) -> Option<String> {
     match tool {
         "edit_file" | "write_file" => Some("Preparing edit".to_string()),
@@ -11819,9 +12357,10 @@ mod tests {
     use super::{
         AUTO_RETRIES, FoldState, LiveStream, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
         ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN,
-        ansi_highlight_lines, clean_title, clipboard_paths, compact_transcript, default_fold,
-        drag_text_width, error_display, format_elapsed, near_handle, pinned_title_index,
-        preparing_label, preview_fills_area, slash_candidates, startup_session_path, zoom_after,
+        ansi_highlight_lines, build_index_tree, clean_title, clipboard_paths, compact_transcript,
+        default_fold, drag_text_width, error_display, format_elapsed, format_index_bytes,
+        near_handle, pinned_title_index, preparing_label, preview_fills_area, slash_candidates,
+        startup_session_path, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
@@ -12248,6 +12787,27 @@ mod tests {
         assert_eq!(clipboard_paths("not a path"), None);
         assert_eq!(clipboard_paths("relative/file.txt"), None);
         assert_eq!(clipboard_paths(&root.path().display().to_string()), None);
+    }
+
+    #[test]
+    fn builds_index_tree_from_relative_paths() {
+        let tree = build_index_tree(&[
+            "README.md".to_string(),
+            "src/main.rs".to_string(),
+            "src/ui/app.rs".to_string(),
+        ]);
+        assert_eq!(tree.files, vec!["README.md".to_string()]);
+        let src = tree.directories.get("src").expect("src directory");
+        assert_eq!(src.files, vec!["main.rs".to_string()]);
+        let ui = src.directories.get("ui").expect("ui directory");
+        assert_eq!(ui.files, vec!["app.rs".to_string()]);
+    }
+
+    #[test]
+    fn formats_index_sizes() {
+        assert_eq!(format_index_bytes(0), "0 B");
+        assert_eq!(format_index_bytes(1536), "1.5 KB");
+        assert_eq!(format_index_bytes(2 * 1024 * 1024), "2.0 MB");
     }
 
     #[test]
