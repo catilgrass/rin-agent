@@ -885,7 +885,7 @@ fn hide_console(command: &mut Command) {
 }
 
 #[cfg(not(windows))]
-fn hide_console(_command: &mut Command) {}
+const fn hide_console(_command: &mut Command) {}
 
 fn resolve_cwd(spec: &str, projects: &[String]) -> Result<PathBuf, String> {
     let spec = spec.trim();
