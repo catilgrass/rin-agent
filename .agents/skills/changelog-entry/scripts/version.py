@@ -13,11 +13,44 @@ from pathlib import Path
 from errors import ChangelogError
 
 _VERSION_LINE = re.compile(r'^(\s*version\s*=\s*")([^"]*)(")')
+_RELEASE_DOWNLOAD = re.compile(r"(/releases/download/)v[^/\s)]+/")
 
 # Files `set_version` rewrites, relative to the repository root. The dirty check
 # refuses a rewrite when one of these has uncommitted changes unless
 # `--allow-dirty` is passed.
 VERSION_FILES: tuple[str, ...] = ("Cargo.toml",)
+
+# Files `archive` rewrites besides the changelog, relative to the repository
+# root, so their dirty state is checked the same way.
+README = "README.md"
+ARCHIVE_LINK_FILES: tuple[str, ...] = (README,)
+
+
+def link_readme(root: Path, version: str) -> bool:
+    """Retarget the release download links in the README heading to ``version``.
+
+    Returns whether the README changed.
+    """
+    path = root / README
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if not line.startswith("# "):
+            continue
+        updated = _RELEASE_DOWNLOAD.sub(rf"\g<1>v{version}/", line)
+        if updated == line:
+            return False
+        lines[index] = updated
+        try:
+            path.write_bytes("".join(lines).encode("utf-8"))
+        except OSError as error:
+            raise ChangelogError(f"writing {path}: {error}") from error
+        return True
+    return False
+
 
 
 def get_version(root: Path) -> str | None:

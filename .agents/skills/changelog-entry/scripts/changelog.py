@@ -368,7 +368,10 @@ def command_render_summary(workspace: Workspace, backend: types.ModuleType) -> i
 
 
 def command_archive(workspace: Workspace, allow_dirty: bool, backend: types.ModuleType) -> int:
-    ensure_unmodified(workspace, allow_dirty, list(backend.REWRITTEN_FILES))
+    rewritten = list(backend.REWRITTEN_FILES) + list(
+        getattr(version_hook, "ARCHIVE_LINK_FILES", ())
+    )
+    ensure_unmodified(workspace, allow_dirty, rewritten)
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     original = read_file(workspace.path(backend.SOURCE), missing_ok=True)
     document = backend.parse(original)
@@ -381,6 +384,9 @@ def command_archive(workspace: Workspace, allow_dirty: bool, backend: types.Modu
     archived = document.archive_newest(date, version)
     write_document(workspace, backend, original, document)
     print(f"archived {archived} ({date})", file=sys.stderr)
+    link_readme = getattr(version_hook, "link_readme", None)
+    if link_readme is not None and link_readme(workspace.root, archived):
+        print(f"linked README release links to v{archived}", file=sys.stderr)
     return 0
 
 
