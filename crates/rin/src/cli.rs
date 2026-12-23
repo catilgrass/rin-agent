@@ -97,13 +97,40 @@ impl Frontend {
 
 /// Value of `--backend` on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendValue {
+    /// `true` or `false`: whether this process runs the backend.
+    Run(bool),
+    /// An IP address: the frontend connects to an external backend there.
+    External(IpAddr),
+}
+
+impl BackendValue {
+    fn parse(value: &str) -> Result<Self, CliError> {
+        if value.eq_ignore_ascii_case("true") {
+            Ok(Self::Run(true))
+        } else if value.eq_ignore_ascii_case("false") {
+            Ok(Self::Run(false))
+        } else if let Ok(address) = value.parse() {
+            Ok(Self::External(address))
+        } else {
+            Err(CliError::invalid_value(
+                "--backend",
+                value,
+                "expected true, false or an IP address",
+            ))
+        }
+    }
+}
+
+/// Shape of `--backend` as written on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendSetting {
     /// Not given; the backend starts beside the default frontend.
     Absent,
     /// Given without a value.
     Bare,
-    /// Given an explicit boolean.
-    Value(bool),
+    /// Given an explicit value.
+    Value(BackendValue),
 }
 
 /// Raw words tagged for one option, keeping absence, a bare option and a value apart.
@@ -183,7 +210,7 @@ impl Command {
         let backend = match backend {
             RawValue::Absent => BackendSetting::Absent,
             RawValue::Missing => BackendSetting::Bare,
-            RawValue::Value(value) => BackendSetting::Value(parse_bool("--backend", &value)?),
+            RawValue::Value(value) => BackendSetting::Value(BackendValue::parse(&value)?),
         };
 
         let host = match host {
@@ -214,7 +241,8 @@ impl Command {
             })?),
         };
 
-        let (frontend, backend) = resolve(frontend, backend)?;
+        let (frontend, backend, external) = resolve(frontend, backend)?;
+        let host = external.unwrap_or(host);
 
         Ok(Self::Run(Cli {
             frontend,
@@ -227,39 +255,36 @@ impl Command {
     }
 }
 
-fn parse_bool(option: &str, value: &str) -> Result<bool, CliError> {
-    if value.eq_ignore_ascii_case("true") {
-        Ok(true)
-    } else if value.eq_ignore_ascii_case("false") {
-        Ok(false)
-    } else {
-        Err(CliError::invalid_value(
-            option,
-            value,
-            "expected true or false",
-        ))
-    }
-}
-
 fn resolve(
     frontend: Option<Frontend>,
     backend: BackendSetting,
-) -> Result<(Frontend, bool), CliError> {
-    let (frontend, backend) = match (frontend, backend) {
+) -> Result<(Frontend, bool, Option<IpAddr>), CliError> {
+    let (frontend, backend, external) = match (frontend, backend) {
         // A bare `--backend` with no frontend named is the backend-only form; beside an explicit
         // frontend it only asks for the backend to run with it.
-        (None, BackendSetting::Bare) => (Frontend::Disable, true),
-        (None, BackendSetting::Absent) => (Frontend::Gui, true),
-        (None, BackendSetting::Value(backend)) => (Frontend::Gui, backend),
-        (Some(frontend), BackendSetting::Absent | BackendSetting::Bare) => (frontend, true),
-        (Some(frontend), BackendSetting::Value(backend)) => (frontend, backend),
+        (None, BackendSetting::Bare) => (Frontend::Disable, true, None),
+        (None, BackendSetting::Absent) => (Frontend::Gui, true, None),
+        (None, BackendSetting::Value(BackendValue::Run(backend))) => (Frontend::Gui, backend, None),
+        (None, BackendSetting::Value(BackendValue::External(address))) => {
+            (Frontend::Gui, false, Some(address))
+        }
+        (Some(frontend), BackendSetting::Absent | BackendSetting::Bare) => (frontend, true, None),
+        (Some(frontend), BackendSetting::Value(BackendValue::Run(backend))) => {
+            (frontend, backend, None)
+        }
+        (Some(frontend), BackendSetting::Value(BackendValue::External(address))) => {
+            (frontend, false, Some(address))
+        }
     };
     if frontend == Frontend::Disable && !backend {
-        return Err(CliError::new(
-            "nothing to run: `--frontend=disable` with `--backend=false`",
-        ));
+        let message = if external.is_some() {
+            "nothing to run: `--frontend=disable` with an external backend"
+        } else {
+            "nothing to run: `--frontend=disable` with `--backend=false`"
+        };
+        return Err(CliError::new(message));
     }
-    Ok((frontend, backend))
+    Ok((frontend, backend, external))
 }
 
 fn default_host() -> IpAddr {
@@ -270,7 +295,7 @@ fn default_host() -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::{Cli, CliError, Command, Frontend, WindowStyle};
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn parse_command(args: &[&str]) -> Result<Command, CliError> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -336,6 +361,35 @@ mod tests {
     }
 
     #[test]
+    fn backend_address_connects_to_an_external_backend() {
+        let cli = parse(&["--backend=10.0.0.5"]).expect("parses");
+        assert_eq!(
+            cli,
+            Cli {
+                frontend: Frontend::Gui,
+                backend: false,
+                host: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                port: 4797,
+                token_auth: true,
+                window_style: None,
+            }
+        );
+
+        let cli = parse(&["--backend", "::1", "--port", "5000"]).expect("parses");
+        assert_eq!(
+            cli,
+            Cli {
+                frontend: Frontend::Gui,
+                backend: false,
+                host: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port: 5000,
+                token_auth: true,
+                window_style: None,
+            }
+        );
+    }
+
+    #[test]
     fn frontend_selects_the_interface() {
         let cli = parse(&["--frontend=tui"]).expect("parses");
         assert_eq!(cli, defaults(Frontend::Tui, true));
@@ -382,6 +436,12 @@ mod tests {
             error.to_string(),
             "nothing to run: `--frontend=disable` with `--backend=false`"
         );
+
+        let error = parse(&["--frontend=disable", "--backend=10.0.0.5"]).expect_err("rejects");
+        assert_eq!(
+            error.to_string(),
+            "nothing to run: `--frontend=disable` with an external backend"
+        );
     }
 
     #[test]
@@ -419,7 +479,7 @@ mod tests {
         let error = parse(&["--backend=maybe"]).expect_err("rejects");
         assert_eq!(
             error.to_string(),
-            "invalid value for `--backend`: `maybe` (expected true or false)"
+            "invalid value for `--backend`: `maybe` (expected true, false or an IP address)"
         );
 
         let error = parse(&["--host=nope"]).expect_err("rejects");

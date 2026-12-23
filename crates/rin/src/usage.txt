@@ -8,13 +8,16 @@ Options:
         Interface to open. `gui` is the window interface, `tui` is the
         terminal interface and `disable` runs no frontend. Default: `gui`.
 
-  --backend[=<true|false>]
-        Run the backend. A bare `--backend` with no `--frontend` runs only the
-        backend. `--backend=false` leaves the backend out so the frontend
-        connects to one already running. Default: `true`.
+  --backend[=<true|false|ip>]
+        Control the backend. A bare `--backend` with no `--frontend` runs only
+        the backend. `true` and `false` choose whether this process runs the
+        backend. An IP address leaves the local backend out and makes the
+        frontend connect to an external backend at that address on `--port`.
+        Default: `true`.
 
   --host <ip>
-        Address the backend listens on and the frontend connects to.
+        Address the backend listens on and the frontend connects to. An
+        address given to `--backend` replaces it for the frontend connection.
         Default: `127.0.0.1`.
 
   --port <port>
