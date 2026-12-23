@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Connect the frontend to an external backend with `--backend=<ip>` and `--port`
 
+### Fixed
+
+- Show `--help` and command-line errors on Windows when started from a terminal
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
