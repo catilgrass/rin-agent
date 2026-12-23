@@ -1,6 +1,9 @@
 # Draft
 __*
 
+# Temporary files
+tmp/
+
 # Changelog scratch
 docs/.tmp/*
 !docs/.tmp/.gitkeep
