@@ -360,25 +360,21 @@ mod tests {
 
     #[test]
     fn distinguishes_powershell_5_and_pwsh() {
-        let pwsh = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
+        let pwsh = Shell::PowerShell("pwsh.exe".to_string());
         assert!(pwsh.description().contains("PowerShell 7+"));
-        let legacy = Shell::PowerShell(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
-        );
+        let legacy = Shell::PowerShell("powershell.exe".to_string());
         assert!(legacy.description().contains("Windows PowerShell 5.1"));
     }
 
     #[test]
     fn notes_legacy_powershell_limits() {
         let projects = ["D:\\rin".to_string()];
-        let legacy = Shell::PowerShell(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
-        );
+        let legacy = Shell::PowerShell("powershell.exe".to_string());
         let note = workspace_note_for(&projects, &legacy).expect("note");
         assert!(note.contains("`&&`"));
         assert!(note.contains("heredoc `<<`"));
         assert!(note.contains("multiple `-m` flags"));
-        let modern = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string());
+        let modern = Shell::PowerShell("pwsh.exe".to_string());
         let note = workspace_note_for(&projects, &modern).expect("note");
         assert!(note.contains("PowerShell 7+"));
         assert!(!note.contains("heredoc"));
