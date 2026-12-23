@@ -42,10 +42,10 @@ use rin_core::{
     ZOOM_MIN, add_pinned_directory, archive_session, attach_file, attach_image_bytes,
     build_chat_messages, build_opening, build_project_opening, create_config, delete_config,
     delete_session, fork_session_path, home_dir, internal_mcps, is_ssh_directory, list_sessions,
-    list_skills, load_pinned_directories, mcp, move_session, new_session_path, parse_ansi,
-    rename_session, save_pinned_directories, save_ui_state, session_relative_path, sessions_dir,
-    should_auto_send, strip_ansi, strip_dsml_markup, take_lead, tool_result_body, update_config,
-    write_message,
+    list_skills, load_pinned_directories, mcp, move_session, new_session_draft_path,
+    new_session_path, parse_ansi, rename_session, save_pinned_directories, save_ui_state,
+    session_relative_path, sessions_dir, should_auto_send, strip_ansi, strip_dsml_markup,
+    take_lead, tool_result_body, update_config, write_message,
 };
 
 use crate::client::{self, BackendEvent};
@@ -758,18 +758,7 @@ fn startup_session(last_session: Option<&Path>) -> StartupSession {
             error,
         };
     };
-    let path = match new_session_path(root, "untitled") {
-        Ok(path) => path,
-        Err(message) => {
-            error.get_or_insert_with(|| format!("Cannot name the new session: {message}"));
-            return StartupSession {
-                session,
-                path: None,
-                tree,
-                error,
-            };
-        }
-    };
+    let path = new_session_draft_path(root);
     if let Err(save_error) = session.save(&path) {
         error.get_or_insert_with(|| {
             format!("Cannot save session `{}`: {save_error}", path.display())
@@ -814,6 +803,11 @@ fn startup_session_path(
     remembered
         .map(Path::to_path_buf)
         .or_else(|| first_session_path(tree))
+        .or_else(|| {
+            let root = root?;
+            let draft = new_session_draft_path(root);
+            draft.is_file().then_some(draft)
+        })
 }
 
 fn first_session_path(nodes: &[SessionNode]) -> Option<PathBuf> {
@@ -1011,7 +1005,7 @@ impl RinView {
                 cx.notify();
             }
         });
-        let view = Self {
+        let mut view = Self {
             session: startup.session,
             current_session: startup.path,
             session_tree: startup.tree,
@@ -1075,6 +1069,9 @@ impl RinView {
             ],
         };
         view.request_reindex();
+        if view.is_draft_session() && view.conversation_len() > 0 {
+            view.maybe_start_title_stream(window, cx);
+        }
         view
     }
 
@@ -2238,6 +2235,9 @@ impl RinView {
         if self.live.is_some() {
             self.stop_stream(cx);
         }
+        if self.is_draft_session() && self.conversation_len() > 0 {
+            self.reveal_draft_session(cx);
+        }
         self.cancel_title_stream();
         self.cancel_compact_stream();
         self.pending_question = None;
@@ -2760,7 +2760,6 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         let name = name.trim();
-        let name = if name.is_empty() { "untitled" } else { name };
         let Some(root) = sessions_dir() else {
             self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
             return;
@@ -2775,29 +2774,34 @@ impl RinView {
             );
             return;
         }
-        let path = match new_session_path(&root, name) {
-            Ok(path) => path,
-            Err(message) => {
-                self.set_form_error(message, cx);
+        let (path, leaf) = if name.is_empty() {
+            (new_session_draft_path(&root), "untitled".to_string())
+        } else {
+            let path = match new_session_path(&root, name) {
+                Ok(path) => path,
+                Err(message) => {
+                    self.set_form_error(message, cx);
+                    return;
+                }
+            };
+            if let Some(parent) = path.parent()
+                && let Err(error) = fs::create_dir_all(parent)
+            {
+                self.set_form_error(
+                    format!(
+                        "Cannot create session folder `{}`: {error}",
+                        parent.display()
+                    ),
+                    cx,
+                );
                 return;
             }
-        };
-        if let Some(parent) = path.parent()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            self.set_form_error(
-                format!(
-                    "Cannot create session folder `{}`: {error}",
-                    parent.display()
-                ),
-                cx,
+            let leaf = path.file_stem().map_or_else(
+                || name.to_string(),
+                |stem| stem.to_string_lossy().into_owned(),
             );
-            return;
-        }
-        let leaf = path.file_stem().map_or_else(
-            || name.to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
-        );
+            (path, leaf)
+        };
         let session = match new_session_document(&leaf) {
             Ok(session) => session,
             Err(message) => {
@@ -2805,6 +2809,18 @@ impl RinView {
                 return;
             }
         };
+        self.commit_edit(cx);
+        if self.live.is_some() {
+            self.stop_stream(cx);
+        }
+        if self.is_draft_session() && self.conversation_len() > 0 {
+            self.reveal_draft_session(cx);
+        }
+        self.cancel_title_stream();
+        self.cancel_compact_stream();
+        if self.current_session.as_deref() != Some(path.as_path()) {
+            self.persist_session(cx, true);
+        }
         if let Err(error) = session.save(&path) {
             self.set_form_error(
                 format!("Cannot save session `{}`: {error}", path.display()),
@@ -2812,13 +2828,6 @@ impl RinView {
             );
             return;
         }
-        self.commit_edit(cx);
-        if self.live.is_some() {
-            self.stop_stream(cx);
-        }
-        self.cancel_title_stream();
-        self.cancel_compact_stream();
-        self.persist_session(cx, true);
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
@@ -3219,7 +3228,7 @@ impl RinView {
             if let Some(next) = first_session_path(&self.session_tree) {
                 self.open_session(next, window, cx);
             } else {
-                self.create_named_session("untitled", window, cx);
+                self.create_named_session("", window, cx);
             }
             return;
         }
@@ -3393,6 +3402,7 @@ impl RinView {
                 self.pending_question = None;
                 self.selected_options.clear();
                 self.save_current_session(cx);
+                self.maybe_start_title_stream(window, cx);
             }
             return;
         }
@@ -3428,6 +3438,7 @@ impl RinView {
                             .with_attachments(attachments),
                     );
                     self.save_current_session(cx);
+                    self.maybe_start_title_stream(window, cx);
                 }
             }
             return;
@@ -3450,6 +3461,7 @@ impl RinView {
             );
             self.replace_queue_input(&rest, window, cx);
             self.save_current_session(cx);
+            self.maybe_start_title_stream(window, cx);
         }
     }
 
@@ -3530,6 +3542,7 @@ impl RinView {
             );
             self.replace_queue_input(rest, window, cx);
             self.save_current_session(cx);
+            self.maybe_start_title_stream(window, cx);
         }
     }
 
@@ -4348,11 +4361,55 @@ impl RinView {
         self.schedule_retry(window, cx);
     }
 
+    fn is_draft_session(&self) -> bool {
+        let Some(root) = sessions_dir() else {
+            return false;
+        };
+        let draft = new_session_draft_path(&root);
+        self.current_session.as_deref() == Some(draft.as_path())
+    }
+
+    fn reveal_draft_session(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(path) = self.current_session.clone() else {
+            return;
+        };
+        let Some(root) = sessions_dir() else {
+            return;
+        };
+        if path != new_session_draft_path(&root) {
+            return;
+        }
+        let target = match new_session_path(&root, "untitled") {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!("rin: cannot reveal the new session: {error}");
+                return;
+            }
+        };
+        if let Err(error) = fs::rename(&path, &target) {
+            eprintln!(
+                "rin: cannot reveal the new session `{}`: {error}",
+                path.display()
+            );
+            return;
+        }
+        let stem = target.file_stem().map_or_else(
+            || "untitled".to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        self.current_session = Some(target);
+        self.persist_ui_state();
+        self.session.front.desc = Some(stem);
+        self.save_current_session(cx);
+        self.refresh_sessions(cx);
+        cx.notify();
+    }
+
     fn needs_ai_title(&self) -> bool {
         self.session_title() == "untitled"
     }
 
-    fn maybe_start_title_stream(&mut self, window: &Window, cx: &Context<'_, Self>) {
+    fn maybe_start_title_stream(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         if !self.needs_ai_title() || self.title_stream.is_some() {
             return;
         }
@@ -4361,12 +4418,14 @@ impl RinView {
         };
         let excerpt = conversation_excerpt(&self.session);
         if excerpt.is_empty() {
+            self.reveal_draft_session(cx);
             return;
         }
         let mut stream = match client::connect(self.host, self.port) {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("rin: cannot start title stream: {error}");
+                self.reveal_draft_session(cx);
                 return;
             }
         };
@@ -4392,12 +4451,14 @@ impl RinView {
         });
         if let Err(error) = write_message(&mut stream, &request) {
             eprintln!("rin: cannot send title request: {error}");
+            self.reveal_draft_session(cx);
             return;
         }
         let read_stream = match stream.try_clone() {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("rin: cannot clone title stream: {error}");
+                self.reveal_draft_session(cx);
                 return;
             }
         };
@@ -4451,12 +4512,22 @@ impl RinView {
             BackendEvent::Error { stream_id, message }
                 if stream_id == Some(active) || stream_id.is_none() =>
             {
-                self.title_stream = None;
+                let failed = self.title_stream.take().map(|title| title.session);
                 eprintln!("rin: title stream failed: {message}");
+                if failed
+                    .is_some_and(|path| self.current_session.as_deref() == Some(path.as_path()))
+                {
+                    self.reveal_draft_session(cx);
+                }
             }
             BackendEvent::Closed { stream_id, message } if stream_id == active => {
-                self.title_stream = None;
+                let failed = self.title_stream.take().map(|title| title.session);
                 eprintln!("rin: title stream closed: {message}");
+                if failed
+                    .is_some_and(|path| self.current_session.as_deref() == Some(path.as_path()))
+                {
+                    self.reveal_draft_session(cx);
+                }
             }
             BackendEvent::Delta { .. }
             | BackendEvent::Done { .. }
@@ -4813,6 +4884,7 @@ impl RinView {
             return;
         }
         let Some(name) = clean_title(raw) else {
+            self.reveal_draft_session(cx);
             return;
         };
         let Some(path) = self.current_session.clone() else {
@@ -4820,6 +4892,7 @@ impl RinView {
         };
         let Some(root) = sessions_dir() else {
             eprintln!("rin: cannot rename session: no sessions directory");
+            self.reveal_draft_session(cx);
             return;
         };
         let target = session_relative_path(&root, &path)
@@ -4842,7 +4915,10 @@ impl RinView {
                 self.refresh_sessions(cx);
                 cx.notify();
             }
-            Err(error) => eprintln!("rin: cannot rename session: {error}"),
+            Err(error) => {
+                eprintln!("rin: cannot rename session: {error}");
+                self.reveal_draft_session(cx);
+            }
         }
     }
 
@@ -10807,7 +10883,10 @@ mod tests {
     };
     use crate::theme;
     use gpui::{px, rgb};
-    use rin_core::{Element, ElementKind, Session, Skill, list_sessions, tool_result_body};
+    use rin_core::{
+        Element, ElementKind, Session, Skill, list_sessions, new_session_draft_path,
+        tool_result_body,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -10866,6 +10945,19 @@ mod tests {
         assert_eq!(
             startup_session_path(Some(root.path()), &tree, Some(&foreign)),
             Some(alpha)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_hidden_new_session_draft() {
+        let root = tempdir().expect("temp dir");
+        let draft = new_session_draft_path(root.path());
+        fs::write(&draft, "body").expect("writes draft");
+        let tree = list_sessions(root.path()).expect("lists tree");
+        assert_eq!(tree, Vec::new());
+        assert_eq!(
+            startup_session_path(Some(root.path()), &tree, None),
+            Some(draft)
         );
     }
 

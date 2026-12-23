@@ -39,6 +39,7 @@ All notable changes to this project will be documented in this file.
 - Collapse terminal output by default and show its elapsed time with a red pause button in the tool header; pausing marks the task cancelled by the user
 - Send `needs_discussed` or `done` when an agent stream ends, fall back to `unexpected_termination` when no status arrives, and only auto-send queued input after `done`
 - Create forks beside the current session as `name_fork1.md` and archive compacted sessions into a sibling `Archived` folder with rolling numeric suffixes
+- Keep new blank sessions in a hidden draft file and add them to the session list under the AI-generated title after the first message
 
 ### Fixed
 

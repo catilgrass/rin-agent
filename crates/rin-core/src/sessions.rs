@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 /// File extension of session documents.
 pub const SESSION_EXTENSION: &str = "md";
 
+/// Hidden file name of the untitled draft session before its first title.
+const DRAFT_SESSION_FILE: &str = ".new_session.md";
+
 /// A session file in the on-disk tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFile {
@@ -130,6 +133,15 @@ pub fn archive_session(path: &Path) -> Result<PathBuf, String> {
         )
     })?;
     Ok(target)
+}
+
+/// Returns the hidden draft session path under `root`.
+///
+/// The leading dot keeps the empty draft out of the session tree until the
+/// first message gives it a title.
+#[must_use]
+pub fn new_session_draft_path(root: &Path) -> PathBuf {
+    root.join(DRAFT_SESSION_FILE)
 }
 
 /// Renames or moves a session file to `name`, relative to `root`.
@@ -333,7 +345,8 @@ fn is_session_file(path: &Path) -> bool {
 mod tests {
     use super::{
         SessionNode, archive_session, delete_session, fork_session_path, list_sessions,
-        move_session, new_session_path, rename_session, session_relative_path,
+        move_session, new_session_draft_path, new_session_path, rename_session,
+        session_relative_path,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -520,6 +533,25 @@ mod tests {
             move_session(root.path(), &moved, &dir).expect("keeps the same folder"),
             moved
         );
+    }
+
+    #[test]
+    fn hides_the_new_session_draft_until_it_gets_a_title() {
+        let root = tempdir().expect("temp dir");
+        let draft = new_session_draft_path(root.path());
+        assert_eq!(draft, root.path().join(".new_session.md"));
+        fs::write(&draft, "body").expect("writes draft");
+        assert_eq!(list_sessions(root.path()).expect("lists tree"), Vec::new());
+        assert_eq!(
+            session_relative_path(root.path(), &draft),
+            Some(".new_session".to_string())
+        );
+
+        let renamed = rename_session(root.path(), &draft, "Fix parser").expect("renames draft");
+        assert_eq!(renamed, root.path().join("Fix parser.md"));
+        assert!(!draft.exists());
+        let tree = list_sessions(root.path()).expect("lists tree");
+        assert!(matches!(&tree[0], SessionNode::Session(file) if file.name == "Fix parser"));
     }
 
     #[test]
