@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 - Match session rows in the Sessions sidebar to the rows above and shrink the INTERNAL badge
 - Open a project index page from the title bar with scan progress, file tree and indexed size
 - Match the project index title bar button size to the neighboring buttons
+- Regroup the context usage ring into Knowledge, Assistant, Think, User, Read, Terminal and MCP
 
 ### Fixed
 

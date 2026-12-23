@@ -12,40 +12,44 @@ const IMAGE_TOKEN_ESTIMATE: u64 = 1_000;
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageKind {
-    /// System prompts and the request-only workspace note.
-    System,
-    /// Skill index.
-    Skills,
-    /// User messages and answers.
-    User,
+    /// System prompts, skill indexes, MCP listings and request-only tool definitions.
+    Knowledge,
     /// Assistant replies and questions.
     Assistant,
     /// Thinking elements.
     Thinking,
-    /// Tool calls, results, MCP listings and request-only tool definitions.
-    Tools,
+    /// User messages and answers.
+    User,
+    /// Read, search and other file tool calls and results.
+    Read,
+    /// Terminal tool calls and results.
+    Terminal,
+    /// MCP tool calls and results.
+    Mcp,
 }
 
 impl UsageKind {
-    const ALL: [Self; 6] = [
-        Self::System,
-        Self::Skills,
-        Self::User,
+    const ALL: [Self; 7] = [
+        Self::Knowledge,
         Self::Assistant,
         Self::Thinking,
-        Self::Tools,
+        Self::User,
+        Self::Read,
+        Self::Terminal,
+        Self::Mcp,
     ];
 
     /// Display name of the slice.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Skills => "Skills",
-            Self::User => "User",
+            Self::Knowledge => "Knowledge",
             Self::Assistant => "Assistant",
-            Self::Thinking => "Thinking",
-            Self::Tools => "Tools",
+            Self::Thinking => "Think",
+            Self::User => "User",
+            Self::Read => "Read",
+            Self::Terminal => "Terminal",
+            Self::Mcp => "MCP",
         }
     }
 
@@ -53,12 +57,13 @@ impl UsageKind {
     #[must_use]
     pub const fn color(self) -> u32 {
         match self {
-            Self::System => 0x7f_8ea3,
-            Self::Skills => 0xb4_8ead,
-            Self::User => 0x85_c08b,
+            Self::Knowledge => 0x7f_8ea3,
             Self::Assistant => 0x6e_a0ec,
             Self::Thinking => 0x8d_99ab,
-            Self::Tools => 0xd0_a26e,
+            Self::User => 0x85_c08b,
+            Self::Read => 0x62_b6c8,
+            Self::Terminal => 0xd0_a26e,
+            Self::Mcp => 0xb4_8ead,
         }
     }
 }
@@ -186,10 +191,10 @@ impl UsageCache {
 
     /// Computes the usage breakdown from the cached counts for a context window.
     #[must_use]
-    pub fn slices(&self, window_tokens: u64) -> [UsageSlice; 6] {
-        let mut tokens = [0_u64; 6];
-        tokens[usage_index(UsageKind::System)] = self.tail.system;
-        tokens[usage_index(UsageKind::Tools)] = self.tail.tools;
+    pub fn slices(&self, window_tokens: u64) -> [UsageSlice; 7] {
+        let mut tokens = [0_u64; 7];
+        let knowledge = usage_index(UsageKind::Knowledge);
+        tokens[knowledge] = self.tail.system.saturating_add(self.tail.tools);
         for entry in &self.entries {
             let index = usage_index(entry.kind);
             tokens[index] =
@@ -234,7 +239,7 @@ fn entry_for(element: &Element) -> UsageEntry {
         );
     }
     UsageEntry {
-        kind: kind_for(element.kind),
+        kind: usage_kind_for(element),
         ascii,
         other,
         assistant,
@@ -253,25 +258,50 @@ fn tool_call_text(body: &str) -> String {
     }
 }
 
-const fn kind_for(kind: ElementKind) -> UsageKind {
-    match kind {
-        ElementKind::System => UsageKind::System,
-        ElementKind::Skills => UsageKind::Skills,
+fn usage_kind_for(element: &Element) -> UsageKind {
+    match element.kind {
+        ElementKind::System | ElementKind::Skills | ElementKind::Mcp => UsageKind::Knowledge,
         ElementKind::User | ElementKind::Answer => UsageKind::User,
         ElementKind::Assistant | ElementKind::Question => UsageKind::Assistant,
         ElementKind::Thinking => UsageKind::Thinking,
-        ElementKind::Mcp | ElementKind::ToolCall | ElementKind::ToolResult => UsageKind::Tools,
+        ElementKind::ToolCall | ElementKind::ToolResult => tool_usage_kind(element),
+    }
+}
+
+fn tool_usage_kind(element: &Element) -> UsageKind {
+    let head = element.body.lines().next().unwrap_or_default().trim();
+    let word = head
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .next()
+        .unwrap_or_default();
+    let name = if element.kind == ElementKind::ToolResult {
+        match word {
+            "read" => "read_file",
+            "write" => "write_file",
+            "edit" => "edit_file",
+            other => other,
+        }
+    } else {
+        word
+    };
+    if name.starts_with("mcp__") {
+        UsageKind::Mcp
+    } else if name == "terminal" {
+        UsageKind::Terminal
+    } else {
+        UsageKind::Read
     }
 }
 
 const fn usage_index(kind: UsageKind) -> usize {
     match kind {
-        UsageKind::System => 0,
-        UsageKind::Skills => 1,
-        UsageKind::User => 2,
-        UsageKind::Assistant => 3,
-        UsageKind::Thinking => 4,
-        UsageKind::Tools => 5,
+        UsageKind::Knowledge => 0,
+        UsageKind::Assistant => 1,
+        UsageKind::Thinking => 2,
+        UsageKind::User => 3,
+        UsageKind::Read => 4,
+        UsageKind::Terminal => 5,
+        UsageKind::Mcp => 6,
     }
 }
 
@@ -327,12 +357,12 @@ mod tests {
     fn computes_usage_percent_from_total_tokens() {
         let slices = [
             UsageSlice {
-                kind: UsageKind::System,
+                kind: UsageKind::Knowledge,
                 tokens: 300_000,
                 percent: 30,
             },
             UsageSlice {
-                kind: UsageKind::Tools,
+                kind: UsageKind::Read,
                 tokens: 320_000,
                 percent: 32,
             },
@@ -353,25 +383,40 @@ mod tests {
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "hello");
         let mut cache = UsageCache::new(&session);
-        assert_eq!(cache.slices(1_000_000)[2].tokens, 2);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::User)].tokens,
+            2
+        );
 
         session.elements[0].body.push_str(" world");
         cache.append(0, " world");
-        assert_eq!(cache.slices(1_000_000)[2].tokens, 3);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::User)].tokens,
+            3
+        );
 
         let tool = Element::new(ElementKind::ToolResult, Some(1), "12345678");
         session.elements.push(tool.clone());
         cache.insert(1, &tool);
-        assert_eq!(cache.slices(1_000_000)[5].tokens, 2);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::Read)].tokens,
+            2
+        );
 
         let replaced = Element::new(ElementKind::ToolResult, Some(1), "1234");
         session.elements[1] = replaced.clone();
         cache.replace(1, &replaced);
-        assert_eq!(cache.slices(1_000_000)[5].tokens, 1);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::Read)].tokens,
+            1
+        );
 
         cache.remove(1);
         session.elements.remove(1);
-        assert_eq!(cache.slices(1_000_000)[5].tokens, 0);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::Read)].tokens,
+            0
+        );
 
         let mut rebuilt = UsageCache::new(&session);
         assert_eq!(
@@ -386,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn excludes_hidden_reply_tails_and_classifies_mcp_as_tools() {
+    fn excludes_hidden_reply_tails_and_classifies_context() {
         let mut session = Session::default();
         session.push(ElementKind::Mcp, None, "12345678");
         session.push(
@@ -400,9 +445,56 @@ mod tests {
             "read_file path\n{\"path\":\"a\"}",
         );
         let slices = UsageCache::new(&session).slices(1_000_000);
-        assert_eq!(slices[3].tokens, 2);
-        assert_eq!(slices[0].tokens, 0);
-        assert!(slices[5].tokens > 2);
+        assert_eq!(slices[usage_index(UsageKind::Assistant)].tokens, 2);
+        assert_eq!(slices[usage_index(UsageKind::Knowledge)].tokens, 2);
+        assert!(slices[usage_index(UsageKind::Read)].tokens > 2);
+    }
+
+    #[test]
+    fn classifies_all_context_categories() {
+        let mut session = Session::default();
+        session.push(ElementKind::System, None, "system");
+        session.push(ElementKind::Skills, None, "skills");
+        session.push(ElementKind::Mcp, None, "mcp usage");
+        session.push(ElementKind::Assistant, Some(1), "reply");
+        session.push(ElementKind::Thinking, Some(1), "thinking");
+        session.push(ElementKind::User, Some(1), "message");
+        session.push(ElementKind::ToolCall, Some(1), "read_file src/main.rs");
+        session.push(
+            ElementKind::ToolResult,
+            Some(1),
+            "read src/main.rs, lines 1-1 of 1\nfn main() {}",
+        );
+        session.push(ElementKind::ToolCall, Some(1), "search needle");
+        session.push(
+            ElementKind::ToolResult,
+            Some(1),
+            "search needle, 1 hits\nsrc/main.rs",
+        );
+        session.push(ElementKind::ToolCall, Some(1), "terminal ls");
+        session.push(
+            ElementKind::ToolResult,
+            Some(1),
+            "terminal ls, exit 0\nmain.rs",
+        );
+        session.push(ElementKind::ToolCall, Some(1), "mcp__srv__ping {}");
+        session.push(
+            ElementKind::ToolResult,
+            Some(1),
+            "mcp__srv__ping {}, ok\npong",
+        );
+        let slices = UsageCache::new(&session).slices(1_000_000);
+        for kind in [
+            UsageKind::Knowledge,
+            UsageKind::Assistant,
+            UsageKind::Thinking,
+            UsageKind::User,
+            UsageKind::Read,
+            UsageKind::Terminal,
+            UsageKind::Mcp,
+        ] {
+            assert!(slices[usage_index(kind)].tokens > 0, "{kind:?}");
+        }
     }
 
     #[test]
@@ -411,9 +503,15 @@ mod tests {
         session.push(ElementKind::Assistant, Some(1), "before");
         let mut cache = UsageCache::new(&session);
         cache.append(0, " after;;tail");
-        assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::Assistant)].tokens,
+            3
+        );
         cache.append(0, " more hidden");
-        assert_eq!(cache.slices(1_000_000)[3].tokens, 3);
+        assert_eq!(
+            cache.slices(1_000_000)[usage_index(UsageKind::Assistant)].tokens,
+            3
+        );
     }
 
     #[test]
@@ -422,7 +520,8 @@ mod tests {
 
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "hi");
-        let plain = UsageCache::new(&session).slices(1_000_000)[2].tokens;
+        let plain =
+            UsageCache::new(&session).slices(1_000_000)[usage_index(UsageKind::User)].tokens;
         session.elements[0].attachments = vec![
             Attachment {
                 kind: AttachmentKind::Image,
@@ -437,7 +536,8 @@ mod tests {
                 media_type: None,
             },
         ];
-        let with_attachments = UsageCache::new(&session).slices(1_000_000)[2].tokens;
+        let with_attachments =
+            UsageCache::new(&session).slices(1_000_000)[usage_index(UsageKind::User)].tokens;
         assert!(plain >= 1);
         assert!(with_attachments >= plain + 1_000);
     }
@@ -450,8 +550,7 @@ mod tests {
             tools: 23,
         });
         let slices = cache.slices(1_000_000);
-        assert_eq!(slices[usage_index(UsageKind::System)].tokens, 11);
-        assert_eq!(slices[usage_index(UsageKind::Tools)].tokens, 23);
+        assert_eq!(slices[usage_index(UsageKind::Knowledge)].tokens, 34);
         assert_eq!(usage_percent(&slices, 100), 34);
 
         let chat = tail_usage(Permission::Chat, &[], &[]);

@@ -5733,7 +5733,7 @@ impl RinView {
         self.open_session(path, window, cx);
     }
 
-    fn usage_slices(&self) -> [sample::UsageSlice; 6] {
+    fn usage_slices(&self) -> [sample::UsageSlice; 7] {
         self.usage.borrow().slices(self.context_window_tokens())
     }
 
@@ -12032,12 +12032,13 @@ const fn permission_tip(permission: Permission) -> &'static str {
 
 fn usage_kind_icon(kind: sample::UsageKind) -> Svg {
     match kind {
-        sample::UsageKind::System => icons::gear_six(),
-        sample::UsageKind::Skills => icons::books(),
-        sample::UsageKind::User => icons::user(),
+        sample::UsageKind::Knowledge => icons::books(),
         sample::UsageKind::Assistant => icons::sparkle(),
         sample::UsageKind::Thinking => icons::brain(),
-        sample::UsageKind::Tools => icons::wrench(),
+        sample::UsageKind::User => icons::user(),
+        sample::UsageKind::Read => icons::eye(),
+        sample::UsageKind::Terminal => icons::terminal_window(),
+        sample::UsageKind::Mcp => icons::hard_drives(),
     }
 }
 
