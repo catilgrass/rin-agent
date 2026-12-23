@@ -72,6 +72,7 @@ icon_set!("regular";
 icon_set!("fill";
     check_square_fill => "check-square-fill",
     lock_simple_fill => "lock-simple-fill",
+    pause_fill => "pause-fill",
     play_fill => "play-fill",
     stop_fill => "stop-fill",
 );

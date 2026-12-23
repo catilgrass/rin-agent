@@ -494,6 +494,325 @@ struct PendingQuestion {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Background state kept while a session runs outside the active view.
+struct SessionTask {
+    session: Session,
+    live: Option<LiveStream>,
+    pending_confirm: Option<PendingConfirm>,
+    pending_question: Option<PendingQuestion>,
+    resume: bool,
+    error: Option<String>,
+    retry: Option<RequestRetry>,
+}
+
+impl SessionTask {
+    const fn is_active(&self) -> bool {
+        self.live.is_some()
+            || self.pending_confirm.is_some()
+            || self.pending_question.is_some()
+            || self.resume
+            || self.error.is_some()
+            || self.retry.is_some()
+    }
+
+    fn live_matches(&self, stream_id: u32) -> bool {
+        self.live.as_ref().is_some_and(|live| live.id == stream_id)
+    }
+
+    fn next_round(&mut self) -> Option<u32> {
+        if self.live.as_ref()?.round_pending {
+            let round = self.session.next_round();
+            if let Some(live) = self.live.as_mut() {
+                live.round = round;
+                live.round_pending = false;
+            }
+        }
+        self.live.as_ref().map(|live| live.round)
+    }
+
+    fn ensure_live_element(&mut self, kind: DeltaKind) -> Option<usize> {
+        let existing = {
+            let live = self.live.as_ref()?;
+            match kind {
+                DeltaKind::Thinking => live.thinking_index,
+                DeltaKind::Text => live.assistant_index,
+            }
+        };
+        if let Some(index) = existing {
+            return Some(index);
+        }
+        let round = self.next_round()?;
+        let element_kind = match kind {
+            DeltaKind::Thinking => ElementKind::Thinking,
+            DeltaKind::Text => ElementKind::Assistant,
+        };
+        let index = self.append_element(element_kind, Some(round), String::new());
+        if let Some(live) = self.live.as_mut() {
+            match kind {
+                DeltaKind::Thinking => live.thinking_index = Some(index),
+                DeltaKind::Text => live.assistant_index = Some(index),
+            }
+        }
+        Some(index)
+    }
+
+    fn append_element(
+        &mut self,
+        kind: ElementKind,
+        round: Option<u32>,
+        body: impl Into<String>,
+    ) -> usize {
+        let index = self.session.elements.len();
+        self.session.elements.push(Element::new(kind, round, body));
+        index
+    }
+
+    fn replace_body(&mut self, index: usize, body: String) {
+        if let Some(element) = self.session.elements.get_mut(index) {
+            element.body = body;
+        }
+    }
+
+    fn append_text(&mut self, index: usize, text: &str) {
+        if let Some(element) = self.session.elements.get_mut(index) {
+            element.body.push_str(text);
+        }
+    }
+
+    fn on_delta(&mut self, stream_id: u32, kind: DeltaKind, text: &str) {
+        if self.live_matches(stream_id)
+            && !text.is_empty()
+            && let Some(index) = self.ensure_live_element(kind)
+        {
+            self.append_text(index, text);
+        }
+    }
+
+    fn on_round(&mut self, stream_id: u32) {
+        if !self.live_matches(stream_id) {
+            return;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.round_pending = true;
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result = None;
+            live.active_tool = None;
+        }
+    }
+
+    fn on_tool_call(&mut self, stream_id: u32, name: &str, summary: &str, arguments: &str) -> bool {
+        if !self.live_matches(stream_id) {
+            return false;
+        }
+        let round = self.next_round();
+        let summary = summary.trim();
+        let head = if summary.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {summary}")
+        };
+        let body = if arguments.trim().is_empty() {
+            head.clone()
+        } else {
+            format!("{head}\n{}", arguments.trim_end())
+        };
+        self.append_element(ElementKind::ToolCall, round, body);
+        if let Some(live) = self.live.as_mut() {
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result = None;
+            live.active_tool = Some(LiveTool {
+                name: name.to_string(),
+                summary: summary.to_string(),
+            });
+        }
+        if name == "terminal" {
+            let running = format!("{head}, running");
+            let result_index = self.append_element(ElementKind::ToolResult, round, running.clone());
+            if let Some(live) = self.live.as_mut() {
+                live.streamed_result = Some(StreamedResult {
+                    index: result_index,
+                    summary: running,
+                    output: String::new(),
+                    started: Instant::now(),
+                });
+            }
+        }
+        true
+    }
+
+    fn on_tool_output(&mut self, stream_id: u32, text: &str) {
+        if !self.live_matches(stream_id) || text.is_empty() {
+            return;
+        }
+        let round = self.next_round();
+        let existing = self
+            .live
+            .as_ref()
+            .and_then(|live| live.streamed_result.as_ref().map(|result| result.index));
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let summary = self.session.elements.last().map_or_else(
+                || "terminal, running".to_string(),
+                |element| {
+                    let head = element.body.lines().next().unwrap_or("terminal").trim();
+                    format!("{head}, running")
+                },
+            );
+            let index = self.append_element(ElementKind::ToolResult, round, summary.clone());
+            if let Some(live) = self.live.as_mut() {
+                live.streamed_result = Some(StreamedResult {
+                    index,
+                    summary,
+                    output: String::new(),
+                    started: Instant::now(),
+                });
+            }
+            index
+        };
+        let body = {
+            let Some(result) = self
+                .live
+                .as_mut()
+                .and_then(|live| live.streamed_result.as_mut())
+            else {
+                return;
+            };
+            result.output.clear();
+            result.output.push_str(text);
+            tool_result_body(&result.summary, &result.output)
+        };
+        self.replace_body(index, body);
+    }
+
+    fn on_tool_result(
+        &mut self,
+        stream_id: u32,
+        summary: &str,
+        output: &str,
+        file: Option<FileStamp>,
+    ) -> bool {
+        if !self.live_matches(stream_id) {
+            return false;
+        }
+        let body = tool_result_body(summary, output);
+        if let Some(live) = self.live.as_mut() {
+            live.active_tool = None;
+        }
+        let streamed = self.live.as_mut().and_then(|live| {
+            live.thinking_index = None;
+            live.assistant_index = None;
+            live.streamed_result.take()
+        });
+        if let Some(result) = streamed {
+            self.replace_body(result.index, body);
+            if let Some(stamp) = file
+                && let Some(element) = self.session.elements.get_mut(result.index)
+            {
+                element.file = Some(stamp);
+            }
+        } else {
+            let round = self.next_round();
+            let mut element = Element::new(ElementKind::ToolResult, round, body);
+            if let Some(stamp) = file {
+                element.file = Some(stamp);
+            }
+            self.session.elements.push(element);
+        }
+        true
+    }
+
+    fn on_queue(&mut self, stream_id: u32, content: String) -> bool {
+        if !self.live_matches(stream_id) {
+            return false;
+        }
+        self.session.input = content;
+        true
+    }
+
+    fn on_confirm(&mut self, stream_id: u32, id: u32, title: String, detail: String) {
+        if !self.live_matches(stream_id) {
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            stream_id,
+            id,
+            title,
+            detail,
+        });
+    }
+
+    fn on_done(&mut self, stream_id: u32) -> (bool, Option<String>) {
+        if !self.live_matches(stream_id) {
+            return (false, None);
+        }
+        self.live = None;
+        self.pending_confirm = None;
+        self.resume = false;
+        self.retry = None;
+        let excerpt = if self.session.front.desc.as_deref() == Some("untitled") {
+            let excerpt = conversation_excerpt(&self.session);
+            (!excerpt.is_empty()).then_some(excerpt)
+        } else {
+            None
+        };
+        (true, excerpt)
+    }
+
+    fn on_error(&mut self, stream_id: Option<u32>, message: String) -> bool {
+        if stream_id.is_some_and(|id| !self.live_matches(id)) {
+            return false;
+        }
+        let result = self
+            .live
+            .as_mut()
+            .and_then(|live| live.streamed_result.take());
+        if let Some(result) = result {
+            let body = interrupted_terminal_text(&result);
+            self.replace_body(result.index, body);
+        }
+        self.live = None;
+        self.pending_confirm = None;
+        self.resume = false;
+        self.error = Some(message);
+        self.retry = None;
+        true
+    }
+}
+
+fn cancelled_terminal_text(result: &StreamedResult) -> String {
+    let summary = result.summary.replacen(", running", ", cancelled", 1);
+    let mut output = result.output.trim_end().to_string();
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str("[cancelled by the user]");
+    tool_result_body(&summary, &output)
+}
+
+fn interrupted_terminal_text(result: &StreamedResult) -> String {
+    let summary = result.summary.replacen(", running", ", interrupted", 1);
+    tool_result_body(&summary, &result.output)
+}
+
+const fn backend_event_stream_id(event: &BackendEvent) -> Option<u32> {
+    match event {
+        BackendEvent::Delta { stream_id, .. }
+        | BackendEvent::ToolCall { stream_id, .. }
+        | BackendEvent::ToolResult { stream_id, .. }
+        | BackendEvent::ToolOutput { stream_id, .. }
+        | BackendEvent::Question { stream_id, .. }
+        | BackendEvent::Round { stream_id }
+        | BackendEvent::Queue { stream_id, .. }
+        | BackendEvent::Confirm { stream_id, .. }
+        | BackendEvent::Done { stream_id, .. }
+        | BackendEvent::Closed { stream_id, .. } => Some(*stream_id),
+        BackendEvent::Error { stream_id, .. } => *stream_id,
+    }
+}
+
 /// One slash-command completion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlashCandidate {
@@ -873,6 +1192,7 @@ pub struct RinView {
     compact_stream: Option<CompactStream>,
     pending_confirm: Option<PendingConfirm>,
     pending_question: Option<PendingQuestion>,
+    tasks: HashMap<PathBuf, SessionTask>,
     resume: bool,
     next_stream_id: u32,
     error: Option<String>,
@@ -963,6 +1283,15 @@ impl RinView {
         (threshold, subscription)
     }
 
+    fn quit_subscription(cx: &mut Context<'_, Self>) -> Subscription {
+        cx.on_app_quit(|this, cx| {
+            this.persist_session(cx, false);
+            this.persist_ui_state();
+            this.persist_background_tasks();
+            async {}
+        })
+    }
+
     pub fn new(
         window: &mut Window,
         host: IpAddr,
@@ -981,11 +1310,7 @@ impl RinView {
         let (input, subscription) = Self::new_input_state(window, &initial_queue, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
-        let quit_subscription = cx.on_app_quit(|this, cx| {
-            this.persist_session(cx, false);
-            this.persist_ui_state();
-            async {}
-        });
+        let quit_subscription = Self::quit_subscription(cx);
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.on_window_bounds_changed(window);
         });
@@ -1036,6 +1361,7 @@ impl RinView {
             compact_stream: None,
             pending_confirm: None,
             pending_question: None,
+            tasks: HashMap::new(),
             resume: false,
             next_stream_id: 1,
             error: startup.error.or(pinned_error).or(models_error),
@@ -2232,29 +2558,46 @@ impl RinView {
             return;
         }
         self.commit_edit(cx);
-        if self.live.is_some() {
-            self.stop_stream(cx);
-        }
         if self.is_draft_session() && self.conversation_len() > 0 {
             self.reveal_draft_session(cx);
         }
-        self.cancel_title_stream();
         self.cancel_compact_stream();
-        self.pending_question = None;
-        self.pending_confirm = None;
-        self.resume = false;
         self.persist_session(cx, true);
-        let mut session = match Session::load(&path) {
-            Ok(session) => session,
-            Err(error) => {
-                self.show_error(
-                    format!("Cannot load session `{}`: {error}", path.display()),
-                    cx,
-                );
-                return;
-            }
+        let restored = self.tasks.remove(&path);
+        let loaded = if restored.is_some() {
+            None
+        } else {
+            let mut session = match Session::load(&path) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.show_error(
+                        format!("Cannot load session `{}`: {error}", path.display()),
+                        cx,
+                    );
+                    return;
+                }
+            };
+            ensure_loaded_opening(&mut session);
+            Some(session)
         };
-        ensure_loaded_opening(&mut session);
+        self.stash_current_task();
+        let (session, live, pending_confirm, pending_question, resume, error, retry) =
+            if let Some(task) = restored {
+                (
+                    task.session,
+                    task.live,
+                    task.pending_confirm,
+                    task.pending_question,
+                    task.resume,
+                    task.error,
+                    task.retry,
+                )
+            } else {
+                let Some(session) = loaded else {
+                    return;
+                };
+                (session, None, None, None, false, None, None)
+            };
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
@@ -2266,9 +2609,6 @@ impl RinView {
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
-        self.pending_question = None;
-        self.pending_confirm = None;
-        self.resume = false;
         self.sheet_form = None;
         self.mcp_form = None;
         self.delete_confirm = None;
@@ -2276,6 +2616,27 @@ impl RinView {
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.stick = true;
+        self.live = live;
+        self.pending_confirm = pending_confirm;
+        self.pending_question = pending_question;
+        if let Some(pending) = self.pending_question.as_ref() {
+            self.folds.insert(pending.element, FoldState::Expanded);
+        }
+        self.resume = resume;
+        self.error = error;
+        self.retry = retry;
+        if self.pending_confirm.is_some() {
+            self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
+        }
+        if self.error.is_some() {
+            self.refresh_tail_item(CONTEXT_ERROR_ITEM);
+        }
+        if let Some(live) = self.live.as_ref()
+            && let Some(result) = live.streamed_result.as_ref()
+        {
+            let index = result.index;
+            self.start_terminal_clock(index, cx);
+        }
         self.context_list.scroll_to_end();
         self.request_reindex();
         cx.on_next_frame(window, |this, _window, cx| {
@@ -2810,13 +3171,9 @@ impl RinView {
             }
         };
         self.commit_edit(cx);
-        if self.live.is_some() {
-            self.stop_stream(cx);
-        }
         if self.is_draft_session() && self.conversation_len() > 0 {
             self.reveal_draft_session(cx);
         }
-        self.cancel_title_stream();
         self.cancel_compact_stream();
         if self.current_session.as_deref() != Some(path.as_path()) {
             self.persist_session(cx, true);
@@ -2828,6 +3185,7 @@ impl RinView {
             );
             return;
         }
+        self.stash_current_task();
         let queue = session.input.clone();
         self.input.update(cx, |state, cx| {
             state.set_value(queue_content(&queue), window, cx);
@@ -2839,9 +3197,6 @@ impl RinView {
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
-        self.pending_question = None;
-        self.pending_confirm = None;
-        self.resume = false;
         self.sheet_form = None;
         self.delete_confirm = None;
         self.overlay = Overlay::None;
@@ -3105,11 +3460,21 @@ impl RinView {
             || name.trim().to_string(),
             |stem| stem.to_string_lossy().into_owned(),
         );
+        self.rekey_title_stream(&path, &renamed);
         if self.current_session.as_deref() == Some(path.as_path()) {
             self.current_session = Some(renamed);
             self.persist_ui_state();
             self.session.front.desc = Some(stem);
             self.save_current_session(cx);
+        } else if let Some(mut task) = self.tasks.remove(&path) {
+            task.session.front.desc = Some(stem);
+            if let Err(error) = task.session.save(&renamed) {
+                eprintln!(
+                    "rin: cannot save renamed background session `{}`: {error}",
+                    renamed.display()
+                );
+            }
+            self.tasks.insert(renamed, task);
         } else {
             match Session::load(&renamed) {
                 Ok(mut session) => {
@@ -3148,9 +3513,19 @@ impl RinView {
         if moved.as_path() == path {
             return;
         }
+        self.rekey_title_stream(path, &moved);
         if self.current_session.as_deref() == Some(path) {
-            self.current_session = Some(moved);
+            self.current_session = Some(moved.clone());
             self.persist_ui_state();
+        }
+        if let Some(task) = self.tasks.remove(path) {
+            if let Err(error) = task.session.save(&moved) {
+                eprintln!(
+                    "rin: cannot save moved background session `{}`: {error}",
+                    moved.display()
+                );
+            }
+            self.tasks.insert(moved, task);
         }
         self.checked_sessions.clear();
         self.refresh_sessions(cx);
@@ -3195,6 +3570,19 @@ impl RinView {
             }
             self.cancel_title_stream();
             self.cancel_compact_stream();
+        } else if self
+            .title_stream
+            .as_ref()
+            .is_some_and(|title| paths.iter().any(|path| path == &title.session))
+        {
+            self.cancel_title_stream();
+        }
+        for path in paths {
+            if current.as_deref() == Some(path.as_path()) {
+                self.tasks.remove(path);
+            } else {
+                self.stop_background_task(path);
+            }
         }
         let mut error_message = None;
         let mut removed_current = false;
@@ -3224,6 +3612,8 @@ impl RinView {
             self.pending_confirm = None;
             self.resume = false;
             self.live = None;
+            self.error = None;
+            self.retry = None;
             self.refresh_sessions(cx);
             if let Some(next) = first_session_path(&self.session_tree) {
                 self.open_session(next, window, cx);
@@ -3762,6 +4152,12 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(stream_id) = backend_event_stream_id(&event)
+            && let Some(path) = self.background_task_path(stream_id)
+        {
+            self.on_background_event(&path, event, window, cx);
+            return;
+        }
         match event {
             BackendEvent::Delta {
                 stream_id,
@@ -3814,6 +4210,306 @@ impl RinView {
             }
             BackendEvent::Closed { stream_id, message } => {
                 self.fail_stream(Some(stream_id), message, window, cx);
+            }
+        }
+    }
+
+    fn background_task_path(&self, stream_id: u32) -> Option<PathBuf> {
+        self.tasks
+            .iter()
+            .find(|(_, task)| task.live_matches(stream_id))
+            .map(|(path, _)| path.clone())
+    }
+
+    fn on_background_event(
+        &mut self,
+        path: &Path,
+        event: BackendEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let event = match event {
+            BackendEvent::Question { stream_id, body } => {
+                self.on_background_question(path, stream_id, body, window, cx);
+                return;
+            }
+            event => event,
+        };
+        let mut title_excerpt = None;
+        let save = {
+            let Some(task) = self.tasks.get_mut(path) else {
+                return;
+            };
+            let save = match event {
+                BackendEvent::Delta {
+                    stream_id,
+                    kind,
+                    text,
+                } => {
+                    task.on_delta(stream_id, kind, &text);
+                    false
+                }
+                BackendEvent::Round { stream_id } => {
+                    task.on_round(stream_id);
+                    false
+                }
+                BackendEvent::ToolCall {
+                    stream_id,
+                    name,
+                    summary,
+                    arguments,
+                } => task.on_tool_call(stream_id, &name, &summary, &arguments),
+                BackendEvent::ToolOutput { stream_id, text } => {
+                    task.on_tool_output(stream_id, &text);
+                    false
+                }
+                BackendEvent::ToolResult {
+                    stream_id,
+                    ok: _,
+                    summary,
+                    output,
+                    file,
+                } => task.on_tool_result(stream_id, &summary, &output, file),
+                BackendEvent::Queue { stream_id, content } => task.on_queue(stream_id, content),
+                BackendEvent::Confirm {
+                    stream_id,
+                    id,
+                    title,
+                    detail,
+                } => {
+                    task.on_confirm(stream_id, id, title, detail);
+                    false
+                }
+                BackendEvent::Done { stream_id, .. } => {
+                    let (saved, excerpt) = task.on_done(stream_id);
+                    title_excerpt = excerpt;
+                    saved
+                }
+                BackendEvent::Error { stream_id, message } => task.on_error(stream_id, message),
+                BackendEvent::Closed { stream_id, message } => {
+                    task.on_error(Some(stream_id), message)
+                }
+                BackendEvent::Question { .. } => false,
+            };
+            if save && let Err(error) = task.session.save(path) {
+                eprintln!(
+                    "rin: cannot save background session `{}`: {error}",
+                    path.display()
+                );
+            }
+            save
+        };
+        if !self.tasks.get(path).is_some_and(SessionTask::is_active) {
+            self.tasks.remove(path);
+        }
+        if let Some(excerpt) = title_excerpt
+            && self.title_stream.is_none()
+        {
+            self.start_title_stream(path, &excerpt, window, cx);
+        }
+        if save {
+            cx.notify();
+        }
+    }
+
+    fn on_background_question(
+        &mut self,
+        path: &Path,
+        stream_id: u32,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        {
+            let Some(task) = self.tasks.get_mut(path) else {
+                return;
+            };
+            if !task.live_matches(stream_id) {
+                return;
+            }
+            let round = task.session.next_round();
+            if let Some(live) = task.live.as_mut() {
+                live.round = round;
+                live.round_pending = false;
+                live.thinking_index = None;
+                live.assistant_index = None;
+                live.streamed_result = None;
+                live.active_tool = None;
+            }
+            let parsed = content::parse_questions(&body);
+            let index = task.session.elements.len();
+            let mut others = Vec::new();
+            let mut subscriptions = Vec::new();
+            for (question_index, question) in parsed.iter().enumerate() {
+                if question.other.is_some() {
+                    let initial = question.other.clone().unwrap_or_default();
+                    let input = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .auto_grow(1, 4)
+                            .placeholder("Other")
+                            .default_value(initial)
+                    });
+                    let subscription =
+                        cx.subscribe(&input, move |this, _input, event: &InputEvent, cx| {
+                            if matches!(
+                                event,
+                                InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                            ) {
+                                if this
+                                    .pending_question
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.element == index)
+                                {
+                                    this.refresh_context_item(index);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    others.push((question_index, input));
+                    subscriptions.push(subscription);
+                }
+            }
+            task.append_element(ElementKind::Question, Some(round), body);
+            task.pending_question = Some(PendingQuestion {
+                element: index,
+                others,
+                _subscriptions: subscriptions,
+            });
+            if let Err(error) = task.session.save(path) {
+                eprintln!(
+                    "rin: cannot save background question session `{}`: {error}",
+                    path.display()
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    const fn has_current_task_state(&self) -> bool {
+        self.live.is_some()
+            || self.pending_confirm.is_some()
+            || self.pending_question.is_some()
+            || self.resume
+            || self.error.is_some()
+            || self.retry.is_some()
+    }
+
+    fn stash_current_task(&mut self) {
+        if let Some(path) = self.current_session.clone()
+            && self.has_current_task_state()
+        {
+            let session = std::mem::take(&mut self.session);
+            let retry = self.retry.take().map(|mut retry| {
+                retry.active = false;
+                retry.generation = retry.generation.wrapping_add(1);
+                retry
+            });
+            self.tasks.insert(
+                path,
+                SessionTask {
+                    session,
+                    live: self.live.take(),
+                    pending_confirm: self.pending_confirm.take(),
+                    pending_question: self.pending_question.take(),
+                    resume: std::mem::take(&mut self.resume),
+                    error: self.error.take(),
+                    retry,
+                },
+            );
+        }
+        self.live = None;
+        self.pending_confirm = None;
+        self.pending_question = None;
+        self.resume = false;
+        self.error = None;
+        self.retry = None;
+    }
+
+    fn session_is_running(&self, path: &Path) -> bool {
+        if self.current_session.as_deref() == Some(path) {
+            self.live.is_some() || self.compact_stream.is_some() || self.is_retrying()
+        } else {
+            self.tasks.get(path).is_some_and(|task| {
+                task.live.is_some() || task.retry.as_ref().is_some_and(|retry| retry.active)
+            })
+        }
+    }
+
+    fn pause_background_task(&mut self, path: &Path) {
+        let Some(task) = self.tasks.get_mut(path) else {
+            return;
+        };
+        if let Some(retry) = task.retry.as_mut() {
+            retry.active = false;
+            retry.generation = retry.generation.wrapping_add(1);
+        }
+        let Some(live) = task.live.take() else {
+            return;
+        };
+        task.resume = true;
+        task.retry = None;
+        task.pending_confirm = None;
+        if let Some(result) = live.streamed_result.as_ref() {
+            let index = result.index;
+            let body = cancelled_terminal_text(result);
+            task.replace_body(index, body);
+        }
+        let stop = Message::Stop(Stop { stream_id: live.id });
+        let mut stream = &live.stop_stream;
+        if let Err(error) = write_message(&mut stream, &stop) {
+            eprintln!("rin: cannot send background stop: {error}");
+        }
+        if let Err(error) = task.session.save(path) {
+            eprintln!(
+                "rin: cannot save paused background session `{}`: {error}",
+                path.display()
+            );
+        }
+    }
+
+    fn pause_session(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        if self.current_session.as_deref() == Some(path) {
+            if self.live.is_some() {
+                self.stop_stream(cx);
+            } else if self.compact_stream.is_some() {
+                self.cancel_compact_stream();
+            } else if self.is_retrying() {
+                self.cancel_retry(cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.pause_background_task(path);
+        cx.notify();
+    }
+
+    fn stop_background_task(&mut self, path: &Path) {
+        let Some(task) = self.tasks.remove(path) else {
+            return;
+        };
+        if let Some(live) = task.live.as_ref() {
+            let stop = Message::Stop(Stop { stream_id: live.id });
+            let mut stream = &live.stop_stream;
+            if let Err(error) = write_message(&mut stream, &stop) {
+                eprintln!("rin: cannot stop deleted session stream: {error}");
+            }
+        }
+    }
+
+    fn persist_background_tasks(&self) {
+        for (path, task) in &self.tasks {
+            if let Some(live) = task.live.as_ref() {
+                let stop = Message::Stop(Stop { stream_id: live.id });
+                let mut stream = &live.stop_stream;
+                if let Err(error) = write_message(&mut stream, &stop) {
+                    eprintln!("rin: cannot stop background stream on quit: {error}");
+                }
+            }
+            if let Err(error) = task.session.save(path) {
+                eprintln!(
+                    "rin: cannot save background session `{}`: {error}",
+                    path.display()
+                );
             }
         }
     }
@@ -4397,6 +5093,7 @@ impl RinView {
             || "untitled".to_string(),
             |stem| stem.to_string_lossy().into_owned(),
         );
+        self.rekey_title_stream(&path, &target);
         self.current_session = Some(target);
         self.persist_ui_state();
         self.session.front.desc = Some(stem);
@@ -4407,6 +5104,20 @@ impl RinView {
 
     fn needs_ai_title(&self) -> bool {
         self.session_title() == "untitled"
+    }
+
+    fn rekey_title_stream(&mut self, old: &Path, new: &Path) {
+        if let Some(title) = self.title_stream.as_mut()
+            && title.session.as_path() == old
+        {
+            title.session = new.to_path_buf();
+        }
+    }
+
+    fn reveal_draft_if_current(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        if self.current_session.as_deref() == Some(path) {
+            self.reveal_draft_session(cx);
+        }
     }
 
     fn maybe_start_title_stream(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -4421,11 +5132,24 @@ impl RinView {
             self.reveal_draft_session(cx);
             return;
         }
+        self.start_title_stream(&session_path, &excerpt, window, cx);
+    }
+
+    fn start_title_stream(
+        &mut self,
+        session_path: &Path,
+        excerpt: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.title_stream.is_some() {
+            return;
+        }
         let mut stream = match client::connect(self.host, self.port) {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("rin: cannot start title stream: {error}");
-                self.reveal_draft_session(cx);
+                self.reveal_draft_if_current(session_path, cx);
                 return;
             }
         };
@@ -4451,14 +5175,14 @@ impl RinView {
         });
         if let Err(error) = write_message(&mut stream, &request) {
             eprintln!("rin: cannot send title request: {error}");
-            self.reveal_draft_session(cx);
+            self.reveal_draft_if_current(session_path, cx);
             return;
         }
         let read_stream = match stream.try_clone() {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("rin: cannot clone title stream: {error}");
-                self.reveal_draft_session(cx);
+                self.reveal_draft_if_current(session_path, cx);
                 return;
             }
         };
@@ -4468,7 +5192,9 @@ impl RinView {
             while let Ok(event) = receiver.recv().await {
                 let terminal = event.is_terminal();
                 if this
-                    .update_in(cx, |view, _window, cx| view.on_title_event(event, cx))
+                    .update_in(cx, |view, window, cx| {
+                        view.on_title_event(event, window, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -4481,13 +5207,13 @@ impl RinView {
         .detach();
         self.title_stream = Some(TitleStream {
             id: stream_id,
-            session: session_path,
+            session: session_path.to_path_buf(),
             buffer: String::new(),
             stop_stream: stream,
         });
     }
 
-    fn on_title_event(&mut self, event: BackendEvent, cx: &mut Context<'_, Self>) {
+    fn on_title_event(&mut self, event: BackendEvent, window: &Window, cx: &mut Context<'_, Self>) {
         let Some(active) = self.title_stream.as_ref().map(|title| title.id) else {
             return;
         };
@@ -4505,28 +5231,23 @@ impl RinView {
                 let Some(title) = self.title_stream.take() else {
                     return;
                 };
-                if self.current_session.as_deref() == Some(title.session.as_path()) {
-                    self.apply_ai_title(&title.buffer, cx);
-                }
+                self.apply_ai_title(&title.session, &title.buffer, cx);
+                self.start_next_title_stream(window, cx, &title.session);
             }
             BackendEvent::Error { stream_id, message }
                 if stream_id == Some(active) || stream_id.is_none() =>
             {
                 let failed = self.title_stream.take().map(|title| title.session);
                 eprintln!("rin: title stream failed: {message}");
-                if failed
-                    .is_some_and(|path| self.current_session.as_deref() == Some(path.as_path()))
-                {
-                    self.reveal_draft_session(cx);
+                if let Some(path) = failed {
+                    self.reveal_draft_if_current(&path, cx);
                 }
             }
             BackendEvent::Closed { stream_id, message } if stream_id == active => {
                 let failed = self.title_stream.take().map(|title| title.session);
                 eprintln!("rin: title stream closed: {message}");
-                if failed
-                    .is_some_and(|path| self.current_session.as_deref() == Some(path.as_path()))
-                {
-                    self.reveal_draft_session(cx);
+                if let Some(path) = failed {
+                    self.reveal_draft_if_current(&path, cx);
                 }
             }
             BackendEvent::Delta { .. }
@@ -4540,6 +5261,36 @@ impl RinView {
             | BackendEvent::Round { .. }
             | BackendEvent::Queue { .. }
             | BackendEvent::Confirm { .. } => {}
+        }
+    }
+
+    fn start_next_title_stream(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+        exclude: &Path,
+    ) {
+        if self.title_stream.is_some() {
+            return;
+        }
+        if self.current_session.as_deref() != Some(exclude) {
+            self.maybe_start_title_stream(window, cx);
+            if self.title_stream.is_some() {
+                return;
+            }
+        }
+        let next = self.tasks.iter().find_map(|(path, task)| {
+            if path.as_path() == exclude || task.session.front.desc.as_deref() != Some("untitled") {
+                return None;
+            }
+            let excerpt = conversation_excerpt(&task.session);
+            if excerpt.is_empty() {
+                return None;
+            }
+            Some((path.clone(), excerpt))
+        });
+        if let Some((path, excerpt)) = next {
+            self.start_title_stream(&path, &excerpt, window, cx);
         }
     }
 
@@ -4879,45 +5630,78 @@ impl RinView {
         sample::usage_percent(&self.usage_slices(), self.context_window_tokens())
     }
 
-    fn apply_ai_title(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
-        if !self.needs_ai_title() {
+    fn apply_ai_title(&mut self, path: &Path, raw: &str, cx: &mut Context<'_, Self>) {
+        let is_current = self.current_session.as_deref() == Some(path);
+        let needs_title = if is_current {
+            self.needs_ai_title()
+        } else if let Some(task) = self.tasks.get(path) {
+            task.session.front.desc.as_deref() == Some("untitled")
+        } else {
+            Session::load(path)
+                .is_ok_and(|session| session.front.desc.as_deref() == Some("untitled"))
+        };
+        if !needs_title {
             return;
         }
         let Some(name) = clean_title(raw) else {
-            self.reveal_draft_session(cx);
-            return;
-        };
-        let Some(path) = self.current_session.clone() else {
+            self.reveal_draft_if_current(path, cx);
             return;
         };
         let Some(root) = sessions_dir() else {
             eprintln!("rin: cannot rename session: no sessions directory");
-            self.reveal_draft_session(cx);
+            self.reveal_draft_if_current(path, cx);
             return;
         };
-        let target = session_relative_path(&root, &path)
+        let target = session_relative_path(&root, path)
             .and_then(|relative| {
                 relative
                     .rsplit_once('/')
                     .map(|(dir, _)| format!("{dir}/{name}"))
             })
             .unwrap_or_else(|| name.clone());
-        match rename_session(&root, &path, &target) {
+        match rename_session(&root, path, &target) {
             Ok(new_path) => {
                 let stem = new_path
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or(name);
-                self.current_session = Some(new_path);
-                self.persist_ui_state();
-                self.session.front.desc = Some(stem);
-                self.save_current_session(cx);
+                if is_current {
+                    self.current_session = Some(new_path);
+                    self.persist_ui_state();
+                    self.session.front.desc = Some(stem);
+                    self.save_current_session(cx);
+                } else if let Some(mut task) = self.tasks.remove(path) {
+                    task.session.front.desc = Some(stem);
+                    if let Err(error) = task.session.save(&new_path) {
+                        eprintln!(
+                            "rin: cannot save titled background session `{}`: {error}",
+                            new_path.display()
+                        );
+                    }
+                    self.tasks.insert(new_path, task);
+                } else {
+                    match Session::load(&new_path) {
+                        Ok(mut session) => {
+                            session.front.desc = Some(stem);
+                            if let Err(error) = session.save(&new_path) {
+                                eprintln!(
+                                    "rin: cannot save titled session `{}`: {error}",
+                                    new_path.display()
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "rin: cannot reload titled session `{}`: {error}",
+                            new_path.display()
+                        ),
+                    }
+                }
                 self.refresh_sessions(cx);
                 cx.notify();
             }
             Err(error) => {
                 eprintln!("rin: cannot rename session: {error}");
-                self.reveal_draft_session(cx);
+                self.reveal_draft_if_current(path, cx);
             }
         }
     }
@@ -9798,7 +10582,7 @@ impl RinView {
         } else {
             tone(theme::FG, 0.55)
         };
-        let actions = Self::session_row_actions(s, file, group, cx);
+        let actions = self.session_row_actions(s, file, group, cx);
         let drop_dir = file.path.parent().map(Path::to_path_buf);
         let row = row
             .on_drag(
@@ -9828,11 +10612,28 @@ impl RinView {
     }
 
     fn session_row_actions(
+        &self,
         s: Scale,
         file: &SessionFile,
         group: SharedString,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
+        let pause_path = file.path.clone();
+        let pause = with_tooltip(
+            Self::small_icon_button(
+                s,
+                SharedString::from(format!("session-pause-{}", file.path.display())),
+                icons::pause_fill(),
+                rgb(theme::RED).into(),
+            )
+            .size(s.px(18.)),
+            "Pause session",
+        )
+        .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+            cx.stop_propagation();
+            this.pause_session(&pause_path, cx);
+        }));
+        let running = self.session_is_running(&file.path);
         let rename_path = file.path.clone();
         let delete_path = file.path.clone();
         let rename = with_tooltip(
@@ -9872,6 +10673,7 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(1.))
+            .when(running, |row| row.child(pause))
             .child(rename)
             .child(delete)
             .into_any_element()
@@ -10875,19 +11677,20 @@ fn animate_popover(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_RETRIES, FoldState, LiveTool, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD, RequestRetry,
-        ResizeDrag, ResizeSide, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN, ansi_highlight_lines,
-        clean_title, clipboard_paths, compact_transcript, default_fold, drag_text_width,
-        error_display, format_elapsed, near_handle, pinned_title_index, preview_fills_area,
-        slash_candidates, startup_session_path, tool_activity, zoom_after,
+        AUTO_RETRIES, FoldState, LiveStream, LiveTool, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD,
+        RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, ZOOM_MAX, ZOOM_MIN,
+        ansi_highlight_lines, clean_title, clipboard_paths, compact_transcript, default_fold,
+        drag_text_width, error_display, format_elapsed, near_handle, pinned_title_index,
+        preview_fills_area, slash_candidates, startup_session_path, tool_activity, zoom_after,
     };
     use crate::theme;
     use gpui::{px, rgb};
     use rin_core::{
-        Element, ElementKind, Session, Skill, list_sessions, new_session_draft_path,
+        DeltaKind, Element, ElementKind, Session, Skill, list_sessions, new_session_draft_path,
         tool_result_body,
     };
     use std::fs;
+    use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::tempdir;
@@ -10959,6 +11762,86 @@ mod tests {
             startup_session_path(Some(root.path()), &tree, None),
             Some(draft)
         );
+    }
+
+    #[test]
+    fn background_tasks_apply_deltas_tools_and_completion() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let stream = TcpStream::connect(addr).expect("connects");
+        let mut session = Session::default();
+        session.front.desc = Some("untitled".to_string());
+        let mut task = SessionTask {
+            session,
+            live: Some(LiveStream {
+                id: 7,
+                round: 1,
+                round_pending: false,
+                stop_stream: stream,
+                thinking_index: None,
+                assistant_index: None,
+                streamed_result: None,
+                active_tool: None,
+            }),
+            pending_confirm: None,
+            pending_question: None,
+            resume: false,
+            error: None,
+            retry: None,
+        };
+
+        task.on_round(7);
+        assert!(task.live.as_ref().is_some_and(|live| live.round_pending));
+        task.on_delta(7, DeltaKind::Text, "hello");
+        assert!(
+            task.session.elements.iter().any(|element| {
+                element.kind == ElementKind::Assistant && element.body == "hello"
+            })
+        );
+        assert_eq!(
+            task.session
+                .elements
+                .iter()
+                .filter_map(|item| item.round)
+                .max(),
+            Some(1)
+        );
+        task.on_round(7);
+        assert!(task.on_tool_call(7, "terminal", "echo hi", "{}"));
+        assert!(
+            task.session.elements.iter().any(|element| {
+                element.kind == ElementKind::ToolCall && element.round == Some(2)
+            })
+        );
+        assert_eq!(
+            task.session
+                .elements
+                .iter()
+                .filter(|element| element.kind == ElementKind::ToolCall)
+                .count(),
+            1
+        );
+        assert!(
+            task.live
+                .as_ref()
+                .and_then(|live| live.streamed_result.as_ref())
+                .is_some()
+        );
+        task.on_tool_output(7, "ok");
+        assert!(task.session.elements.iter().any(|element| {
+            element.kind == ElementKind::ToolResult && element.body.contains("ok")
+        }));
+        assert!(task.on_tool_result(7, "terminal, done", "ok", None));
+        assert!(
+            task.live
+                .as_ref()
+                .is_some_and(|live| live.streamed_result.is_none())
+        );
+        let (saved, excerpt) = task.on_done(7);
+        assert!(saved);
+        assert!(excerpt.is_some_and(|text| text.contains("hello")));
+        assert!(task.live.is_none());
+        assert!(!task.is_active());
     }
 
     #[test]
