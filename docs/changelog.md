@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Connect the frontend to an external backend with `--backend=<ip>` and `--port`
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
