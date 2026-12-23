@@ -1,10 +1,12 @@
-# Rin
+# Rin Agent - 琳 - [Windows](https://github.com/catilgrass/rin-agent/releases/download/v0.1.1/rin.exe) or [Linux](https://github.com/catilgrass/rin-agent/releases/download/v0.1.1/rin)
 
 A simple, boring AI Agent — in a single file.
 
 The whole thing is a single binary — double-click and it runs. That's the kind of no-nonsense thing I like.
 
 An entire session is just a `*.md` file — straightforward, edit it however you want.
+
+btw: The name comes from me just mashing the keyboard — it might be taken already, but it sure is comfy to type.
 
 ## Features
 
