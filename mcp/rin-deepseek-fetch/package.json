@@ -1,0 +1,15 @@
+{
+  "name": "rin-deepseek-fetch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Streamable HTTP MCP server for the DeepSeek Search and Fetch APIs.",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "stop": "node stop.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
