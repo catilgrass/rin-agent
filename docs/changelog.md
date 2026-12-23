@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-23
+
+### Changed
+
+- Only binaries are now published as release artifacts, instead of `tar.gz` / `zip` archives
+
 ## [0.1.0] - 2026-12-23
 
 ### Added
