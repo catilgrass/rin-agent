@@ -206,11 +206,9 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         let queue = session.input.clone();
-        if self.input.read(cx).value() != queue {
-            self.input.update(cx, |state, cx| {
-                state.set_value(queue_content(&queue), window, cx);
-            });
-        }
+        self.input.update(cx, |state, cx| {
+            update_input_text(state, &queue, window, cx);
+        });
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
@@ -261,11 +259,9 @@ impl RinView {
             }
             SessionChange::SetInput { text } => {
                 self.session.input.clone_from(&text);
-                if self.input.read(cx).value() != text {
-                    self.input.update(cx, |state, cx| {
-                        state.set_value(queue_content(&text), window, cx);
-                    });
-                }
+                self.input.update(cx, |state, cx| {
+                    update_input_text(state, &text, window, cx);
+                });
                 self.refresh_tail_item(CONTEXT_INPUT_ITEM);
                 cx.notify();
             }

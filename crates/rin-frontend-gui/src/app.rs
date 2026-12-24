@@ -63,7 +63,7 @@ mod top_bar;
 mod window;
 
 use self::context::{ContextRow, context_list_for, context_rows_for};
-use self::input::queue_content;
+use self::input::update_input_text;
 #[cfg(debug_assertions)]
 use self::window::take_debug_resume;
 use self::window::{initial_window_state, normalized_zoom, window_metrics};
@@ -787,7 +787,7 @@ impl RinView {
                 .auto_grow(1, usize::MAX)
         });
         input.update(cx, |state, cx| {
-            state.set_value(queue_content(initial_queue), window, cx);
+            update_input_text(state, initial_queue, window, cx);
         });
         let subscription = cx.subscribe_in(
             &input,

@@ -65,6 +65,93 @@ pub(super) fn build_queue_content(text: &str) -> Result<InputContent, InlineToke
     Ok(content)
 }
 
+/// Replaces input text while keeping the cursor and selections attached to the same text.
+///
+/// `TextareaState::set_value` resets a multiline selection to the start, so this
+/// interface maps every selection through the replaced region and restores scroll.
+/// A cursor at the old end stays at the new end, and two texts without any shared
+/// prefix or suffix place the cursor at the new end because nothing else can be inferred.
+pub(super) fn update_input_text(
+    state: &mut TextareaState,
+    text: &str,
+    window: &mut Window,
+    cx: &mut Context<'_, TextareaState>,
+) {
+    let old = state.value().to_string();
+    if old == text {
+        if let Err(error) = state.set_tokens(queue_content(text), cx) {
+            eprintln!("rin: queue token sync skipped: {error}");
+        }
+        return;
+    }
+    let selections = state.selections();
+    let scroll = state.scroll_offset();
+    let mapped: Vec<(std::ops::Range<usize>, bool)> = selections
+        .into_iter()
+        .map(|(range, reversed)| {
+            let start = map_cursor_position(&old, text, range.start);
+            let end = map_cursor_position(&old, text, range.end);
+            (start.min(end)..start.max(end), reversed)
+        })
+        .collect();
+    state.set_value(queue_content(text), window, cx);
+    if mapped.is_empty() {
+        state.set_selected_range(text.len()..text.len(), cx);
+    } else {
+        state.set_selections(mapped, cx);
+    }
+    state.set_scroll_offset(scroll, cx);
+}
+
+/// Maps one UTF-8 byte cursor offset from `old` text to `new` text.
+pub(super) fn map_cursor_position(old: &str, new: &str, position: usize) -> usize {
+    let old_len = old.len();
+    let new_len = new.len();
+    let position = position.min(old_len);
+    if old == new {
+        return position.min(new_len);
+    }
+    let prefix = common_prefix_bytes(old, new);
+    let suffix = common_suffix_bytes(&old[prefix..], &new[prefix..]);
+    if prefix == 0 && suffix == 0 && old_len > 0 && new_len > 0 {
+        return new_len;
+    }
+    if position == old_len {
+        return new_len;
+    }
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+    if position <= prefix {
+        return position.min(new_len);
+    }
+    if position >= old_end {
+        return new_end + (position - old_end);
+    }
+    new_end.min(new_len)
+}
+
+fn common_prefix_bytes(old: &str, new: &str) -> usize {
+    let mut prefix = 0;
+    for (old_char, new_char) in old.chars().zip(new.chars()) {
+        if old_char != new_char {
+            break;
+        }
+        prefix += old_char.len_utf8();
+    }
+    prefix
+}
+
+fn common_suffix_bytes(old: &str, new: &str) -> usize {
+    let mut suffix = 0;
+    for (old_char, new_char) in old.chars().rev().zip(new.chars().rev()) {
+        if old_char != new_char {
+            break;
+        }
+        suffix += old_char.len_utf8();
+    }
+    suffix
+}
+
 pub(super) fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
     let mono = theme::mono(cx);
     let keep = context.token().id().as_ref() == "keep";
@@ -338,9 +425,14 @@ impl RinView {
         updated.push_str(text.get(end..).unwrap_or_default());
         let cursor = menu.range.start + inserted.len();
         self.session.input.clone_from(&updated);
-        let content = queue_content(&updated);
+        self.send_command(
+            CommandBody::SetQueue {
+                text: updated.clone(),
+            },
+            cx,
+        );
         self.input.update(cx, |state, cx| {
-            state.set_value(content, window, cx);
+            update_input_text(state, &updated, window, cx);
             state.set_selected_range(cursor..cursor, cx);
             state.focus(window, cx);
         });

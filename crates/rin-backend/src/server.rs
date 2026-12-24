@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rin_core::{
-    Command, CommandBody, EventBody, FrameError, McpStatus, Message, PROTOCOL_VERSION, Welcome,
-    read_message, write_message,
+    Command, CommandBody, EventBody, FrameError, McpStatus, Message, PROTOCOL_VERSION,
+    SessionChange, Welcome, read_message, write_message,
 };
 
 use crate::ServerConfig;
@@ -99,7 +99,13 @@ fn handle_connection_with_timeout(
     }
     reader.set_read_timeout(None)?;
     let connection_id = register_connection(connections, &writer);
-    serve_connection(BufReader::new(reader), &writer, state, connections);
+    serve_connection(
+        BufReader::new(reader),
+        &writer,
+        state,
+        connections,
+        connection_id,
+    );
     unregister_connection(connections, connection_id);
     Ok(())
 }
@@ -119,9 +125,14 @@ fn unregister_connection(connections: &SharedConnections, id: u64) {
 }
 
 pub fn broadcast(connections: &SharedConnections, message: &Message) {
+    broadcast_except(connections, None, message);
+}
+
+fn broadcast_except(connections: &SharedConnections, except: Option<u64>, message: &Message) {
     let writers: Vec<Arc<Mutex<TcpStream>>> = lock(connections)
         .writers
         .iter()
+        .filter(|(id, _)| Some(*id) != except)
         .map(|(_, writer)| Arc::clone(writer))
         .collect();
     for writer in writers {
@@ -136,6 +147,7 @@ fn serve_connection(
     writer: &Arc<Mutex<TcpStream>>,
     state: &SharedState,
     connections: &SharedConnections,
+    connection_id: u64,
 ) {
     let snapshot = Message::Event(EventBody::Snapshot(Box::new(lock(state).snapshot())));
     if let Err(error) = send(writer, &snapshot) {
@@ -145,7 +157,7 @@ fn serve_connection(
     loop {
         match read_message(&mut reader) {
             Ok(Some(Message::Command(command))) => {
-                dispatch_command(command, writer, state, connections);
+                dispatch_command(command, writer, state, connections, connection_id);
             }
             Ok(Some(Message::Hello(_))) => {
                 if let Err(error) = send_error(writer, "connection is already authenticated") {
@@ -174,10 +186,33 @@ pub fn respond_command(
     id: u32,
     result: Result<Vec<EventBody>, String>,
 ) {
+    respond_command_except(writer, connections, id, result, None);
+}
+
+fn respond_command_except(
+    writer: &Arc<Mutex<TcpStream>>,
+    connections: &SharedConnections,
+    id: u32,
+    result: Result<Vec<EventBody>, String>,
+    skip_input_echo_for: Option<u64>,
+) {
     match result {
         Ok(events) => {
             for event in events {
-                broadcast(connections, &Message::Event(event));
+                let message = Message::Event(event);
+                if skip_input_echo_for.is_some()
+                    && matches!(
+                        &message,
+                        Message::Event(EventBody::Session {
+                            change: SessionChange::SetInput { .. },
+                            ..
+                        })
+                    )
+                {
+                    broadcast_except(connections, skip_input_echo_for, &message);
+                } else {
+                    broadcast(connections, &message);
+                }
             }
             if let Err(error) = send(writer, &Message::Event(EventBody::Ack { id })) {
                 eprintln!("rin: backend send failed: {error}");
@@ -220,6 +255,7 @@ fn dispatch_command(
     writer: &Arc<Mutex<TcpStream>>,
     state: &SharedState,
     connections: &SharedConnections,
+    connection_id: u64,
 ) {
     let Command { id, body } = command;
     if matches!(
@@ -306,6 +342,10 @@ fn dispatch_command(
                     model_store::fetch_models(protocol, &base_url, request_key.as_deref())?;
                 lock(&state).apply_builtin_models(&provider, api_key.as_ref(), fetched)
             });
+        }
+        CommandBody::SetQueue { text } => {
+            let result = lock(state).apply(CommandBody::SetQueue { text });
+            respond_command_except(writer, connections, id, result, Some(connection_id));
         }
         body => {
             let result = lock(state).apply(body);
@@ -744,6 +784,29 @@ mod tests {
         let attachment_path = std::path::Path::new(&attachment_path);
         assert!(attachment_path.starts_with(&layout.cas));
         assert!(attachment_path.is_file());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 7,
+                body: CommandBody::SetQueue {
+                    text: "draft".to_string(),
+                },
+            }),
+        )
+        .expect("writes queue");
+        let events = read_until_ack(&mut client, 7);
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            EventBody::Session {
+                change: rin_core::SessionChange::SetInput { .. },
+                ..
+            }
+        )));
+        assert_eq!(
+            state.lock().expect("locks state").session.input.as_str(),
+            "draft"
+        );
 
         drop(client);
         server.join().expect("joins the server thread");

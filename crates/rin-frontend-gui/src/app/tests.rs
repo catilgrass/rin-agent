@@ -5,7 +5,7 @@ use super::context::{
     pinned_element_index, preparing_label, preview_fills_area, share_scroll, smooth_scroll_step,
 };
 use super::elements::ansi_highlight_lines;
-use super::input::{clipboard_paths, slash_candidates};
+use super::input::{clipboard_paths, map_cursor_position, slash_candidates};
 use super::overlays::{build_index_tree, format_index_bytes};
 use super::sync::skills_from_summaries;
 use super::window::{drag_text_width, initial_window_state, near_handle, zoom_after};
@@ -94,6 +94,21 @@ fn lists_only_keep_plus_skills_plus_compact() {
         .map(|candidate| candidate.label)
         .collect();
     assert_eq!(filtered, vec!["/compact"]);
+}
+
+#[test]
+fn maps_cursor_through_text_changes() {
+    assert_eq!(map_cursor_position("hello", "Xhello", 0), 0);
+    assert_eq!(map_cursor_position("hello", "Xhello", 3), 4);
+    assert_eq!(map_cursor_position("hello", "Xhello", 5), 6);
+    assert_eq!(map_cursor_position("abcdef", "abef", 1), 1);
+    assert_eq!(map_cursor_position("abcdef", "abef", 4), 2);
+    assert_eq!(map_cursor_position("abcdef", "abef", 6), 4);
+    assert_eq!(map_cursor_position("abc", "xyz", 1), 3);
+    assert_eq!(map_cursor_position("abc", "xyz", 0), 3);
+    assert_eq!(map_cursor_position("", "hello", 0), 5);
+    assert_eq!(map_cursor_position("hello", "hello", 2), 2);
+    assert_eq!(map_cursor_position("a你b", "a好你b", 4), 7);
 }
 
 #[test]
