@@ -23,28 +23,50 @@ VERSION_FILES: tuple[str, ...] = ("Cargo.toml",)
 # Files `archive` rewrites besides the changelog, relative to the repository
 # root, so their dirty state is checked the same way.
 README = "README.md"
-ARCHIVE_LINK_FILES: tuple[str, ...] = (README,)
+WEB_VERSION = "res/version.txt"
+ARCHIVE_LINK_FILES: tuple[str, ...] = (README, WEB_VERSION)
 
 
-def link_readme(root: Path, version: str) -> bool:
-    """Retarget the release download links in the README to ``version``.
+def link_release_links(root: Path, version: str) -> bool:
+    """Retarget the release links in the README and the web version file to ``version``.
 
-    Returns whether the README changed.
+    Returns whether any file changed.
     """
-    path = root / README
-    try:
-        text = path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    updated = _RELEASE_DOWNLOAD.sub(rf"\g<1>v{version}/", text)
-    if updated == text:
-        return False
-    try:
-        path.write_bytes(updated.encode("utf-8"))
-    except OSError as error:
-        raise ChangelogError(f"writing {path}: {error}") from error
-    return True
+    changed = False
 
+    readme = root / README
+    try:
+        text = readme.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = None
+    if text is not None:
+        updated = _RELEASE_DOWNLOAD.sub(rf"\g<1>v{version}/", text)
+        if updated != text:
+            try:
+                readme.write_bytes(updated.encode("utf-8"))
+            except OSError as error:
+                raise ChangelogError(f"writing {readme}: {error}") from error
+            changed = True
+
+    web_version = root / WEB_VERSION
+    wanted = f"{version}\n"
+    try:
+        current = web_version.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        current = None
+    if current != wanted:
+        try:
+            web_version.parent.mkdir(parents=True, exist_ok=True)
+            web_version.write_bytes(wanted.encode("utf-8"))
+        except OSError as error:
+            raise ChangelogError(f"writing {web_version}: {error}") from error
+        changed = True
+
+    return changed
+
+
+# An updated copy of the fixed modules still calls the hook by its original name.
+link_readme = link_release_links
 
 
 def get_version(root: Path) -> str | None:

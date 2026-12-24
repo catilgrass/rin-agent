@@ -64,7 +64,9 @@ def run_git(args: list[str]) -> subprocess.CompletedProcess[bytes]:
     program = words[0] if words else "git"
     command = [program, *words[1:], *args]
     try:
-        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
+        )
     except OSError as error:
         raise ChangelogError(f"{program} could not be started: {error}") from error
 
@@ -109,7 +111,9 @@ def changed_lines(porcelain_text: str, paths: list[str]) -> list[str]:
     ]
 
 
-def ensure_unmodified(workspace: Workspace, allow_dirty: bool, rewritten: list[str]) -> None:
+def ensure_unmodified(
+    workspace: Workspace, allow_dirty: bool, rewritten: list[str]
+) -> None:
     if allow_dirty:
         return
     changed = changed_lines(porcelain(workspace.root), rewritten)
@@ -146,7 +150,9 @@ def replace_atomically(
     try:
         rewrite.replace(target)
     except OSError as error:
-        raise ChangelogError(f"replacing the file: {rewrite} -> {target}: {error}") from error
+        raise ChangelogError(
+            f"replacing the file: {rewrite} -> {target}: {error}"
+        ) from error
 
 
 def write_document(
@@ -252,7 +258,9 @@ def current_version(workspace: Workspace) -> str | None:
 
 def reject_args(command: str, words: list[str]) -> None:
     if words:
-        raise ChangelogError(f"{command} does not take {' '.join(words)}; see `changelog.py --help`")
+        raise ChangelogError(
+            f"{command} does not take {' '.join(words)}; see `changelog.py --help`"
+        )
 
 
 def command_get_version() -> int:
@@ -267,13 +275,17 @@ def command_get_version() -> int:
     return 0
 
 
-def command_set_version(workspace: Workspace, args: list[str], allow_dirty: bool) -> int:
+def command_set_version(
+    workspace: Workspace, args: list[str], allow_dirty: bool
+) -> int:
     if len(args) > 1:
         raise ChangelogError(
             f"set-version does not take {' '.join(args[1:])}; see `changelog.py --help`"
         )
     if not args:
-        raise ChangelogError("set-version needs a version: `changelog.py set-version <VERSION>`")
+        raise ChangelogError(
+            "set-version needs a version: `changelog.py set-version <VERSION>`"
+        )
     value = args[0]
     validate_version(value)
     version_files = list(getattr(version_hook, "VERSION_FILES", ()))
@@ -295,7 +307,9 @@ def command_write_reset(workspace: Workspace, backend: types.ModuleType) -> int:
     return 0
 
 
-def command_write(workspace: Workspace, allow_dirty: bool, backend: types.ModuleType) -> int:
+def command_write(
+    workspace: Workspace, allow_dirty: bool, backend: types.ModuleType
+) -> int:
     draft_path = workspace.path(DRAFT)
     if not draft_path.is_file():
         print(f"no draft at {draft_path}; nothing to write", file=sys.stderr)
@@ -367,7 +381,9 @@ def command_render_summary(workspace: Workspace, backend: types.ModuleType) -> i
     return 0
 
 
-def command_archive(workspace: Workspace, allow_dirty: bool, backend: types.ModuleType) -> int:
+def command_archive(
+    workspace: Workspace, allow_dirty: bool, backend: types.ModuleType
+) -> int:
     rewritten = list(backend.REWRITTEN_FILES) + list(
         getattr(version_hook, "ARCHIVE_LINK_FILES", ())
     )
@@ -384,9 +400,11 @@ def command_archive(workspace: Workspace, allow_dirty: bool, backend: types.Modu
     archived = document.archive_newest(date, version)
     write_document(workspace, backend, original, document)
     print(f"archived {archived} ({date})", file=sys.stderr)
-    link_readme = getattr(version_hook, "link_readme", None)
-    if link_readme is not None and link_readme(workspace.root, archived):
-        print(f"linked README release links to v{archived}", file=sys.stderr)
+    link_links = getattr(version_hook, "link_release_links", None) or getattr(
+        version_hook, "link_readme", None
+    )
+    if link_links is not None and link_links(workspace.root, archived):
+        print(f"linked release download links to v{archived}", file=sys.stderr)
     return 0
 
 
@@ -401,7 +419,9 @@ def command_solve_conflict(workspace: Workspace, backend: types.ModuleType) -> i
     try:
         resolved = resolve_conflicts(original)
     except ChangelogError as error:
-        raise ChangelogError(f"{source_path}: unresolved merge conflict: {error}") from error
+        raise ChangelogError(
+            f"{source_path}: unresolved merge conflict: {error}"
+        ) from error
 
     document = backend.parse(resolved.text)
     document.normalize()
