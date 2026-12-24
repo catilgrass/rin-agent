@@ -1,0 +1,574 @@
+//! Unit tests for the main window view.
+
+use super::compact::clean_title;
+use super::context::{
+    default_fold, error_display, hint_title, pinned_title_index, preparing_label,
+    preview_fills_area, task_time_hint, time_gap_hint,
+};
+use super::elements::ansi_highlight_lines;
+use super::input::{clipboard_paths, slash_candidates};
+use super::overlays::{build_index_tree, format_index_bytes};
+use super::window::{drag_text_width, initial_window_state, near_handle, zoom_after};
+use super::{
+    AUTO_RETRIES, FoldState, LiveStream, LiveToolResult, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD,
+    RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, WindowMetrics, ZOOM_MAX,
+    ZOOM_MIN, format_elapsed, startup_session_path,
+};
+use crate::theme;
+use gpui::{px, rgb};
+use rin_core::{
+    DeltaKind, Element, ElementKind, Session, Skill, Timing, UiState, WindowStyle, list_sessions,
+    new_session_draft_path, tool_result_body,
+};
+use std::fs;
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+use tempfile::tempdir;
+
+#[test]
+fn tiling_wm_ignores_saved_window_placement() {
+    let state = UiState {
+        width: 800.,
+        height: 600.,
+        window_x: Some(12.),
+        window_y: Some(34.),
+        window_display: Some("display".to_string()),
+        window_maximized: true,
+        window_minimized: true,
+        ..UiState::default()
+    };
+    let metrics = WindowMetrics {
+        width: 800.,
+        height: 600.,
+        x: Some(0.),
+        y: Some(0.),
+        display: Some("display".to_string()),
+        maximized: false,
+    };
+    let tiling = initial_window_state(&state, &metrics, WindowStyle::TilingWm, false);
+    assert_eq!(tiling.x, None);
+    assert_eq!(tiling.y, None);
+    assert_eq!(tiling.display, None);
+    assert!(!tiling.maximized);
+    assert!(!tiling.minimized);
+    let normal = initial_window_state(&state, &metrics, WindowStyle::Windows, true);
+    assert_eq!(normal.x, Some(12.));
+    assert_eq!(normal.y, Some(34.));
+    assert_eq!(normal.display, Some("display".to_string()));
+    assert!(normal.maximized);
+    assert!(normal.minimized);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn derives_debug_reload_ack_path() {
+    use super::window::debug_reload_ack_path;
+
+    let trigger = PathBuf::from("target").join("rin.reload");
+    assert_eq!(
+        debug_reload_ack_path(&trigger),
+        Some(PathBuf::from("target").join("rin.reload.ack"))
+    );
+}
+
+#[test]
+fn lists_only_keep_plus_skills_plus_compact() {
+    let skills = vec![
+        Skill {
+            name: "bsc".to_string(),
+            description: "BSC compiler".to_string(),
+            path: PathBuf::from("bsc/SKILL.md"),
+        },
+        Skill {
+            name: "compact".to_string(),
+            description: "Shadowed by the built-in".to_string(),
+            path: PathBuf::from("compact/SKILL.md"),
+        },
+    ];
+    let labels: Vec<String> = slash_candidates(&skills, "")
+        .into_iter()
+        .map(|candidate| candidate.label)
+        .collect();
+    assert_eq!(labels, vec!["/keep", "/bsc", "/compact"]);
+    let filtered: Vec<String> = slash_candidates(&skills, "CO")
+        .into_iter()
+        .map(|candidate| candidate.label)
+        .collect();
+    assert_eq!(filtered, vec!["/compact"]);
+}
+
+#[test]
+fn prefers_the_remembered_session_at_startup() {
+    let root = tempdir().expect("temp dir");
+    let alpha = root.path().join("alpha.md");
+    let beta = root.path().join("beta.md");
+    fs::write(&alpha, "").expect("writes session");
+    fs::write(&beta, "").expect("writes session");
+    let tree = list_sessions(root.path()).expect("lists tree");
+    assert_eq!(
+        startup_session_path(Some(root.path()), &tree, Some(&beta)),
+        Some(beta)
+    );
+    assert_eq!(
+        startup_session_path(Some(root.path()), &tree, None),
+        Some(alpha.clone())
+    );
+    let missing = root.path().join("gone.md");
+    assert_eq!(
+        startup_session_path(Some(root.path()), &tree, Some(&missing)),
+        Some(alpha.clone())
+    );
+    let outside = tempdir().expect("temp dir");
+    let foreign = outside.path().join("foreign.md");
+    fs::write(&foreign, "").expect("writes foreign session");
+    assert_eq!(
+        startup_session_path(Some(root.path()), &tree, Some(&foreign)),
+        Some(alpha)
+    );
+}
+
+#[test]
+fn falls_back_to_the_hidden_new_session_draft() {
+    let root = tempdir().expect("temp dir");
+    let draft = new_session_draft_path(root.path());
+    fs::write(&draft, "body").expect("writes draft");
+    let tree = list_sessions(root.path()).expect("lists tree");
+    assert_eq!(tree, Vec::new());
+    assert_eq!(
+        startup_session_path(Some(root.path()), &tree, None),
+        Some(draft)
+    );
+}
+
+#[test]
+fn background_tasks_apply_deltas_tools_and_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let stream = TcpStream::connect(addr).expect("connects");
+    let mut session = Session::default();
+    session.front.desc = Some("untitled".to_string());
+    let mut task = SessionTask {
+        session,
+        live: Some(LiveStream {
+            id: 7,
+            round: 1,
+            round_pending: false,
+            started: std::time::Instant::now(),
+            stop_stream: stream,
+            thinking_index: None,
+            assistant_index: None,
+            streamed_result: None,
+            preparing: None,
+        }),
+        pending_confirm: None,
+        pending_question: None,
+        pending_compaction: None,
+        resume: false,
+        error: None,
+        retry: None,
+    };
+
+    task.on_round(7);
+    assert!(task.live.as_ref().is_some_and(|live| live.round_pending));
+    task.on_delta(7, DeltaKind::Text, "hello");
+    assert!(
+        task.session
+            .elements
+            .iter()
+            .any(|element| { element.kind == ElementKind::Assistant && element.body == "hello" })
+    );
+    assert_eq!(
+        task.session
+            .elements
+            .iter()
+            .filter_map(|item| item.round)
+            .max(),
+        Some(1)
+    );
+    task.on_round(7);
+    assert!(task.on_tool_call(7, "terminal", "echo hi", "{}"));
+    assert!(
+        task.session
+            .elements
+            .iter()
+            .any(|element| { element.kind == ElementKind::ToolCall && element.round == Some(2) })
+    );
+    assert_eq!(
+        task.session
+            .elements
+            .iter()
+            .filter(|element| element.kind == ElementKind::ToolCall)
+            .count(),
+        1
+    );
+    assert!(
+        task.live
+            .as_ref()
+            .and_then(|live| live.streamed_result.as_ref())
+            .is_some()
+    );
+    task.on_tool_output(7, "ok");
+    assert!(
+        task.session.elements.iter().any(|element| {
+            element.kind == ElementKind::ToolResult && element.body.contains("ok")
+        })
+    );
+    assert!(task.on_tool_result(
+        7,
+        &LiveToolResult {
+            name: "terminal",
+            ok: true,
+            summary: "terminal, done",
+            output: "ok",
+            file: None,
+            timing: None,
+        }
+    ));
+    assert!(
+        task.live
+            .as_ref()
+            .is_some_and(|live| live.streamed_result.is_none())
+    );
+    let (saved, excerpt) = task.on_done(7);
+    assert!(saved);
+    assert!(excerpt.is_some_and(|text| text.contains("hello")));
+    assert!(task.live.is_none());
+    assert!(!task.is_active());
+}
+
+#[test]
+fn cycles_fold_states_in_order() {
+    assert_eq!(FoldState::Half.next(), FoldState::Collapsed);
+    assert_eq!(FoldState::Collapsed.next(), FoldState::Expanded);
+    assert_eq!(FoldState::Expanded.next(), FoldState::Half);
+}
+
+#[test]
+fn retries_requests_up_to_the_limit_and_adds_more() {
+    let mut retry = RequestRetry::new();
+    assert_eq!(retry.limit, AUTO_RETRIES);
+    assert!(retry.start_attempt());
+    assert!(retry.start_attempt());
+    assert!(retry.start_attempt());
+    assert!(!retry.start_attempt());
+    assert!(!retry.can_retry());
+    retry.active = false;
+    retry.add(RETRY_ADD);
+    assert!(retry.can_retry());
+    assert!(retry.start_attempt());
+    assert_eq!(retry.tried, 4);
+    assert_eq!(retry.limit, AUTO_RETRIES + RETRY_ADD);
+}
+
+#[test]
+fn shows_retry_counts_in_the_error_line() {
+    let mut retry = RequestRetry::new();
+    assert_eq!(error_display("reset", None), "reset");
+    assert_eq!(
+        error_display("reset", Some(&retry)),
+        "reset (retrying 1 of 3)"
+    );
+    assert!(retry.start_attempt());
+    assert_eq!(
+        error_display("reset", Some(&retry)),
+        "reset (retrying 2 of 3)"
+    );
+    retry.active = false;
+    assert_eq!(
+        error_display("reset", Some(&retry)),
+        "reset (retried 1 of 3)"
+    );
+}
+
+#[test]
+fn formats_elapsed_time() {
+    assert_eq!(format_elapsed(Duration::from_secs(0)), "0:00");
+    assert_eq!(format_elapsed(Duration::from_secs(65)), "1:05");
+    assert_eq!(format_elapsed(Duration::from_secs(3600)), "1:00:00");
+    assert_eq!(format_elapsed(Duration::from_secs(3661)), "1:01:01");
+}
+
+#[test]
+fn splits_ansi_output_into_highlighted_lines() {
+    let base = rgb(theme::code_block_fg()).into();
+    let lines = ansi_highlight_lines("\x1b[31mred\x1b[0m\nplain", base);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, "red");
+    assert_eq!(lines[0].1.len(), 1);
+    assert_eq!(lines[0].1[0].0, 0..3);
+    assert_eq!(lines[1].0, "plain");
+    assert_eq!(lines[1].1.len(), 0);
+}
+
+#[test]
+fn locks_the_half_fold_height_only_when_the_preview_is_filled() {
+    assert!(!preview_fills_area("one line", "one line"));
+    assert!(preview_fills_area("a\nb\nc", "a\nb\nc"));
+    let long = "x".repeat(PREVIEW_CHARS + 1);
+    let truncated = crate::content::preview(
+        &long,
+        crate::content::PreviewEnd::Tail,
+        PREVIEW_LINES,
+        PREVIEW_CHARS,
+    );
+    assert!(preview_fills_area(&long, &truncated));
+}
+
+#[test]
+fn defaults_fold_by_element_kind() {
+    assert_eq!(
+        default_fold(&Element::new(ElementKind::User, None, "hi")),
+        FoldState::Expanded
+    );
+    assert_eq!(
+        default_fold(&Element::new(ElementKind::Assistant, None, "reply")),
+        FoldState::Expanded
+    );
+    assert_eq!(
+        default_fold(&Element::new(ElementKind::Thinking, None, "logic")),
+        FoldState::Half
+    );
+    assert_eq!(
+        default_fold(&Element::new(ElementKind::System, None, "rules")),
+        FoldState::Collapsed
+    );
+    let read = Element::new(
+        ElementKind::ToolResult,
+        None,
+        "read src/main.rs, 10 lines\nbody",
+    );
+    assert_eq!(default_fold(&read), FoldState::Collapsed);
+    let terminal = Element::new(ElementKind::ToolCall, None, "terminal cargo test\n{}");
+    assert_eq!(default_fold(&terminal), FoldState::Expanded);
+    let terminal_output = Element::new(
+        ElementKind::ToolResult,
+        None,
+        "terminal cargo test, exit 0\nok",
+    );
+    assert_eq!(default_fold(&terminal_output), FoldState::Collapsed);
+    let failed = Element::new(
+        ElementKind::ToolResult,
+        None,
+        "read src/main.rs, FAILED\nerror",
+    );
+    assert_eq!(default_fold(&failed), FoldState::Expanded);
+    assert_eq!(
+        default_fold(&Element::new(
+            ElementKind::Hint,
+            None,
+            "Time\n\nThe task took 00h 00m 31s."
+        )),
+        FoldState::Collapsed
+    );
+}
+
+#[test]
+fn builds_time_hints_at_the_thresholds() {
+    assert!(time_gap_hint(Timing::at(0, Some(300_000))).is_none());
+    let gap = time_gap_hint(Timing::at(0, Some(301_000))).expect("gap hint");
+    assert_eq!(hint_title(&gap), "Time");
+    assert!(
+        gap.contains(
+            "The user started a new session 00h 05m 01s after the previous session ended."
+        )
+    );
+    assert!(task_time_hint(std::time::Instant::now()).is_none());
+    let long = task_time_hint(
+        std::time::Instant::now()
+            .checked_sub(Duration::from_secs(31))
+            .expect("instant in the past"),
+    )
+    .expect("task hint");
+    assert_eq!(hint_title(&long), "Time");
+    assert!(long.contains("The task took 00h 00m 3"));
+    assert_eq!(
+        hint_title("Compacted Context\n\nSummary"),
+        "Compacted Context"
+    );
+}
+
+#[test]
+fn resizes_the_text_column_symmetrically_and_clamps() {
+    let left = ResizeDrag {
+        side: ResizeSide::Left,
+        start_x: 100.,
+        start_percent: 100.,
+    };
+    assert!((drag_text_width(left, 150., 1000.) - 90.).abs() < 1e-3);
+    assert!((drag_text_width(left, 0., 1000.) - 100.).abs() < 1e-3);
+    let right = ResizeDrag {
+        side: ResizeSide::Right,
+        start_x: 900.,
+        start_percent: 80.,
+    };
+    assert!((drag_text_width(right, 850., 1000.) - 70.).abs() < 1e-3);
+    assert!((drag_text_width(right, 0., 1000.) - 30.).abs() < 1e-3);
+}
+
+#[test]
+fn reveals_a_handle_only_close_to_a_column_edge() {
+    let width = px(1000.);
+    let inset = px(200.);
+    let reach = px(14.);
+    assert_eq!(
+        near_handle(px(200.), width, inset, reach),
+        Some(ResizeSide::Left)
+    );
+    assert_eq!(
+        near_handle(px(186.), width, inset, reach),
+        Some(ResizeSide::Left)
+    );
+    assert_eq!(near_handle(px(185.), width, inset, reach), None);
+    assert_eq!(near_handle(px(500.), width, inset, reach), None);
+    assert_eq!(
+        near_handle(px(800.), width, inset, reach),
+        Some(ResizeSide::Right)
+    );
+    assert_eq!(
+        near_handle(px(813.), width, inset, reach),
+        Some(ResizeSide::Right)
+    );
+    assert_eq!(near_handle(px(815.), width, inset, reach), None);
+}
+
+#[test]
+fn builds_streamed_terminal_bodies_like_final_output() {
+    assert_eq!(
+        tool_result_body("terminal ls, running", "out\nwarn\n"),
+        "terminal ls, running\nout\nwarn"
+    );
+    assert_eq!(
+        tool_result_body("terminal ls, running", ""),
+        "terminal ls, running"
+    );
+    assert_eq!(
+        tool_result_body("terminal ls, running", "out"),
+        "terminal ls, running\nout"
+    );
+}
+
+#[test]
+fn pins_the_title_after_the_row_header_crosses_the_top() {
+    assert_eq!(pinned_title_index(2, 0, px(0.), px(8.)), None);
+    assert_eq!(pinned_title_index(2, 0, px(4.), px(8.)), None);
+    assert_eq!(pinned_title_index(2, 0, px(12.), px(8.)), Some(0));
+    assert_eq!(pinned_title_index(2, 1, px(115.), px(8.)), Some(1));
+    assert_eq!(pinned_title_index(2, 2, px(115.), px(8.)), None);
+    assert_eq!(pinned_title_index(1, 1, px(115.), px(8.)), None);
+}
+
+#[test]
+fn zooms_by_wheel_steps_and_clamps() {
+    assert!(zoom_after(1., 1.) > 1.);
+    assert!(zoom_after(1., -1.) < 1.);
+    assert!((zoom_after(1., 0.) - 1.).abs() < 1e-6);
+    assert!((zoom_after(10., 1.) - ZOOM_MAX).abs() < 1e-6);
+    assert!((zoom_after(0.01, -1.) - ZOOM_MIN).abs() < 1e-6);
+    assert!((zoom_after(2.9, 4.) - ZOOM_MAX).abs() < 1e-6);
+    assert!((zoom_after(0.52, -4.) - ZOOM_MIN).abs() < 1e-6);
+    assert!((zoom_after(1., 4.) - zoom_after(1., 1.)).abs() < 1e-6);
+}
+
+#[test]
+fn reads_clipboard_path_text() {
+    let root = tempdir().expect("temp dir");
+    let first = root.path().join("shot one.png");
+    let second = root.path().join("notes.txt");
+    fs::write(&first, "png").expect("writes first");
+    fs::write(&second, "notes").expect("writes second");
+    let first_text = first.display().to_string();
+    let second_text = second.display().to_string();
+
+    assert_eq!(clipboard_paths(&first_text), Some(vec![first.clone()]));
+    assert_eq!(
+        clipboard_paths(&format!("\"{first_text}\"")),
+        Some(vec![first.clone()])
+    );
+    assert_eq!(
+        clipboard_paths(&format!("\"{first_text}\" \"{second_text}\"")),
+        Some(vec![first.clone(), second.clone()])
+    );
+    assert_eq!(
+        clipboard_paths(&format!("{first_text}\n{second_text}")),
+        Some(vec![first, second])
+    );
+
+    let uri_path = first_text.replace('\\', "/");
+    #[cfg(windows)]
+    let uri = format!("file:///{uri_path}");
+    #[cfg(not(windows))]
+    let uri = format!("file://{uri_path}");
+    assert!(clipboard_paths(&uri).is_some());
+
+    assert_eq!(clipboard_paths("not a path"), None);
+    assert_eq!(clipboard_paths("relative/file.txt"), None);
+    assert_eq!(clipboard_paths(&root.path().display().to_string()), None);
+}
+
+#[test]
+fn builds_index_tree_from_relative_paths() {
+    let tree = build_index_tree(&[
+        "README.md".to_string(),
+        "src/main.rs".to_string(),
+        "src/ui/app.rs".to_string(),
+    ]);
+    assert_eq!(tree.files, vec!["README.md".to_string()]);
+    let src = tree.directories.get("src").expect("src directory");
+    assert_eq!(src.files, vec!["main.rs".to_string()]);
+    let ui = src.directories.get("ui").expect("ui directory");
+    assert_eq!(ui.files, vec!["app.rs".to_string()]);
+}
+
+#[test]
+fn formats_index_sizes() {
+    assert_eq!(format_index_bytes(0), "0 B");
+    assert_eq!(format_index_bytes(1536), "1.5 KB");
+    assert_eq!(format_index_bytes(2 * 1024 * 1024), "2.0 MB");
+}
+
+#[test]
+fn labels_tool_preparation() {
+    assert_eq!(
+        preparing_label("edit_file"),
+        Some("Preparing edit".to_string())
+    );
+    assert_eq!(
+        preparing_label("write_file"),
+        Some("Preparing edit".to_string())
+    );
+    assert_eq!(
+        preparing_label("terminal"),
+        Some("Preparing command".to_string())
+    );
+    assert_eq!(
+        preparing_label("search"),
+        Some("Preparing search".to_string())
+    );
+    assert_eq!(
+        preparing_label("queue_write"),
+        Some("Preparing queue update".to_string())
+    );
+    assert_eq!(
+        preparing_label("mcp__ssh-mcp__bash"),
+        Some("Preparing mcp__ssh-mcp__bash".to_string())
+    );
+    assert_eq!(preparing_label("question"), None);
+}
+
+#[test]
+fn cleans_model_titles_for_file_names() {
+    assert_eq!(
+        clean_title("  \"Fix CRLF parsing\"  "),
+        Some("Fix CRLF parsing".to_string())
+    );
+    assert_eq!(
+        clean_title("Title: Session name"),
+        Some("Session name".to_string())
+    );
+    assert_eq!(clean_title("a/b: c?\nnext"), Some("a b c".to_string()));
+    assert_eq!(clean_title("   \n  "), None);
+    let long = "word ".repeat(40);
+    let cleaned = clean_title(&long).expect("keeps a long title");
+    assert!(cleaned.chars().count() <= TITLE_MAX_CHARS);
+}

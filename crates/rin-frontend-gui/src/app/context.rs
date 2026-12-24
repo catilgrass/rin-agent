@@ -1,0 +1,1187 @@
+//! Context list rendering, fold state, preparing row and context mutations.
+
+use super::*;
+
+pub(super) fn context_list_for(session: &Session) -> ListState {
+    let list = ListState::new(
+        session.elements.len() + CONTEXT_TRAILING_ITEMS,
+        ListAlignment::Bottom,
+        px(CONTEXT_OVERDRAW),
+    );
+    list.set_follow_mode(FollowMode::Tail);
+    list
+}
+
+pub(super) fn default_fold(element: &Element) -> FoldState {
+    match element.kind {
+        ElementKind::User | ElementKind::Assistant => FoldState::Expanded,
+        ElementKind::Thinking => FoldState::Half,
+        ElementKind::ToolCall | ElementKind::ToolResult => {
+            let (summary, _) = content::split_tool_body(&element.body);
+            let name = summary.split_whitespace().next().unwrap_or_default();
+            let expanded = (name == "terminal" && element.kind == ElementKind::ToolCall)
+                || summary.contains("FAILED")
+                || summary.contains("cancelled")
+                || summary.contains("denied");
+            if expanded {
+                FoldState::Expanded
+            } else {
+                FoldState::Collapsed
+            }
+        }
+        _ => FoldState::Collapsed,
+    }
+}
+
+pub(super) const fn preview_edge(kind: ElementKind) -> content::PreviewEnd {
+    match kind {
+        ElementKind::Thinking => content::PreviewEnd::Tail,
+        _ => content::PreviewEnd::Head,
+    }
+}
+
+/// Text of the error bar, including how many retries ran for a failed request.
+pub(super) fn error_display(message: &str, retry: Option<&RequestRetry>) -> String {
+    match retry {
+        Some(retry) if retry.active => format!(
+            "{message} (retrying {} of {})",
+            retry.tried.saturating_add(1).min(retry.limit),
+            retry.limit
+        ),
+        Some(retry) => format!("{message} (retried {} of {})", retry.tried, retry.limit),
+        None => message.to_string(),
+    }
+}
+
+/// Whether a half-folded preview holds enough text to fill its lines.
+///
+/// Locking the height once it fills keeps streaming text from resizing the
+/// row as the tail window slides across line breaks.
+pub(super) fn preview_fills_area(body: &str, text: &str) -> bool {
+    let lines = body.lines().filter(|line| !line.trim().is_empty()).count();
+    lines >= PREVIEW_LINES || text.chars().count() > PREVIEW_CHARS
+}
+
+pub(super) fn task_time_hint(started: Instant) -> Option<String> {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    (ms > TASK_TIME_HINT_MS).then(|| {
+        hint_body(
+            "Time",
+            &format!("The task took {}.", format_duration_ms(ms)),
+        )
+    })
+}
+
+pub(super) fn time_gap_hint(timing: Timing) -> Option<String> {
+    let gap = timing.since_ms?;
+    (gap > IDLE_TIME_HINT_MS).then(|| {
+        hint_body(
+            "Time",
+            &format!(
+                "The user started a new session {} after the previous session ended.",
+                format_duration_ms(gap)
+            ),
+        )
+    })
+}
+
+pub(super) fn hint_title(body: &str) -> &str {
+    let (title, _) = split_hint_body(body);
+    if title.is_empty() { "Hint" } else { title }
+}
+
+pub(super) fn stamp_element_timing(elements: &[Element], element: &mut Element) {
+    if element.timing.is_some() {
+        return;
+    }
+    let at_ms = now_ms();
+    let since_ms = if matches!(element.kind, ElementKind::User | ElementKind::Answer) {
+        elements
+            .iter()
+            .rev()
+            .find_map(|element| element.timing)
+            .map(|timing| at_ms.saturating_sub(timing.at_ms))
+    } else {
+        None
+    };
+    element.timing = Some(Timing::at(at_ms, since_ms));
+}
+
+pub(super) fn last_terminal_command_ms(session: &Session) -> Option<u64> {
+    session
+        .elements
+        .iter()
+        .rev()
+        .filter(|element| element.kind == ElementKind::ToolResult)
+        .find(|element| {
+            element
+                .body
+                .lines()
+                .next()
+                .is_some_and(|line| line.split_whitespace().next() == Some("terminal"))
+        })
+        .and_then(|element| element.timing.map(|timing| timing.at_ms))
+}
+
+pub(super) fn pinned_title_index(
+    count: usize,
+    item_ix: usize,
+    offset_in_item: Pixels,
+    header_pad: Pixels,
+) -> Option<usize> {
+    (item_ix < count && offset_in_item > header_pad).then_some(item_ix)
+}
+
+pub(super) fn preparing_label(tool: &str) -> Option<String> {
+    match tool {
+        "edit_file" | "write_file" => Some("Preparing edit".to_string()),
+        "terminal" => Some("Preparing command".to_string()),
+        "read_file" => Some("Preparing read".to_string()),
+        "search" => Some("Preparing search".to_string()),
+        "queue_read" | "queue_write" => Some("Preparing queue update".to_string()),
+        "question" => None,
+        other => Some(format!("Preparing {other}")),
+    }
+}
+
+impl RinView {
+    pub(super) fn refresh_usage_tail(&self) {
+        let tail = usage_tail_for(&self.session);
+        self.usage.borrow_mut().set_tail(tail);
+    }
+
+    pub(super) fn on_jump_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.stick = true;
+        self.context_list.scroll_to_end();
+        cx.notify();
+    }
+
+    pub(super) fn on_request_delete(
+        &mut self,
+        target: DeleteTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.live.is_some() {
+            return;
+        }
+        self.commit_edit(cx);
+        self.delete_confirm = Some(target);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.delete_confirm.take().is_some() {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.delete_confirm.take() else {
+            return;
+        };
+        match target {
+            DeleteTarget::Element(index) => {
+                if self.remove_context_element(index).is_some() {
+                    self.folds.clear();
+                    if self
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|pending| index <= pending.element)
+                    {
+                        self.pending_question = None;
+                        self.selected_options.clear();
+                    }
+                    self.save_current_session(cx);
+                }
+            }
+        }
+        self.editing = None;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        if self.stick {
+            self.context_list.scroll_to_end();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_session(&mut self, session: Session) {
+        self.session = session;
+        self.pending_attachments.clear();
+        self.model_picker = MenuState::Closed;
+        self.effort_menu = MenuState::Closed;
+        self.refresh_skills();
+        self.slash.dismissed = false;
+        self.usage.borrow_mut().reset(&self.session);
+        self.refresh_usage_tail();
+        self.context_list
+            .reset(self.session.elements.len() + CONTEXT_TRAILING_ITEMS);
+        self.context_list.set_follow_mode(FollowMode::Tail);
+    }
+
+    pub(super) fn refresh_context_item(&self, index: usize) {
+        if index < self.context_list.item_count() {
+            self.context_list.remeasure_items(index..index + 1);
+        }
+    }
+
+    pub(super) fn refresh_tail_item(&self, slot: usize) {
+        self.refresh_context_item(self.session.elements.len() + slot);
+    }
+
+    pub(super) fn insert_context_element(&mut self, index: usize, element: Element) {
+        let index = index.min(self.session.elements.len());
+        self.session.elements.insert(index, element);
+        if let Some(inserted) = self.session.elements.get(index) {
+            self.usage.borrow_mut().insert(index, inserted);
+        }
+        self.context_list.splice(index..index, 1);
+    }
+
+    pub(super) fn append_context_element(
+        &mut self,
+        kind: ElementKind,
+        round: Option<u32>,
+        body: impl Into<String>,
+    ) -> usize {
+        self.append_context_element_with(Element::new(kind, round, body))
+    }
+
+    pub(super) fn append_context_element_with(&mut self, mut element: Element) -> usize {
+        stamp_element_timing(&self.session.elements, &mut element);
+        let index = self.session.elements.len();
+        self.insert_context_element(index, element);
+        index
+    }
+
+    pub(super) fn next_user_timing(&self) -> Timing {
+        let at_ms = now_ms();
+        let since_ms = self
+            .session
+            .elements
+            .iter()
+            .rev()
+            .find_map(|element| element.timing)
+            .map(|timing| at_ms.saturating_sub(timing.at_ms));
+        Timing::at(at_ms, since_ms)
+    }
+
+    pub(super) fn remove_context_element(&mut self, index: usize) -> Option<Element> {
+        if index >= self.session.elements.len() {
+            return None;
+        }
+        self.context_list.splice(index..index + 1, 0);
+        let removed = self.session.elements.remove(index);
+        self.usage.borrow_mut().remove(index);
+        Some(removed)
+    }
+
+    pub(super) fn replace_context_body(&mut self, index: usize, body: String) {
+        let Some(element) = self.session.elements.get_mut(index) else {
+            return;
+        };
+        element.body = body;
+        if let Some(element) = self.session.elements.get(index) {
+            self.usage.borrow_mut().replace(index, element);
+        }
+        self.refresh_context_item(index);
+    }
+
+    pub(super) fn append_context_text(&mut self, index: usize, text: &str) {
+        let Some(element) = self.session.elements.get_mut(index) else {
+            return;
+        };
+        element.body.push_str(text);
+        self.usage.borrow_mut().append(index, text);
+        self.refresh_context_item(index);
+    }
+
+    pub(super) fn clear_pending_confirm(&mut self) {
+        if self.pending_confirm.take().is_some() {
+            self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
+        }
+    }
+
+    pub(super) fn set_pending_confirm(&mut self, confirm: PendingConfirm) {
+        self.pending_confirm = Some(confirm);
+        self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
+    }
+
+    pub(super) fn fold_state(&self, index: usize, element: &Element) -> FoldState {
+        self.folds
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| default_fold(element))
+    }
+
+    pub(super) fn cycle_fold(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(element) = self.session.elements.get(index) else {
+            return;
+        };
+        let next = self.fold_state(index, element).next();
+        self.folds.insert(index, next);
+        self.refresh_context_item(index);
+        if self.stick {
+            self.context_list.scroll_to_end();
+        }
+        cx.notify();
+    }
+
+    /// Text of the transient preparing hint shown above the tail divider.
+    pub(super) fn preparing_status(&self) -> Option<String> {
+        if self.compact_stream.is_some() {
+            return Some("Compacting context".to_string());
+        }
+        let tool = self.live.as_ref()?.preparing.as_deref()?;
+        preparing_label(tool)
+    }
+
+    pub(super) fn render_context_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let mono = theme::mono(cx);
+        let element_count = self.session.elements.len();
+        if let Some(element) = self.session.elements.get(index) {
+            return self.render_element(&mono, index, element, cx);
+        }
+        match index - element_count {
+            CONTEXT_TAIL_ITEM => Self::request_tail(Scale(self.zoom), self.preparing_status()),
+            CONTEXT_ERROR_ITEM => self.render_error(cx),
+            CONTEXT_CONFIRM_ITEM => self.render_confirm_bar(&mono, cx),
+            CONTEXT_INPUT_ITEM => self.render_input_box(window, cx),
+            CONTEXT_ASSISTANT_ITEM => self.render_assistant_config(cx),
+            _ => div().into_any_element(),
+        }
+    }
+
+    pub(super) fn render_pinned_header(
+        &self,
+        mono: &SharedString,
+        inset: Pixels,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let s = Scale(self.zoom);
+        let offset = self.context_list.logical_scroll_top();
+        let index = pinned_title_index(
+            self.session.elements.len(),
+            offset.item_ix,
+            offset.offset_in_item,
+            s.px(8.),
+        )?;
+        let element = self.session.elements.get(index)?;
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == EditTarget::Element(index));
+        if editing {
+            return None;
+        }
+        let fold = self.fold_state(index, element);
+        let is_tool = matches!(
+            element.kind,
+            ElementKind::ToolCall | ElementKind::ToolResult
+        );
+        let header = if is_tool {
+            self.tool_header(mono, index, element, fold, ("pinned-fold", index), cx)
+        } else {
+            let label = if element.kind == ElementKind::Hint {
+                hint_title(&element.body).to_owned()
+            } else {
+                Self::element_label(element.kind).to_owned()
+            };
+            Self::fold_title(
+                s,
+                index,
+                &label,
+                fold,
+                element.timing.and_then(|timing| timing.since_ms),
+                ("pinned-fold-head", index),
+                cx,
+            )
+        };
+        Some(
+            div()
+                .id("pinned-header")
+                .absolute()
+                .top_0()
+                .left(inset)
+                .right(inset)
+                .flex()
+                .flex_col()
+                .py(s.px(6.))
+                .pl(s.px(38.))
+                .pr(s.px(16.))
+                .bg(rgb(theme::bg_editor()))
+                .border_b_1()
+                .border_color(rgb(theme::line()))
+                .block_mouse_except_scroll()
+                .child(header)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_element(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let row_id = view_id("el", index, 0);
+        let editing = self
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == EditTarget::Element(index));
+        let icon = Self::element_icon(element.kind);
+        let label = if element.kind == ElementKind::Hint {
+            hint_title(&element.body).to_owned()
+        } else {
+            Self::element_label(element.kind).to_owned()
+        };
+        let fold = self.fold_state(index, element);
+        let is_tool = matches!(
+            element.kind,
+            ElementKind::ToolCall | ElementKind::ToolResult
+        );
+        let body = if editing {
+            self.render_editor(s, is_tool, cx)
+        } else if is_tool {
+            self.element_body(mono, index, element, fold, cx)
+        } else {
+            self.folded_body(mono, index, element, &label, fold, cx)
+        };
+        let target = DeleteTarget::Element(index);
+        let tip = SharedString::from(format!("{label}: {}. Click to fold.", fold.name()));
+        let gutter = Self::gutter_icon(s, ("gutter", index), icon, tip)
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.cycle_fold(index, cx);
+            }))
+            .into_any_element();
+        let actions = if self.live.is_none() {
+            vec![
+                Self::fork_action_button(s, view_id("fork", index, 0), row_id.clone(), index, cx),
+                Self::edit_action_button(
+                    s,
+                    view_id("edit", index, 0),
+                    row_id.clone(),
+                    EditTarget::Element(index),
+                    editing,
+                    cx,
+                ),
+                Self::delete_action_button(
+                    s,
+                    view_id("delete", index, 0),
+                    row_id.clone(),
+                    target,
+                    self.delete_confirm == Some(target),
+                    cx,
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        let popup = (self.delete_confirm == Some(target)).then(|| Self::delete_popup(s, cx));
+        Self::element_row(s, row_id, gutter, actions, body, None, popup)
+    }
+
+    pub(super) fn element_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        fold: FoldState,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let (thinking_fade, assistant_fade) = self.live_fades(index);
+        let md = |slot: usize, text: &str, fade: bool| {
+            self.markdown(view_id("md", index, slot), text, fade)
+        };
+        match element.kind {
+            ElementKind::System | ElementKind::Skills | ElementKind::Mcp => {
+                md(0, &element.body, false)
+            }
+            ElementKind::User => {
+                let mut body = vec![md(0, &element.body, false)];
+                if !element.attachments.is_empty() {
+                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .children(body)
+                    .into_any_element()
+            }
+            ElementKind::Thinking => div()
+                .opacity(0.78)
+                .italic()
+                .child(md(0, &element.body, thinking_fade))
+                .into_any_element(),
+            ElementKind::Hint => {
+                let (_, detail) = split_hint_body(&element.body);
+                md(0, detail, false)
+            }
+            ElementKind::Assistant => {
+                self.assistant_body(mono, index, &element.body, assistant_fade)
+            }
+            ElementKind::ToolCall | ElementKind::ToolResult => {
+                self.tool_body(mono, index, element, fold, cx)
+            }
+            ElementKind::Question => self.question_body(index, &element.body, cx),
+            ElementKind::Answer => {
+                let mut body = vec![Self::answer_body(s, &element.body)];
+                if !element.attachments.is_empty() {
+                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .children(body)
+                    .into_any_element()
+            }
+        }
+    }
+
+    pub(super) fn folded_body(
+        &self,
+        mono: &SharedString,
+        index: usize,
+        element: &Element,
+        label: &str,
+        fold: FoldState,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let s = Scale(self.zoom);
+        let title = Self::fold_title(
+            s,
+            index,
+            label,
+            fold,
+            element.timing.and_then(|timing| timing.since_ms),
+            ("fold-head", index),
+            cx,
+        );
+        let mut container = div().flex().flex_col().w_full().child(title);
+        match fold {
+            FoldState::Collapsed => {}
+            FoldState::Half => {
+                let preview_body = if element.kind == ElementKind::Hint {
+                    split_hint_body(&element.body).1
+                } else {
+                    element.body.as_str()
+                };
+                let text = content::preview(
+                    preview_body,
+                    preview_edge(element.kind),
+                    PREVIEW_LINES,
+                    PREVIEW_CHARS,
+                );
+                if !text.is_empty() {
+                    let preview = div()
+                        .mt(s.px(4.))
+                        .w_full()
+                        .overflow_hidden()
+                        .line_clamp(PREVIEW_LINES)
+                        .text_ellipsis()
+                        .text_size(s.px(PREVIEW_TEXT_SIZE))
+                        .line_height(s.px(PREVIEW_LINE_HEIGHT))
+                        .text_color(tone(theme::fg(), 0.58));
+                    // A filled preview keeps a fixed height so streaming text
+                    // reflow does not resize the row on every delta.
+                    let preview = if preview_fills_area(preview_body, &text) {
+                        preview.h(s.px(PREVIEW_HEIGHT))
+                    } else {
+                        preview
+                    };
+                    container = container.child(preview.child(text));
+                }
+            }
+            FoldState::Expanded => {
+                container = container.child(self.element_body(mono, index, element, fold, cx));
+            }
+        }
+        container.into_any_element()
+    }
+
+    pub(super) fn fold_title(
+        s: Scale,
+        index: usize,
+        label: &str,
+        fold: FoldState,
+        since_ms: Option<u64>,
+        id: impl Into<ElementId>,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let caret = if fold == FoldState::Collapsed {
+            icons::caret_right()
+        } else {
+            icons::caret_down()
+        };
+        let mono = theme::mono(cx);
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
+            .w_full()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.cycle_fold(index, cx);
+            }))
+            .child(caret.size(s.px(9.)).text_color(tone(theme::fg(), 0.45)))
+            .child(
+                div()
+                    .text_size(s.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tone(theme::fg(), 0.6))
+                    .child(label.to_owned()),
+            )
+            .when_some(since_ms, |row, since_ms| {
+                row.child(div().flex_1())
+                    .child(Self::timing_label(s, &mono, since_ms))
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn timing_label(s: Scale, mono: &SharedString, since_ms: u64) -> AnyElement {
+        div()
+            .flex_none()
+            .font_family(mono.clone())
+            .text_size(s.px(10.5))
+            .text_color(tone(theme::fg(), 0.5))
+            .child(format_since_ms(since_ms))
+            .into_any_element()
+    }
+
+    pub(super) fn element_icon(kind: ElementKind) -> Svg {
+        match kind {
+            ElementKind::System => icons::gear_six(),
+            ElementKind::Skills => icons::books(),
+            ElementKind::Mcp => icons::hard_drives(),
+            ElementKind::User => icons::user(),
+            ElementKind::Assistant => icons::sparkle(),
+            ElementKind::Thinking => icons::brain(),
+            ElementKind::ToolCall => icons::wrench(),
+            ElementKind::ToolResult => icons::file_text(),
+            ElementKind::Question => icons::question(),
+            ElementKind::Answer => icons::check_square(),
+            ElementKind::Hint => icons::info(),
+        }
+    }
+
+    pub(super) const fn element_label(kind: ElementKind) -> &'static str {
+        match kind {
+            ElementKind::System => "System prompt",
+            ElementKind::Skills => "Skill index",
+            ElementKind::Mcp => "MCP usage",
+            ElementKind::User => "User",
+            ElementKind::Assistant => "Assistant",
+            ElementKind::Thinking => "Thinking",
+            ElementKind::ToolCall => "Tool call",
+            ElementKind::ToolResult => "Tool result",
+            ElementKind::Question => "Question",
+            ElementKind::Answer => "Answer",
+            ElementKind::Hint => "Hint",
+        }
+    }
+
+    pub(super) fn request_tail(s: Scale, status: Option<String>) -> AnyElement {
+        let divider = div()
+            .group("req-tail")
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .w_full()
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::line())))
+            .child(
+                icons::plugs_connected()
+                    .size(s.px(10.))
+                    .text_color(tone(theme::fg(), 0.4))
+                    .group_hover("req-tail", |style| style.text_color(tone(theme::fg(), 0.9))),
+            )
+            .child(div().flex_1().h(px(1.)).bg(rgb(theme::line())))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom_full()
+                    .mb(s.px(2.))
+                    .p(s.px(6.))
+                    .px(s.px(8.))
+                    .rounded(s.px(4.))
+                    .bg(rgb(theme::bg_raised()))
+                    .border_1()
+                    .border_color(rgb(theme::line_strong()))
+                    .shadow_lg()
+                    .text_size(s.px(11.5))
+                    .text_color(rgb(theme::fg_dim()))
+                    .opacity(0.)
+                    .group_hover("req-tail", |style| style.opacity(1.))
+                    .child(sample::TAIL_NOTE),
+            );
+        div()
+            .id("req-tail")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .pt(s.px(10.))
+            .pb(s.px(6.))
+            .pl(s.px(6.))
+            .pr(s.px(16.))
+            .when_some(status, |tail, text| {
+                tail.child(div().mb(s.px(6.)).child(Self::preparing_row(s, &text)))
+            })
+            .child(divider)
+            .into_any_element()
+    }
+
+    /// Builds the collapsed-row preparing hint shown above the tail divider.
+    pub(super) fn preparing_row(s: Scale, text: &str) -> AnyElement {
+        let spinner = icons::circle_notch()
+            .size(s.px(14.))
+            .text_color(rgb(theme::accent()))
+            .with_timed_transformation(
+                TimedTransformation::rotation(PREPARING_SPIN, Transformation::default())
+                    .with_max_fps(30.),
+            );
+        let chevron = icons::caret_right()
+            .size(s.px(9.))
+            .text_color(tone(theme::fg(), 0.45));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(4.))
+            .w_full()
+            .min_w_0()
+            .h(s.px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(s.px(28.))
+                    .child(spinner),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(5.))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(chevron)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Self::preparing_text(s, text))
+                            .child(Self::preparing_dots(s)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn preparing_text(s: Scale, text: &str) -> AnyElement {
+        let chars: Vec<char> = text.chars().take(PREPARING_CHARS_MAX).collect();
+        let count = f32::from(u16::try_from(chars.len().max(1)).unwrap_or(u16::MAX));
+        let base = tone(theme::fg(), 0.55);
+        let highlight = Hsla::from(rgb(theme::fg_strong()));
+        let animation = Animation::new(PREPARING_SHEEN)
+            .repeat_synced()
+            .with_max_fps(30.);
+        let glyphs = chars.into_iter().enumerate().map(move |(index, ch)| {
+            let offset = f32::from(u16::try_from(index).unwrap_or(u16::MAX)) / count;
+            let text = if ch == ' ' {
+                "\u{a0}".to_string()
+            } else {
+                ch.to_string()
+            };
+            let glyph = div()
+                .flex_none()
+                .text_size(s.px(11.5))
+                .line_height(s.px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(base)
+                .child(text);
+            glyph.with_animation(
+                ("preparing-glyph", index),
+                animation.clone(),
+                move |glyph, value| {
+                    let phase = (value - offset).rem_euclid(1.0);
+                    let glow = if phase < PREPARING_SHEEN_WIDTH {
+                        (std::f32::consts::PI * phase / PREPARING_SHEEN_WIDTH).sin()
+                    } else {
+                        0.0
+                    };
+                    glyph.text_color(base.blend(highlight.opacity(glow * 0.85)))
+                },
+            )
+        });
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .children(glyphs)
+            .into_any_element()
+    }
+
+    pub(super) fn preparing_dots(s: Scale) -> AnyElement {
+        let base = tone(theme::fg(), 0.55);
+        let animation = Animation::new(PREPARING_DOTS).repeat_synced().with_steps(4);
+        let dot = |index: usize, threshold: f32| {
+            let dot = div()
+                .flex_none()
+                .text_size(s.px(11.5))
+                .line_height(s.px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(base)
+                .child(".");
+            if index == 0 {
+                return dot.into_any_element();
+            }
+            dot.with_animation(
+                ("preparing-dot", index),
+                animation.clone(),
+                move |dot, value| dot.opacity(if value + 0.01 >= threshold { 1.0 } else { 0.0 }),
+            )
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .child(dot(0, 0.0))
+            .child(dot(1, 0.25))
+            .child(dot(2, 0.5))
+            .into_any_element()
+    }
+
+    pub(super) fn render_error(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let Some(message) = self.error.as_deref() else {
+            return div().into_any_element();
+        };
+        let text = error_display(message, self.retry.as_ref());
+        let dismiss = with_tooltip(
+            Self::small_icon_button(s, "error-dismiss", icons::x(), tone(theme::fg(), 0.6)),
+            "Dismiss",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.clear_error();
+            cx.notify();
+        }));
+        let add_retries = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "error-add-retries",
+                icons::arrow_clockwise(),
+                tone(theme::fg(), 0.7),
+            ),
+            "Add 3 retries",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.on_add_retries(window, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(6.))
+            .flex_none()
+            .w_full()
+            .px(s.px(14.))
+            .py(s.px(6.))
+            .border_t_1()
+            .border_color(rgb(theme::line()))
+            .bg(tone(theme::red(), 0.06))
+            .child(
+                icons::warning()
+                    .size(s.px(13.))
+                    .flex_none()
+                    .mt(s.px(1.))
+                    .text_color(tone(theme::red(), 0.9)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(s.px(11.5))
+                    .text_color(tone(theme::red(), 0.95))
+                    .child(text),
+            )
+            .when(self.retry.is_some(), |row| row.child(add_retries))
+            .child(dismiss)
+            .into_any_element()
+    }
+
+    pub(super) fn fork_action_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        index: usize,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.fork_session_at(Some(index), window, cx);
+            }))
+            .child(
+                icons::git_fork()
+                    .size(s.px(11.))
+                    .text_color(tone(theme::fg(), 0.55)),
+            );
+        with_tooltip(button, "Fork from this element").into_any_element()
+    }
+
+    pub(super) fn delete_action_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        target: DeleteTarget,
+        active: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let color: Hsla = if active {
+            rgb(theme::red()).into()
+        } else {
+            tone(theme::fg(), 0.55)
+        };
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .when(!active, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.on_request_delete(target, window, cx);
+            }))
+            .child(icons::trash().size(s.px(11.)).text_color(color));
+        with_tooltip(button, "Delete block").into_any_element()
+    }
+
+    pub(super) fn delete_popup(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let cancel = with_tooltip(
+            Self::small_icon_button(s, "delete-cancel", icons::x(), tone(theme::fg(), 0.6)),
+            "Cancel (Esc)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cancel_delete(window, cx);
+        }));
+        let confirm = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "delete-confirm",
+                icons::trash(),
+                rgb(theme::red()).into(),
+            ),
+            "Delete (Enter)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.confirm_delete(window, cx);
+        }));
+        div()
+            .occlude()
+            .absolute()
+            // Sit just left of the row actions so the delete button stays visible.
+            .right(s.px(72.))
+            .top(s.px(4.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(2.))
+            .p(s.px(2.))
+            .rounded(s.px(5.))
+            .bg(rgb(theme::bg_raised()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .shadow_lg()
+            .child(cancel)
+            .child(confirm)
+            .into_any_element()
+    }
+
+    pub(super) fn edit_action_button(
+        s: Scale,
+        id: SharedString,
+        group: SharedString,
+        target: EditTarget,
+        active: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let color: Hsla = if active {
+            rgb(theme::accent()).into()
+        } else {
+            tone(theme::fg(), 0.55)
+        };
+        let tip = "Edit element";
+        let button = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(s.px(16.))
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .when(!active, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.on_begin_edit(target, window, cx);
+            }))
+            .child(icons::pencil_simple().size(s.px(11.)).text_color(color));
+        with_tooltip(button, tip).into_any_element()
+    }
+
+    pub(super) fn render_jump_button(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let button = div()
+            .id("jump-btn")
+            .absolute()
+            .right(s.px(14.))
+            .bottom(s.px(14.))
+            .size(s.px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(s.px(14.))
+            .bg(rgb(theme::bg_raised()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .shadow_lg()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
+            .on_click(cx.listener(Self::on_jump_click))
+            .child(
+                icons::arrow_down()
+                    .size(s.px(14.))
+                    .text_color(tone(theme::fg(), 0.65)),
+            );
+        with_tooltip(button, "Jump to bottom").into_any_element()
+    }
+
+    pub(super) fn element_row(
+        s: Scale,
+        group: SharedString,
+        gutter: AnyElement,
+        actions: Vec<AnyElement>,
+        body: AnyElement,
+        opacity: Option<f32>,
+        popup: Option<AnyElement>,
+    ) -> AnyElement {
+        let row = div()
+            .id(group.clone())
+            .group(group)
+            .relative()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(s.px(4.))
+            .flex_none()
+            .w_full()
+            .py(s.px(8.))
+            .pl(s.px(6.))
+            .pr(s.px(16.));
+        let row = match opacity {
+            Some(opacity) => row.opacity(opacity),
+            None => row,
+        };
+        row.hover(|style| style.bg(theme::row_hover()))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(s.px(28.))
+                    .pt(s.px(3.))
+                    .child(gutter),
+            )
+            .child(div().flex().flex_col().flex_1().min_w_0().child(body))
+            .when(!actions.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s.px(2.))
+                        .flex_none()
+                        .pt(s.px(1.))
+                        .children(actions),
+                )
+            })
+            .when_some(popup, gpui::ParentElement::child)
+            .into_any_element()
+    }
+
+    pub(super) fn gutter_icon(
+        s: Scale,
+        id: impl Into<ElementId>,
+        icon: Svg,
+        tip: SharedString,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .rounded(s.px(3.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .child(icon.size(s.px(14.)).text_color(tone(theme::fg(), 0.55)))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    }
+}
