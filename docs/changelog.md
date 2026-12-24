@@ -29,6 +29,7 @@ All notable changes to this project will be documented in this file.
 - Align the preparing status row with the context rows above the Tail additions line
 - Remove empty session folders after deleting, moving or renaming sessions
 - Replace session, config, attachment and tool files atomically through a temporary sibling and rename
+- Scroll the conversation when the mouse wheel is over the side margins
 
 ## [0.2.0] - 2026-12-23
 

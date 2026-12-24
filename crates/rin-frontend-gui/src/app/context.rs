@@ -417,6 +417,7 @@ impl RinView {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(Self::smooth_scroll_canvas(cx))
             .child(
                 div()
                     .id("context")
@@ -447,7 +448,6 @@ impl RinView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(Self::smooth_scroll_canvas(cx))
                             .child(
                                 gpui::list(
                                     self.context_list.clone(),
