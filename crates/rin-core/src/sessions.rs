@@ -149,8 +149,8 @@ pub fn new_session_draft_path(root: &Path) -> PathBuf {
 /// `name` may contain `/` folder separators, so `parser/fix` moves the session
 /// into the `parser` folder and renames it to `fix`. Missing folders are
 /// created. Duplicate names receive a numeric suffix such as `name-2.md`.
-/// Folders left empty by the move are removed. Naming the session after its
-/// current path returns the original path unchanged.
+/// Empty folders under `root` are removed after the move. Naming the session
+/// after its current path returns the original path unchanged.
 ///
 /// # Errors
 ///
@@ -163,9 +163,9 @@ pub fn rename_session(root: &Path, path: &Path, name: &str) -> Result<PathBuf, S
 
 /// Moves a session file into `dir`, keeping its file name.
 ///
-/// Duplicate names receive a numeric suffix such as `name-2.md`. Folders left
-/// empty by the move are removed. Moving a session into its current directory
-/// returns the original path unchanged.
+/// Duplicate names receive a numeric suffix such as `name-2.md`. Empty folders
+/// under `root` are removed after the move. Moving a session into its current
+/// directory returns the original path unchanged.
 ///
 /// # Errors
 ///
@@ -200,20 +200,25 @@ pub fn session_relative_path(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Deletes a session file, treating a missing file as already deleted.
+/// Deletes a session file, treating a missing file as already deleted, and
+/// removes empty folders under `root`.
 ///
 /// # Errors
 ///
 /// Returns an error message when the file exists but cannot be removed.
-pub fn delete_session(path: &Path) -> Result<(), String> {
+pub fn delete_session(root: &Path, path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "Cannot delete session `{}`: {error}",
-            path.display()
-        )),
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot delete session `{}`: {error}",
+                path.display()
+            ));
+        }
     }
+    prune_empty_folders(root);
+    Ok(())
 }
 
 /// Splits a session name such as `parser/fix` into folder names and the leaf
@@ -266,26 +271,41 @@ fn move_session_to(root: &Path, path: &Path, dir: &Path, leaf: &str) -> Result<P
     fs::create_dir_all(dir)
         .map_err(|error| format!("Cannot create session folder `{}`: {error}", dir.display()))?;
     let target = unique_session_path(dir, leaf);
-    fs::rename(path, &target).map_err(|error| {
-        format!(
+    if let Err(error) = fs::rename(path, &target) {
+        prune_empty_folders(root);
+        return Err(format!(
             "Cannot move session `{}` to `{}`: {error}",
             path.display(),
             target.display()
-        )
-    })?;
-    prune_empty_parents(root, path);
+        ));
+    }
+    prune_empty_folders(root);
     Ok(target)
 }
 
-/// Removes folders left empty after a session moved out of them, stopping at
-/// `root` and at the first folder that still holds entries.
-fn prune_empty_parents(root: &Path, path: &Path) {
-    let mut dir = path.parent();
-    while let Some(parent) = dir {
-        if parent == root || !parent.starts_with(root) || fs::remove_dir(parent).is_err() {
-            break;
+/// Keeps the session tree free of visible empty folders after sessions leave
+/// them, walking depth first so a nested empty chain disappears together.
+/// Hidden entries stay untouched because the session tree never displays them,
+/// and removal failures are ignored because they only mean a folder is still
+/// in use.
+fn prune_empty_folders(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
         }
-        dir = parent.parent();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        prune_empty_folders(&path);
+        let _ = fs::remove_dir(&path);
     }
 }
 
@@ -493,9 +513,35 @@ mod tests {
         assert!(rename_session(root.path(), &suffixed, "  ").is_err());
         assert!(rename_session(root.path(), &suffixed, "a/../b").is_err());
 
-        delete_session(&suffixed).expect("deletes");
+        delete_session(root.path(), &suffixed).expect("deletes");
         assert!(!suffixed.exists());
-        delete_session(&suffixed).expect("ignores a missing file");
+        delete_session(root.path(), &suffixed).expect("ignores a missing file");
+    }
+
+    #[test]
+    fn deletes_sessions_and_prunes_empty_folders_under_root() {
+        let root = tempdir().expect("temp dir");
+        let nested = root.path().join("parser").join("deep");
+        fs::create_dir_all(&nested).expect("creates nested folders");
+        let session = nested.join("fix.md");
+        fs::write(&session, "body").expect("writes session");
+        let empty = root.path().join("empty").join("deeper");
+        fs::create_dir_all(&empty).expect("creates empty nested folders");
+        let occupied = root.path().join("occupied");
+        fs::create_dir_all(&occupied).expect("creates occupied folder");
+        fs::write(occupied.join("notes.txt"), "notes").expect("writes other file");
+        let hidden = root.path().join(".hidden");
+        fs::create_dir_all(&hidden).expect("creates hidden folder");
+        let kept = root.path().join("keep.md");
+        fs::write(&kept, "keep").expect("writes kept session");
+
+        delete_session(root.path(), &session).expect("deletes session");
+        assert!(!session.exists());
+        assert!(!root.path().join("parser").exists());
+        assert!(!root.path().join("empty").exists());
+        assert!(occupied.join("notes.txt").exists());
+        assert!(hidden.exists());
+        assert!(kept.exists());
     }
 
     #[test]
@@ -503,6 +549,8 @@ mod tests {
         let root = tempdir().expect("temp dir");
         let folder = root.path().join("parser");
         fs::create_dir_all(&folder).expect("creates folder");
+        let stale = root.path().join("stale").join("deeper");
+        fs::create_dir_all(&stale).expect("creates stale folders");
         let session = folder.join("fix.md");
         fs::write(&session, "body").expect("writes session");
 
@@ -510,6 +558,7 @@ mod tests {
             rename_session(root.path(), &session, "notes/fix").expect("moves into new folder");
         assert_eq!(moved, root.path().join("notes").join("fix.md"));
         assert!(!folder.exists());
+        assert!(!root.path().join("stale").exists());
         assert_eq!(fs::read_to_string(&moved).expect("reads moved"), "body");
 
         let moved = rename_session(root.path(), &moved, "fix").expect("moves back to root");
@@ -533,6 +582,11 @@ mod tests {
             move_session(root.path(), &moved, &dir).expect("keeps the same folder"),
             moved
         );
+
+        let missing = root.path().join("missing").join("gone.md");
+        let target = root.path().join("target");
+        assert!(move_session(root.path(), &missing, &target).is_err());
+        assert!(!target.exists());
     }
 
     #[test]

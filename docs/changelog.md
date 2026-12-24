@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 - Show `--help` and command-line errors on Windows when started from a terminal
 - Align the preparing status row with the context rows above the Tail additions line
+- Remove empty session folders after deleting, moving or renaming sessions
 
 ## [0.2.0] - 2026-12-23
 

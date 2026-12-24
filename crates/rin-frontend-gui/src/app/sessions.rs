@@ -699,6 +699,10 @@ impl RinView {
         if paths.is_empty() {
             return;
         }
+        let Some(root) = sessions_dir() else {
+            self.show_error("Cannot determine the sessions directory".to_string(), cx);
+            return;
+        };
         let current = self.current_session.clone();
         let deleting_current = current
             .as_ref()
@@ -727,7 +731,7 @@ impl RinView {
         let mut error_message = None;
         let mut removed_current = false;
         for path in paths {
-            match delete_session(path) {
+            match delete_session(&root, path) {
                 Ok(()) => {
                     if current.as_deref() == Some(path.as_path()) {
                         removed_current = true;
