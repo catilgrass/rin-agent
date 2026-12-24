@@ -2,8 +2,9 @@
 
 use super::compact::clean_title;
 use super::context::{
-    default_fold, error_display, exposed_share, hint_title, pinned_title_index, preparing_label,
-    preview_fills_area, share_scroll, smooth_scroll_step, task_time_hint, time_gap_hint,
+    ContextRow, context_rows_for, default_fold, error_display, exposed_share, hint_title,
+    markdown_chunk_ranges, pinned_element_index, preparing_label, preview_fills_area, share_scroll,
+    smooth_scroll_step, task_time_hint, time_gap_hint,
 };
 use super::elements::ansi_highlight_lines;
 use super::input::{clipboard_paths, slash_candidates};
@@ -20,6 +21,7 @@ use rin_core::{
     DeltaKind, Element, ElementKind, Session, Skill, Timing, UiState, WindowStyle, list_sessions,
     new_session_draft_path, tool_result_body,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -450,12 +452,83 @@ fn builds_streamed_terminal_bodies_like_final_output() {
 
 #[test]
 fn pins_the_title_after_the_row_header_crosses_the_top() {
-    assert_eq!(pinned_title_index(2, 0, px(0.), px(8.)), None);
-    assert_eq!(pinned_title_index(2, 0, px(4.), px(8.)), None);
-    assert_eq!(pinned_title_index(2, 0, px(12.), px(8.)), Some(0));
-    assert_eq!(pinned_title_index(2, 1, px(115.), px(8.)), Some(1));
-    assert_eq!(pinned_title_index(2, 2, px(115.), px(8.)), None);
-    assert_eq!(pinned_title_index(1, 1, px(115.), px(8.)), None);
+    let rows = [
+        ContextRow::Element(0),
+        ContextRow::SplitHead(1),
+        ContextRow::SplitBody { index: 1, chunk: 1 },
+        ContextRow::Trailing(0),
+    ];
+    assert_eq!(pinned_element_index(&rows, 0, px(0.), px(8.)), None);
+    assert_eq!(pinned_element_index(&rows, 0, px(4.), px(8.)), None);
+    assert_eq!(pinned_element_index(&rows, 0, px(12.), px(8.)), Some(0));
+    assert_eq!(pinned_element_index(&rows, 1, px(115.), px(8.)), Some(1));
+    assert_eq!(pinned_element_index(&rows, 2, px(0.), px(8.)), Some(1));
+    assert_eq!(pinned_element_index(&rows, 3, px(115.), px(8.)), None);
+    assert_eq!(pinned_element_index(&rows, 9, px(115.), px(8.)), None);
+}
+
+#[test]
+fn splits_long_markdown_at_blank_lines_outside_code_fences() {
+    let short = "# Title\n\nBody";
+    assert_eq!(markdown_chunk_ranges(short), vec![0..short.len()]);
+
+    let block = format!("{}\n", "line\n".repeat(90));
+    let long = block.repeat(3);
+    let ranges = markdown_chunk_ranges(&long);
+    assert!(ranges.len() > 1);
+    let covered: String = ranges
+        .iter()
+        .flat_map(|range| long[range.clone()].lines())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let expected: String = long
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(covered, expected);
+
+    let fence = format!("```\n{}```\n", "code\n\n".repeat(600));
+    assert_eq!(markdown_chunk_ranges(&fence), vec![0..fence.len()]);
+}
+
+#[test]
+fn expands_long_markdown_into_chunk_rows() {
+    let body = "line\n\n".repeat(1_000);
+    let mut session = Session::default();
+    session
+        .elements
+        .push(Element::new(ElementKind::Assistant, None, body));
+    let rows = context_rows_for(&session, &HashMap::new(), None);
+    let chunks = rows
+        .iter()
+        .filter(|row| matches!(row, ContextRow::SplitBody { .. }))
+        .count();
+    assert!(chunks > 0);
+    assert_eq!(rows[0], ContextRow::SplitHead(0));
+
+    let mut folds = HashMap::new();
+    folds.insert(0, FoldState::Half);
+    let folded = context_rows_for(&session, &folds, None);
+    assert_eq!(folded[0], ContextRow::Element(0));
+    assert_eq!(
+        folded
+            .iter()
+            .filter(|row| matches!(row, ContextRow::SplitBody { .. }))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn labels_loaded_skill_bodies_apart_from_the_index() {
+    let index = Element::new(ElementKind::Skills, None, "- `bsc`: compiler");
+    let details = Element::new(
+        ElementKind::Skills,
+        Some(1),
+        "Skill: `bsc`\nPath: `bsc/SKILL.md`\n\n# bsc",
+    );
+    assert_eq!(super::RinView::element_title(&index), "Skill index");
+    assert_eq!(super::RinView::element_title(&details), "Skill details");
 }
 
 #[test]

@@ -23,6 +23,8 @@ All notable changes to this project will be documented in this file.
 - Tell the model to end the input queue with `;;` so the last message sends automatically
 - Stop idle MCP and index polling while their panels are closed and debounce window bounds saving while resizing
 - Change the input queue placeholder to `Messages...`
+- Render long expanded context bodies in virtualized Markdown chunks
+- Label loaded skill bodies `Skill details` and keep `Skill index` for the opening skill list
 
 ### Fixed
 

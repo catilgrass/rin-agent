@@ -73,7 +73,7 @@ mod tests;
 mod top_bar;
 mod window;
 
-use self::context::context_list_for;
+use self::context::{ContextRow, context_list_for, context_rows_for};
 use self::input::{load_skills, queue_content};
 use self::sessions::pinned_directories_or_error;
 #[cfg(debug_assertions)]
@@ -103,6 +103,8 @@ const PREVIEW_TEXT_SIZE: f32 = 12.5;
 const PREVIEW_LINE_HEIGHT: f32 = PREVIEW_TEXT_SIZE * std::f32::consts::GOLDEN_RATIO;
 /// Fixed height of a half-folded preview that already fills its lines.
 const PREVIEW_HEIGHT: f32 = PREVIEW_LINE_HEIGHT * PREVIEW_COUNT as f32;
+/// Width of the three element row action buttons and their gaps.
+const ROW_ACTIONS_WIDTH: f32 = 52.;
 /// Automatic retries after a request ends with an error instead of a stop.
 const AUTO_RETRIES: u32 = 3;
 /// Retries granted by one click of the error bar retry button.
@@ -980,6 +982,7 @@ pub struct RinView {
     slash: SlashCompletion,
     editing: Option<ElementEditor>,
     context_list: ListState,
+    context_rows: Vec<ContextRow>,
     /// Share of the input box kept in the viewport while following growth.
     /// `None` when the input box is out of view, so growth leaves the scroll alone.
     follow_share: Option<f32>,
@@ -1134,7 +1137,8 @@ impl RinView {
         let mcp_configs = mcp::load_configs();
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
-        let context_list = context_list_for(&startup.session);
+        let context_rows = context_rows_for(&startup.session, &HashMap::new(), None);
+        let context_list = context_list_for(context_rows.len());
         let mut usage = sample::UsageCache::new(&startup.session);
         usage.set_tail(usage_tail_for(&startup.session));
         Self::schedule_startup(window, cx, start_minimized);
@@ -1164,6 +1168,7 @@ impl RinView {
             slash: SlashCompletion::new(skills),
             editing: None,
             context_list,
+            context_rows,
             follow_share: Some(1.0),
             smooth_scroll: SmoothScroll::default(),
             live: None,
@@ -1216,11 +1221,7 @@ impl RinView {
         view
     }
 
-    fn schedule_startup(
-        window: &mut Window,
-        cx: &Context<'_, Self>,
-        start_minimized: bool,
-    ) {
+    fn schedule_startup(window: &mut Window, cx: &Context<'_, Self>, start_minimized: bool) {
         // The first frame measures Markdown after the initial scroll request, so one follow-up
         // pass keeps the bottom pinned once the real content height is known.
         cx.on_next_frame(window, move |this, window, cx| {
@@ -1294,6 +1295,7 @@ impl RinView {
 
 impl Render for RinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.sync_context_rows();
         self.sync_follow_state(window, cx);
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);

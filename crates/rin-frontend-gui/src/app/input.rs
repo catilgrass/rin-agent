@@ -57,9 +57,12 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
     candidates
 }
 
+/// First line prefix of an element body that injected one loaded skill.
+pub(super) const SKILL_DETAILS_PREFIX: &str = "Skill: `";
+
 pub(super) fn skill_context_body(skill: &Skill, content: &str) -> String {
     format!(
-        "Skill: `{}`\nPath: `{}`\n\n{}",
+        "{SKILL_DETAILS_PREFIX}{}`\nPath: `{}`\n\n{}",
         skill.name,
         skill.path.display(),
         content.trim()
@@ -702,6 +705,7 @@ impl RinView {
             _subscription: subscription,
         });
         let EditTarget::Element(index) = target;
+        self.sync_context_rows();
         self.refresh_context_item(index);
         self.follow_tail();
         cx.notify();
@@ -742,6 +746,7 @@ impl RinView {
     pub(super) fn cancel_edit(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(editor) = self.editing.take() {
             let EditTarget::Element(index) = editor.target;
+            self.sync_context_rows();
             self.refresh_context_item(index);
             self.follow_tail();
             cx.notify();
