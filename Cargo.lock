@@ -5261,7 +5261,7 @@ dependencies = [
 
 [[package]]
 name = "rin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arg-picker",
  "embed-resource",
@@ -5274,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "rin-backend"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "rin-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -5309,14 +5309,14 @@ dependencies = [
 
 [[package]]
 name = "rin-debugger"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "rin-frontend-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "gpui",
@@ -5328,7 +5328,7 @@ dependencies = [
 
 [[package]]
 name = "rin-frontend-tui"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "ring"
