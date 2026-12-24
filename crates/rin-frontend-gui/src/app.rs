@@ -1068,7 +1068,7 @@ impl RinView {
     ) -> (Entity<TextareaState>, Subscription) {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Queue. Enter sends, Shift+Enter adds a newline.")
+                .placeholder("Messages...")
                 .submit_on_enter(true)
                 .auto_grow(1, usize::MAX)
         });
