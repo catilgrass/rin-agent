@@ -23,7 +23,7 @@ use rin_core::queue::{is_keep_segment, segments};
 use rin_core::tooling::{Shell, shell};
 use rin_core::{
     DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, home_dir, is_ssh_directory,
-    mcp,
+    mcp, write_atomic,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -552,7 +552,7 @@ fn write_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
     {
         return failure("write", &raw, format!("cannot create directory: {error}"));
     }
-    match fs::write(&path, content.as_bytes()) {
+    match write_atomic(&path, content.as_bytes()) {
         Ok(()) => {
             let stamp = record_file(ctx, &path, &content_hash(content.as_bytes()));
             ToolOutcome {
@@ -628,7 +628,7 @@ fn edit_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
             file: None,
         };
     }
-    match fs::write(&path, text.as_bytes()) {
+    match write_atomic(&path, text.as_bytes()) {
         Ok(()) => {
             let stamp = record_file(ctx, &path, &content_hash(text.as_bytes()));
             ToolOutcome {

@@ -6,6 +6,7 @@
 #![deny(clippy::nursery)]
 
 pub mod ansi;
+pub mod atomic;
 pub mod attachments;
 pub mod auth;
 pub mod directories;
@@ -27,6 +28,7 @@ pub mod window;
 pub use ansi::{
     AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, parse_ansi, strip_ansi, tail_ansi,
 };
+pub use atomic::write_atomic;
 pub use attachments::{
     ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, attach_file, attach_image_bytes,
     image_media_type,

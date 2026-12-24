@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::atomic::write_atomic;
 use crate::paths::{config_dir, home_dir};
 
 /// File name of the pinned directory list inside the config directory.
@@ -118,7 +119,7 @@ fn save_pinned_directories_at(path: &Path, entries: &[String]) -> Result<(), Str
     }
     let text = serde_yaml::to_string(entries)
         .map_err(|error| format!("cannot encode pinned directory list: {error}"))?;
-    fs::write(path, text).map_err(|error| {
+    write_atomic(path, text.as_bytes()).map_err(|error| {
         format!(
             "cannot write pinned directory list at `{}`: {error}",
             path.display()

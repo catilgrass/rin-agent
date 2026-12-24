@@ -1,5 +1,6 @@
 //! Session document model: front matter, input block and context elements.
 
+use crate::atomic::write_atomic;
 use crate::attachments::Attachment;
 use crate::mcp::McpRef;
 use crate::timing::Timing;
@@ -661,7 +662,7 @@ impl Session {
             // Rewriting the canonical single-line comments fixes the file and
             // leaves element bodies byte-identical, so provider prompt
             // prefixes and their cache hits stay the same.
-            if let Err(error) = fs::write(path, session.render()) {
+            if let Err(error) = write_atomic(path, session.render().as_bytes()) {
                 eprintln!(
                     "rin: cannot rewrite repaired session `{}`: {error}",
                     path.display()
@@ -677,7 +678,7 @@ impl Session {
     ///
     /// Returns [`DocumentError`] when the file cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), DocumentError> {
-        fs::write(path, self.render())?;
+        write_atomic(path, self.render().as_bytes())?;
         Ok(())
     }
 }

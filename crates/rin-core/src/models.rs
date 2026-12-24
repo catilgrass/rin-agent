@@ -17,6 +17,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atomic::write_atomic;
 use crate::paths::config_dir;
 
 /// File name of the user model configuration inside the config directory.
@@ -333,7 +334,7 @@ fn save_models_config_at(path: &Path, config: &ModelsConfig) -> Result<(), Strin
     let mut text = serde_json::to_string_pretty(config)
         .map_err(|error| format!("cannot encode model config: {error}"))?;
     text.push('\n');
-    fs::write(path, text)
+    write_atomic(path, text.as_bytes())
         .map_err(|error| format!("cannot write model config at `{}`: {error}", path.display()))
 }
 

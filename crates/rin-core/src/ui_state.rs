@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::atomic::write_atomic;
 use crate::paths::config_dir;
 
 /// File name of the persisted UI state inside the config directory.
@@ -210,7 +211,7 @@ fn save_ui_state_at(path: &Path, state: &UiState) -> Result<(), String> {
     }
     let text = serde_yaml::to_string(&state.normalized())
         .map_err(|error| format!("cannot encode UI state: {error}"))?;
-    fs::write(path, text)
+    write_atomic(path, text.as_bytes())
         .map_err(|error| format!("cannot write UI state at `{}`: {error}", path.display()))
 }
 

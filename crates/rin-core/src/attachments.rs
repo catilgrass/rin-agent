@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use crate::atomic::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -179,7 +180,7 @@ fn store_bytes_in_cas(
     };
     let target = directory.join(format!("{digest}{suffix}"));
     if !target.exists() {
-        fs::write(&target, bytes)
+        write_atomic(&target, bytes)
             .map_err(|error| format!("Cannot write `{}`: {error}", target.display()))?;
     }
     Ok((digest, plain_path(&target)))

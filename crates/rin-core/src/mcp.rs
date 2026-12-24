@@ -21,6 +21,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::atomic::write_atomic;
 use crate::directories::is_ssh_directory;
 use crate::paths::config_dir;
 
@@ -509,7 +510,7 @@ fn write_config(dir: &Path, config: &McpConfig) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(config)
         .map_err(|error| format!("cannot encode MCP config `{}`: {error}", config.name))?;
     text.push('\n');
-    fs::write(&path, text)
+    write_atomic(&path, text.as_bytes())
         .map_err(|error| format!("cannot write MCP config `{}`: {error}", path.display()))?;
     Ok(())
 }
