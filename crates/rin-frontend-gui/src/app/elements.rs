@@ -85,63 +85,6 @@ impl RinView {
             .into_any_element()
     }
 
-    pub(super) fn assistant_body(
-        &self,
-        mono: &SharedString,
-        index: usize,
-        body: &str,
-        fade: bool,
-    ) -> AnyElement {
-        let s = Scale(self.zoom);
-        let Some((before, after)) = body.split_once(";;") else {
-            return self.markdown(view_id("md", index, 0), body, fade);
-        };
-        let mut parts: Vec<AnyElement> = Vec::new();
-        if !before.trim().is_empty() {
-            parts.push(self.markdown(view_id("md", index, 0), before, fade));
-        }
-        parts.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(s.px(6.))
-                .my(s.px(7.))
-                .child(
-                    div()
-                        .px(s.px(3.))
-                        .rounded(s.px(3.))
-                        .bg(tone(theme::accent(), 0.13))
-                        .font_family(mono.clone())
-                        .text_size(s.px(10.5))
-                        .text_color(rgb(theme::accent()))
-                        .child(";;"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .border_t_1()
-                        .border_dashed()
-                        .border_color(rgb(theme::line_strong())),
-                )
-                .into_any_element(),
-        );
-        if !after.trim().is_empty() {
-            parts.push(
-                div()
-                    .opacity(0.5)
-                    .child(self.markdown(view_id("md", index, 1), after, fade))
-                    .into_any_element(),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .children(parts)
-            .into_any_element()
-    }
-
     pub(super) fn render_confirm_bar(
         &self,
         mono: &SharedString,

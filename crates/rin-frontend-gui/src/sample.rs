@@ -2,7 +2,7 @@
 
 use rin_core::{
     Element, ElementKind, McpBinding, Permission, Session, attachment_note,
-    canonical_tool_arguments, tooling, truncate_tool_result, visible_assistant_text,
+    canonical_tool_arguments, tooling, truncate_tool_result,
 };
 
 /// Flat token estimate for one image attachment until provider-specific tile
@@ -120,8 +120,6 @@ struct UsageEntry {
     kind: UsageKind,
     ascii: u64,
     other: u64,
-    assistant: bool,
-    hidden: bool,
 }
 
 impl UsageCache {
@@ -171,19 +169,6 @@ impl UsageCache {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        if entry.hidden {
-            return;
-        }
-        let text = if entry.assistant {
-            if let Some((visible, _)) = text.split_once(";;") {
-                entry.hidden = true;
-                visible
-            } else {
-                text
-            }
-        } else {
-            text
-        };
         let (ascii, other) = count_text(text);
         entry.ascii = entry.ascii.saturating_add(ascii);
         entry.other = entry.other.saturating_add(other);
@@ -212,10 +197,7 @@ impl UsageCache {
 }
 
 fn entry_for(element: &Element) -> UsageEntry {
-    let assistant = element.kind == ElementKind::Assistant;
-    let hidden = assistant && element.body.contains(";;");
     let text = match element.kind {
-        ElementKind::Assistant => visible_assistant_text(&element.body).to_string(),
         ElementKind::ToolCall => tool_call_text(&element.body),
         ElementKind::ToolResult => truncate_tool_result(element.body.trim()),
         _ => element.body.trim().to_string(),
@@ -242,8 +224,6 @@ fn entry_for(element: &Element) -> UsageEntry {
         kind: usage_kind_for(element),
         ascii,
         other,
-        assistant,
-        hidden,
     }
 }
 
@@ -434,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn excludes_hidden_reply_tails_and_classifies_context() {
+    fn counts_reply_text_with_breakpoints_and_classifies_context() {
         let mut session = Session::default();
         session.push(ElementKind::Mcp, None, "12345678");
         session.push(
@@ -448,7 +428,7 @@ mod tests {
             "read_file path\n{\"path\":\"a\"}",
         );
         let slices = UsageCache::new(&session).slices(1_000_000);
-        assert_eq!(slices[usage_index(UsageKind::Chat)].tokens, 2);
+        assert_eq!(slices[usage_index(UsageKind::Chat)].tokens, 8);
         assert_eq!(slices[usage_index(UsageKind::Knowledge)].tokens, 2);
         assert!(slices[usage_index(UsageKind::Read)].tokens > 2);
     }
@@ -506,19 +486,19 @@ mod tests {
     }
 
     #[test]
-    fn ignores_appended_text_after_a_reply_breakpoint() {
+    fn counts_appended_reply_text_after_a_breakpoint() {
         let mut session = Session::default();
         session.push(ElementKind::Assistant, Some(1), "before");
         let mut cache = UsageCache::new(&session);
         cache.append(0, " after;;tail");
         assert_eq!(
             cache.slices(1_000_000)[usage_index(UsageKind::Chat)].tokens,
-            3
+            5
         );
         cache.append(0, " more hidden");
         assert_eq!(
             cache.slices(1_000_000)[usage_index(UsageKind::Chat)].tokens,
-            3
+            8
         );
     }
 

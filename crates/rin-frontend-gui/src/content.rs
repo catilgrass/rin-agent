@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use rin_core::queue::find_breakpoint;
+
 /// One choice of a blocking question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionOption {
@@ -280,16 +282,18 @@ pub struct QueueToken {
     pub text: &'static str,
 }
 
-/// Finds `;;` breakpoints and valid leading `/keep` markers in queue text.
+/// Finds unescaped `;;` breakpoints and valid leading `/keep` markers in queue
+/// text.
 ///
 /// Tokens never overlap; scanning resumes after each breakpoint so `;;;`
-/// yields one breakpoint for the first two semicolons.
+/// yields one breakpoint for the first two semicolons. Escaped tokens are
+/// plain text and yield no tokens.
 pub fn queue_tokens(text: &str) -> Vec<QueueToken> {
     let mut tokens = Vec::new();
     let mut segment_start = 0;
     let mut cursor = 0;
     loop {
-        let next = text[cursor..].find(";;").map(|found| cursor + found);
+        let next = find_breakpoint(text, cursor);
         let segment_end = next.unwrap_or(text.len());
         if let Some(range) = keep_marker(text, segment_start, segment_end) {
             tokens.push(QueueToken {
@@ -558,6 +562,22 @@ mod tests {
         assert_eq!(queue_tokens("/keep").first(), None);
         assert_eq!(queue_tokens("/keep ").first(), None);
         assert_eq!(queue_tokens("hello\n/keep a").first(), None);
+    }
+
+    #[test]
+    fn skips_escaped_tokens() {
+        assert_eq!(queue_tokens("\\;;"), vec![]);
+        assert_eq!(queue_tokens("a;\\;b"), vec![]);
+        assert_eq!(queue_tokens("\\/keep a"), vec![]);
+        assert_eq!(queue_tokens("/k\\eep a"), vec![]);
+        assert_eq!(
+            queue_tokens("a\\;;b;;c"),
+            vec![QueueToken {
+                range: 5..7,
+                kind: QueueTokenKind::Breakpoint,
+                text: ";;",
+            }]
+        );
     }
 
     #[test]

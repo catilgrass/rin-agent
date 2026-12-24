@@ -19,6 +19,7 @@ use alacritty_terminal::tty::{
 };
 use alacritty_terminal::vte::ansi::{Color, Processor};
 use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
+use rin_core::queue::{is_keep_segment, segments};
 use rin_core::tooling::{Shell, shell};
 use rin_core::{
     DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, home_dir, is_ssh_directory,
@@ -952,24 +953,14 @@ fn queue_write(
 }
 
 fn only_keep_changed(old: &str, new: &str) -> bool {
-    let old_segments: Vec<&str> = old
-        .split(";;")
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty() && !is_keep_segment(segment))
-        .collect();
-    let new_segments: Vec<&str> = new
-        .split(";;")
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty() && !is_keep_segment(segment))
-        .collect();
-    old_segments == new_segments
+    keep_free_segments(old) == keep_free_segments(new)
 }
 
-fn is_keep_segment(segment: &str) -> bool {
-    let Some(rest) = segment.strip_prefix("/keep") else {
-        return false;
-    };
-    rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
+fn keep_free_segments(text: &str) -> Vec<&str> {
+    segments(text)
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty() && !is_keep_segment(segment))
+        .collect()
 }
 
 fn project_roots(projects: &[String]) -> Vec<PathBuf> {
@@ -2292,6 +2283,11 @@ mod tests {
         assert!(only_keep_changed("/keep goal;;first", "first"));
         assert!(!only_keep_changed("first;;second", "first changed;;second"));
         assert!(!only_keep_changed("first", "first;;added"));
+        assert!(only_keep_changed(
+            "first\\;;second",
+            "/keep goal;;first\\;;second"
+        ));
+        assert!(!only_keep_changed("first\\;;second", "first;;second"));
     }
 
     #[test]

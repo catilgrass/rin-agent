@@ -198,7 +198,7 @@ fn queue_read_spec() -> ToolSpec {
     ToolSpec {
         name: "queue_read".to_string(),
         description:
-            "Read the current user input queue text, including ;; breakpoints and /keep segments."
+            "Read the current user input queue text, including ;; breakpoints, backslash-escaped ;; tokens and /keep segments."
                 .to_string(),
         parameters: json!({"type": "object", "properties": {}}),
     }
@@ -207,7 +207,7 @@ fn queue_read_spec() -> ToolSpec {
 fn queue_write_spec() -> ToolSpec {
     ToolSpec {
         name: "queue_write".to_string(),
-        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to /keep segments, or requires confirmation.".to_string(),
+        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to /keep segments, or requires confirmation. A backslash before ;; or /keep escapes the token so it is sent as literal text.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {

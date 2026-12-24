@@ -751,9 +751,7 @@ impl RinView {
                 let (_, detail) = split_hint_body(&element.body);
                 md(0, detail, false)
             }
-            ElementKind::Assistant => {
-                self.assistant_body(mono, index, &element.body, assistant_fade)
-            }
+            ElementKind::Assistant => md(0, &element.body, assistant_fade),
             ElementKind::ToolCall | ElementKind::ToolResult => {
                 self.tool_body(mono, index, element, fold, cx)
             }

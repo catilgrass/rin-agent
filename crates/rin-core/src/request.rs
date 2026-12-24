@@ -157,28 +157,15 @@ fn sort_json_keys(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Returns assistant text as sent to the model.
-///
-/// The hidden tail after the first `;;` reply breakpoint is cut and the result
-/// is trimmed. Live streamed rounds and history rebuilt from session elements
-/// use this function so prefix bytes stay identical.
-#[must_use]
-pub fn visible_assistant_text(text: &str) -> &str {
-    let text = text.split_once(";;").map_or(text, |(before, _)| before);
-    text.trim()
-}
-
 /// Converts context elements to chat messages for the model.
 ///
 /// Empty bodies are skipped. Element order is preserved. Thinking elements
 /// become the `reasoning_content` of the next assistant or question message,
 /// and trailing thinking flushes as an assistant message with empty text.
-/// Assistant bodies are cut at the first `;;` reply breakpoint so the hidden
-/// tail stays out of the next request. Consecutive tool calls and results
-/// become one assistant `tool_calls` message followed by tool result
-/// messages; missing results are filled with an interruption marker and long
-/// results are truncated to the context limit. Tool calls receive sequential
-/// identifiers in history order.
+/// Consecutive tool calls and results become one assistant `tool_calls`
+/// message followed by tool result messages; missing results are filled with
+/// an interruption marker and long results are truncated to the context limit.
+/// Tool calls receive sequential identifiers in history order.
 #[must_use]
 pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
@@ -199,11 +186,7 @@ pub fn build_chat_messages(session: &Session) -> Vec<ChatMessage> {
                 }
             }
             ElementKind::Assistant | ElementKind::Question => {
-                let text = if element.kind == ElementKind::Assistant {
-                    visible_assistant_text(&element.body)
-                } else {
-                    element.body.trim()
-                };
+                let text = element.body.trim();
                 let reasoning_content = take_reasoning(&mut reasoning);
                 if !text.is_empty() || reasoning_content.is_some() {
                     messages.push(ChatMessage {
@@ -405,7 +388,6 @@ fn flush_reasoning(messages: &mut Vec<ChatMessage>, reasoning: &mut String) {
 mod tests {
     use super::{
         ChatMessage, ChatRole, ChatToolCall, build_chat_messages, canonical_tool_arguments,
-        visible_assistant_text,
     };
     use crate::document::{ElementKind, Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED};
 
@@ -468,17 +450,17 @@ mod tests {
     }
 
     #[test]
-    fn drops_assistant_text_after_a_reply_breakpoint() {
+    fn keeps_assistant_text_after_a_double_semicolon() {
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "First");
         session.push(
             ElementKind::Assistant,
             Some(1),
-            "Sent to the model;;shown dimmed in the UI",
+            "Before breakpoint;;after breakpoint",
         );
         let messages = build_chat_messages(&session);
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[1].text, "Sent to the model");
+        assert_eq!(messages[1].text, "Before breakpoint;;after breakpoint");
     }
 
     #[test]
@@ -566,16 +548,11 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_tool_arguments_and_visible_assistant_text() {
+    fn canonicalizes_tool_arguments() {
         let pretty = "{\n  \"a\": 2,\n  \"b\": 1\n}";
         assert_eq!(canonical_tool_arguments(" {\"b\":1,\"a\":2} "), pretty);
         assert_eq!(canonical_tool_arguments(pretty), pretty);
         assert_eq!(canonical_tool_arguments(" not json "), "not json");
-        assert_eq!(
-            visible_assistant_text("  visible section  ;;hidden"),
-            "visible section"
-        );
-        assert_eq!(visible_assistant_text("  plain "), "plain");
     }
 
     #[test]

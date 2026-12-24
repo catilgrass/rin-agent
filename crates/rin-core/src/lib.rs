@@ -64,10 +64,13 @@ pub use protocol::{
     ReindexRequest, RoundEvent, ServerError, Stop, ToolCallEvent, ToolOutputEvent, ToolResultEvent,
     Welcome, read_message, write_message,
 };
-pub use queue::{LeadSegment, has_segment, should_auto_send, take_lead};
+pub use queue::{
+    LeadSegment, find_breakpoint, has_segment, is_keep_segment, segments, should_auto_send,
+    take_lead,
+};
 pub use request::{
     ChatMessage, ChatRole, ChatToolCall, attachment_note, build_chat_messages,
-    canonical_tool_arguments, visible_assistant_text,
+    canonical_tool_arguments,
 };
 pub use sessions::{
     SESSION_EXTENSION, SessionFile, SessionFolder, SessionNode, archive_session, delete_session,

@@ -13,7 +13,7 @@ use rin_core::{
     Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, ChatRole, CompactRequest,
     CompleteRequest, DeltaKind, FileStamp, READ_BEFORE_WRITE_HINT, Timing,
     canonical_tool_arguments, hint_body, is_read_before_write_failure, mcp, now_ms,
-    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body, visible_assistant_text,
+    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body,
 };
 use serde_json::Value;
 
@@ -297,7 +297,7 @@ pub fn run(
         if matches!(outcome, Outcome::Stopped) || control.is_cancelled() {
             return Ok(RunOutcome::Stopped);
         }
-        let assistant_text = visible_assistant_text(&assistant_text).to_string();
+        let assistant_text = assistant_text.trim().to_string();
         let reasoning_text = reasoning_content.trim();
         let reasoning = (!reasoning_text.is_empty()).then_some(reasoning_text);
         if matches!(outcome, Outcome::Length) {
