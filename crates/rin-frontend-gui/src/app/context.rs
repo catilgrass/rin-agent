@@ -1,5 +1,6 @@
 //! Context list rendering, fold state, preparing row and context mutations.
 
+use super::window::text_column_inset;
 use super::*;
 
 pub(super) fn context_list_for(session: &Session) -> ListState {
@@ -144,7 +145,225 @@ pub(super) fn preparing_label(tool: &str) -> Option<String> {
     }
 }
 
+pub(super) fn smooth_scroll_step(remaining: Pixels, elapsed: Duration) -> Pixels {
+    if remaining == px(0.) || elapsed.is_zero() {
+        return px(0.);
+    }
+    if remaining.abs() < px(SMOOTH_SCROLL_SNAP) {
+        return remaining;
+    }
+    let seconds = elapsed.as_secs_f32().min(0.05);
+    let decayed = remaining.as_f32() * (1.0 - (-seconds / SMOOTH_SCROLL_TAU).exp());
+    px(decayed)
+        .min(px(SMOOTH_SCROLL_MAX_STEP))
+        .max(px(-SMOOTH_SCROLL_MAX_STEP))
+}
+
 impl RinView {
+    pub(super) fn queue_smooth_scroll(&mut self, distance: Pixels, cx: &mut Context<'_, Self>) {
+        if distance == px(0.) {
+            return;
+        }
+        if distance > px(0.) && self.context_list.is_following_tail() {
+            return;
+        }
+        if self.smooth_scroll.remaining == px(0.) {
+            self.smooth_scroll.last_tick = Some(Instant::now());
+        }
+        self.smooth_scroll.remaining += distance;
+        if self.smooth_scroll.remaining == px(0.) {
+            self.smooth_scroll.last_tick = None;
+        }
+        cx.notify();
+        if !self.smooth_scroll.running && self.smooth_scroll.remaining != px(0.) {
+            self.smooth_scroll.running = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(SMOOTH_SCROLL_TICK).await;
+                    let Ok(active) = this.update(cx, |this, cx| {
+                        this.advance_smooth_scroll();
+                        if this.smooth_scroll_active() {
+                            cx.notify();
+                            true
+                        } else {
+                            this.smooth_scroll.running = false;
+                            false
+                        }
+                    }) else {
+                        break;
+                    };
+                    if !active {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn advance_smooth_scroll(&mut self) {
+        let remaining = self.smooth_scroll.remaining;
+        if remaining == px(0.) {
+            self.smooth_scroll.last_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        let Some(last_tick) = self.smooth_scroll.last_tick else {
+            self.smooth_scroll.last_tick = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(last_tick);
+        self.smooth_scroll.last_tick = Some(now);
+        let mut step = smooth_scroll_step(remaining, elapsed);
+        if step == px(0.) {
+            return;
+        }
+        let before = self.context_scroll_offset();
+        let max = self.context_list.max_offset_for_scrollbar().y;
+        // The list re-engages tail following within one pixel of the bottom, so a
+        // smaller upward step would simply snap back.
+        if step < px(0.) && before + max < px(1.0) && step > px(-SMOOTH_SCROLL_TAIL_GUARD) {
+            step = px(-SMOOTH_SCROLL_TAIL_GUARD);
+        }
+        self.context_list
+            .set_offset_from_scrollbar(gpui::point(px(0.), before - step));
+        let after = self.context_scroll_offset();
+        let reached_edge = after == before
+            || (step < px(0.) && after >= px(0.))
+            || (step > px(0.) && after + max <= px(0.));
+        if reached_edge {
+            self.smooth_scroll.remaining = px(0.);
+            self.smooth_scroll.last_tick = None;
+            return;
+        }
+        self.smooth_scroll.remaining -= step;
+        if (step < px(0.) && self.smooth_scroll.remaining > px(0.))
+            || (step > px(0.) && self.smooth_scroll.remaining < px(0.))
+        {
+            self.smooth_scroll.remaining = px(0.);
+        }
+        if self.smooth_scroll.remaining.abs() < px(SMOOTH_SCROLL_SNAP) {
+            self.smooth_scroll.remaining = px(0.);
+            self.smooth_scroll.last_tick = None;
+        }
+    }
+
+    /// Pixel offset of the viewport top from the content start.
+    ///
+    /// A bottom-aligned list pinned to the tail reports the item count as its
+    /// logical top, so that sentinel resolves through the maximum offset
+    /// instead of the content height.
+    fn context_scroll_offset(&self) -> Pixels {
+        let logical = self.context_list.logical_scroll_top();
+        if logical.item_ix >= self.context_list.item_count() {
+            px(0.) - self.context_list.max_offset_for_scrollbar().y
+        } else {
+            self.context_list.scroll_px_offset_for_scrollbar().y
+        }
+    }
+
+    pub(super) fn smooth_scroll_active(&self) -> bool {
+        self.smooth_scroll.remaining != px(0.)
+    }
+
+    pub(super) fn smooth_scroll_canvas(cx: &Context<'_, Self>) -> AnyElement {
+        let view = cx.entity();
+        canvas(
+            |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+            move |_, hitbox_id, window, _cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || event.modifiers.control {
+                        return;
+                    }
+                    if !hitbox_id.should_handle_scroll(window) {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(20.));
+                    if delta.y == px(0.) {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        this.queue_smooth_scroll(px(0.) - delta.y, cx);
+                    });
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .into_any_element()
+    }
+
+    pub(super) fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let mono = theme::mono(cx);
+        let inset = text_column_inset(
+            window.viewport_size().width.as_f32(),
+            self.text_width_percent,
+        );
+        let pinned = self.render_pinned_header(&mono, inset, cx);
+        let left_handle =
+            self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
+        let right_handle =
+            self.render_resize_handle("width-handle-right", ResizeSide::Right, inset, cx);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("context")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pl(inset)
+                    .pr(inset)
+                    .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                        this.on_add_project(&drag.path, cx);
+                    }))
+                    .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                        style.bg(tone(theme::accent(), 0.04))
+                    })
+                    .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
+                        this.on_add_mcp(&drag.name, cx);
+                    }))
+                    .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
+                        style.bg(tone(theme::accent(), 0.04))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(Self::smooth_scroll_canvas(cx))
+                            .child(
+                                gpui::list(
+                                    self.context_list.clone(),
+                                    cx.processor(Self::render_context_item),
+                                )
+                                .flex_1()
+                                .min_h_0()
+                                .w_full(),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.context_list),
+            )
+            .when_some(pinned, gpui::ParentElement::child)
+            .child(left_handle)
+            .child(right_handle)
+            .child(Self::resize_drag_canvas(cx, inset, self.zoom))
+            .into_any_element()
+    }
+
     pub(super) fn refresh_usage_tail(&self) {
         let tail = usage_tail_for(&self.session);
         self.usage.borrow_mut().set_tail(tail);

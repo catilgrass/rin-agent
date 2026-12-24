@@ -1,7 +1,6 @@
 //! Top bar, title bar drag, window controls and metadata row.
 
 use super::overlays::permission_icon;
-use super::window::text_column_inset;
 use super::*;
 
 impl RinView {
@@ -508,63 +507,6 @@ impl RinView {
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.on_cycle_theme(window, cx);
             }))
-            .into_any_element()
-    }
-
-    pub(super) fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
-        let mono = theme::mono(cx);
-        let inset = text_column_inset(
-            window.viewport_size().width.as_f32(),
-            self.text_width_percent,
-        );
-        let pinned = self.render_pinned_header(&mono, inset, cx);
-        let left_handle =
-            self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
-        let right_handle =
-            self.render_resize_handle("width-handle-right", ResizeSide::Right, inset, cx);
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .id("context")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .pl(inset)
-                    .pr(inset)
-                    .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
-                        this.on_add_project(&drag.path, cx);
-                    }))
-                    .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::accent(), 0.04))
-                    })
-                    .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
-                        this.on_add_mcp(&drag.name, cx);
-                    }))
-                    .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
-                        style.bg(tone(theme::accent(), 0.04))
-                    })
-                    .child(
-                        gpui::list(
-                            self.context_list.clone(),
-                            cx.processor(Self::render_context_item),
-                        )
-                        .flex_1()
-                        .min_h_0()
-                        .w_full(),
-                    )
-                    .vertical_scrollbar(&self.context_list),
-            )
-            .when_some(pinned, gpui::ParentElement::child)
-            .child(left_handle)
-            .child(right_handle)
-            .child(Self::resize_drag_canvas(cx, inset, self.zoom))
             .into_any_element()
     }
 }

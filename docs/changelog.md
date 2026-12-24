@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 - Add Hint context elements for reload notes, Time hints, read-before-write rejections and compaction summaries
 - Inject a context budget hint when usage crosses each 10% step, including auto-compaction settings and budget advice
 - Show the pixel icon on the Windows executable
+- Add smooth mouse wheel scrolling to the context document
 
 ### Changed
 

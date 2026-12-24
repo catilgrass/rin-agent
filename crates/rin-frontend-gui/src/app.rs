@@ -13,8 +13,8 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, ClipboardEntry,
     ClipboardItem, Context, CursorStyle, Decorations, DispatchPhase, Div, ElementId, Entity,
     ExternalPaths, FocusHandle, Focusable as _, FollowMode, FontStyle, FontWeight, HighlightStyle,
-    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
     Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
@@ -141,6 +141,16 @@ const RESIZE_FADE: Duration = Duration::from_millis(150);
 const SURFACE_FADE: Duration = Duration::from_millis(120);
 /// How far a popover travels up while it fades in, in logical pixels.
 const SURFACE_RISE: f32 = 4.;
+/// Time constant of the eased wheel scroll in the context list.
+const SMOOTH_SCROLL_TAU: f32 = 0.06;
+/// Remaining distance that snaps to the wheel scroll target to stop animating.
+const SMOOTH_SCROLL_SNAP: f32 = 0.5;
+/// Largest distance one eased wheel frame moves so list items stay measured ahead.
+const SMOOTH_SCROLL_MAX_STEP: f32 = 300.;
+/// Upward step that clears the list's one-pixel tail re-engagement threshold.
+const SMOOTH_SCROLL_TAIL_GUARD: f32 = 1.5;
+/// Interval between eased wheel scroll updates.
+const SMOOTH_SCROLL_TICK: Duration = Duration::from_millis(8);
 /// One turn of the preparing spinner.
 const PREPARING_SPIN: Duration = Duration::from_millis(900);
 /// One sweep of the metallic sheen across the preparing text.
@@ -219,6 +229,23 @@ impl HandleReveal {
         let progress = (elapsed / RESIZE_FADE.as_secs_f32()).clamp(0., 1.);
         let eased = ease_out_quint()(progress);
         if self.near { eased } else { 1. - eased }
+    }
+}
+
+/// Eased wheel scrolling state for the context list.
+struct SmoothScroll {
+    remaining: Pixels,
+    last_tick: Option<Instant>,
+    running: bool,
+}
+
+impl Default for SmoothScroll {
+    fn default() -> Self {
+        Self {
+            remaining: px(0.),
+            last_tick: None,
+            running: false,
+        }
     }
 }
 
@@ -933,6 +960,7 @@ pub struct RinView {
     editing: Option<ElementEditor>,
     context_list: ListState,
     stick: bool,
+    smooth_scroll: SmoothScroll,
     live: Option<LiveStream>,
     title_stream: Option<TitleStream>,
     compact_stream: Option<CompactStream>,
@@ -1117,6 +1145,7 @@ impl RinView {
             editing: None,
             context_list,
             stick: true,
+            smooth_scroll: SmoothScroll::default(),
             live: None,
             title_stream: None,
             compact_stream: None,

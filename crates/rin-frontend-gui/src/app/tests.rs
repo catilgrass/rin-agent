@@ -3,7 +3,7 @@
 use super::compact::clean_title;
 use super::context::{
     default_fold, error_display, hint_title, pinned_title_index, preparing_label,
-    preview_fills_area, task_time_hint, time_gap_hint,
+    preview_fills_area, smooth_scroll_step, task_time_hint, time_gap_hint,
 };
 use super::elements::ansi_highlight_lines;
 use super::input::{clipboard_paths, slash_candidates};
@@ -571,4 +571,26 @@ fn cleans_model_titles_for_file_names() {
     let long = "word ".repeat(40);
     let cleaned = clean_title(&long).expect("keeps a long title");
     assert!(cleaned.chars().count() <= TITLE_MAX_CHARS);
+}
+
+#[test]
+fn smooth_scroll_eases_and_clamps_steps() {
+    assert_eq!(smooth_scroll_step(px(-100.), Duration::ZERO), px(0.));
+    let first = smooth_scroll_step(px(-100.), Duration::from_millis(16));
+    assert!(first < px(0.));
+    assert!(first > px(-100.));
+    let later = smooth_scroll_step(px(-100.), Duration::from_millis(32));
+    assert!(later < first);
+    assert_eq!(
+        smooth_scroll_step(px(10_000.), Duration::from_millis(50)),
+        px(300.)
+    );
+    assert_eq!(
+        smooth_scroll_step(px(-10_000.), Duration::from_millis(50)),
+        px(-300.)
+    );
+    assert_eq!(
+        smooth_scroll_step(px(0.25), Duration::from_millis(16)),
+        px(0.25)
+    );
 }
