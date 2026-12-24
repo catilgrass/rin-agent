@@ -133,8 +133,14 @@ pub(super) fn zoom_after(zoom: f32, lines: f32) -> f32 {
 }
 
 impl RinView {
-    pub(super) fn on_window_bounds_changed(&mut self, window: &Window, cx: &App) {
-        self.sync_window_state(window, cx);
+    pub(super) fn on_window_bounds_changed(
+        &mut self,
+        window: &Window,
+        cx: &Context<'_, Self>,
+    ) {
+        if self.sync_window_state(window, cx) {
+            self.schedule_ui_state_save(cx);
+        }
     }
 
     pub(super) fn on_window_activation_changed(&mut self, window: &Window) {
@@ -144,7 +150,7 @@ impl RinView {
         }
     }
 
-    pub(super) fn sync_window_state(&mut self, window: &Window, cx: &App) {
+    pub(super) fn sync_window_state(&mut self, window: &Window, cx: &App) -> bool {
         let metrics = window_metrics(window, cx);
         let tiling = self.window_style == WindowStyle::TilingWm;
         let changed = (metrics.width - self.window.width).abs() >= f32::EPSILON
@@ -155,7 +161,7 @@ impl RinView {
                     || self.window.display != metrics.display
                     || self.window.maximized != metrics.maximized));
         if !changed {
-            return;
+            return false;
         }
         self.window.width = metrics.width;
         self.window.height = metrics.height;
@@ -165,7 +171,38 @@ impl RinView {
             self.window.display = metrics.display;
             self.window.maximized = metrics.maximized;
         }
-        self.persist_ui_state();
+        true
+    }
+
+    fn schedule_ui_state_save(&mut self, cx: &Context<'_, Self>) {
+        self.runtime.ui_state_generation = self.runtime.ui_state_generation.wrapping_add(1);
+        if self.runtime.ui_state_save_running {
+            return;
+        }
+        self.runtime.ui_state_save_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(generation) = this.update(cx, |view, _cx| view.runtime.ui_state_generation)
+                else {
+                    break;
+                };
+                cx.background_executor().timer(UI_STATE_SAVE_DEBOUNCE).await;
+                let Ok(keep_going) = this.update(cx, |view, _cx| {
+                    if view.runtime.ui_state_generation != generation {
+                        return true;
+                    }
+                    view.runtime.ui_state_save_running = false;
+                    view.persist_ui_state();
+                    false
+                }) else {
+                    break;
+                };
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn on_window_appearance_changed(

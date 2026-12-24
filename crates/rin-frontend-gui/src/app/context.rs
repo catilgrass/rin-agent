@@ -218,9 +218,10 @@ impl RinView {
                 loop {
                     cx.background_executor().timer(SMOOTH_SCROLL_TICK).await;
                     let Ok(active) = this.update(cx, |this, cx| {
-                        this.advance_smooth_scroll();
-                        if this.smooth_scroll_active() {
+                        if this.advance_smooth_scroll() {
                             cx.notify();
+                        }
+                        if this.smooth_scroll_active() {
                             true
                         } else {
                             this.smooth_scroll.running = false;
@@ -238,22 +239,22 @@ impl RinView {
         }
     }
 
-    pub(super) fn advance_smooth_scroll(&mut self) {
+    pub(super) fn advance_smooth_scroll(&mut self) -> bool {
         let remaining = self.smooth_scroll.remaining;
         if remaining == px(0.) {
             self.smooth_scroll.last_tick = None;
-            return;
+            return false;
         }
         let now = Instant::now();
         let Some(last_tick) = self.smooth_scroll.last_tick else {
             self.smooth_scroll.last_tick = Some(now);
-            return;
+            return false;
         };
         let elapsed = now.saturating_duration_since(last_tick);
         self.smooth_scroll.last_tick = Some(now);
         let mut step = smooth_scroll_step(remaining, elapsed);
         if step == px(0.) {
-            return;
+            return false;
         }
         let before = self.context_scroll_offset();
         let max = self.context_list.max_offset_for_scrollbar().y;
@@ -265,13 +266,14 @@ impl RinView {
         self.context_list
             .set_offset_from_scrollbar(gpui::point(px(0.), before - step));
         let after = self.context_scroll_offset();
+        let moved = after != before;
         let reached_edge = after == before
             || (step < px(0.) && after >= px(0.))
             || (step > px(0.) && after + max <= px(0.));
         if reached_edge {
             self.smooth_scroll.remaining = px(0.);
             self.smooth_scroll.last_tick = None;
-            return;
+            return moved;
         }
         self.smooth_scroll.remaining -= step;
         if (step < px(0.) && self.smooth_scroll.remaining > px(0.))
@@ -283,6 +285,7 @@ impl RinView {
             self.smooth_scroll.remaining = px(0.);
             self.smooth_scroll.last_tick = None;
         }
+        moved
     }
 
     /// Pixel offset of the viewport top from the content start.

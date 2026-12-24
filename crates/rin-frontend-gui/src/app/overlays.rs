@@ -232,54 +232,85 @@ pub(super) fn animate_popover(
 }
 
 impl RinView {
-    pub(super) fn start_index_status_poll(cx: &Context<'_, Self>) {
+    pub(super) fn start_index_status_poll(&mut self, cx: &Context<'_, Self>) {
+        if self.runtime.index_poll_active {
+            return;
+        }
+        self.runtime.index_poll_active = true;
+        let epoch = self.runtime.index_poll_epoch.wrapping_add(1);
+        self.runtime.index_poll_epoch = epoch;
         cx.spawn(async move |this, cx| {
             loop {
-                let open = this.update(cx, |view, _cx| {
-                    (view.overlay == Overlay::Index)
-                        .then(|| (view.host, view.port, view.session.front.projects.clone()))
-                });
-                let Ok(Some((host, port, projects))) = open else {
-                    if open.is_err() {
-                        break;
+                let Ok(Some((host, port, projects))) = this.update(cx, |view, _cx| {
+                    if view.runtime.index_poll_epoch != epoch {
+                        return None;
                     }
-                    cx.background_executor().timer(INDEX_POLL).await;
-                    continue;
-                };
-                let report = cx
-                    .background_executor()
-                    .spawn(async move { client::query_index_status(host, port, &projects) })
-                    .await;
-                let updated = this.update(cx, |view, cx| {
                     if view.overlay != Overlay::Index {
-                        return true;
+                        view.runtime.index_poll_active = false;
+                        return None;
                     }
-                    match report {
-                        Ok(report) => {
-                            let same = view.index_report.as_ref() == Some(&report);
-                            view.index_error = None;
-                            view.index_report = Some(report);
-                            if !same {
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            let same = view.index_error.as_deref() == Some(error.as_str());
-                            view.index_error = Some(error);
-                            if !same {
-                                cx.notify();
-                            }
-                        }
-                    }
-                    true
-                });
-                if updated.is_err() {
+                    Some((view.host, view.port, view.session.front.projects.clone()))
+                }) else {
                     break;
-                }
-                cx.background_executor().timer(INDEX_POLL).await;
+                };
+                let interval = if projects.is_empty() {
+                    INDEX_POLL_IDLE
+                } else {
+                    let report = cx
+                        .background_executor()
+                        .spawn(async move { client::query_index_status(host, port, &projects) })
+                        .await;
+                    let Ok(Some(interval)) = this.update(cx, |view, cx| {
+                        if view.runtime.index_poll_epoch != epoch {
+                            return None;
+                        }
+                        if view.overlay != Overlay::Index {
+                            view.runtime.index_poll_active = false;
+                            return None;
+                        }
+                        let mut interval = INDEX_POLL_IDLE;
+                        match report {
+                            Ok(report) => {
+                                let building = report
+                                    .projects
+                                    .iter()
+                                    .any(|project| project.state == ProjectIndexState::Building);
+                                if building || view.runtime.index_poll_burst > 0 {
+                                    view.runtime.index_poll_burst =
+                                        view.runtime.index_poll_burst.saturating_sub(1);
+                                    interval = INDEX_POLL_BUILDING;
+                                }
+                                let same = view.index_report.as_ref() == Some(&report);
+                                view.index_error = None;
+                                view.index_report = Some(report);
+                                if !same {
+                                    cx.notify();
+                                }
+                            }
+                            Err(error) => {
+                                let same = view.index_error.as_deref() == Some(error.as_str());
+                                view.index_error = Some(error);
+                                if !same {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        Some(interval)
+                    }) else {
+                        break;
+                    };
+                    interval
+                };
+                cx.background_executor().timer(interval).await;
             }
         })
         .detach();
+    }
+
+    pub(super) fn kick_index_status_poll(&mut self, cx: &Context<'_, Self>) {
+        self.runtime.index_poll_burst = 8;
+        self.runtime.index_poll_active = false;
+        self.start_index_status_poll(cx);
     }
 
     pub(super) fn toggle_overlay(
@@ -309,7 +340,11 @@ impl RinView {
         if self.overlay == Overlay::Sessions {
             self.refresh_sessions(cx);
             self.refresh_mcps();
+            self.start_mcp_status_poll(cx);
             self.focus.focus(window, cx);
+        } else if self.overlay == Overlay::Index {
+            self.start_index_status_poll(cx);
+            self.input.update(cx, |state, cx| state.focus(window, cx));
         } else if self.overlay == Overlay::Models {
             self.focus.focus(window, cx);
         } else {
@@ -591,6 +626,7 @@ impl RinView {
                 .hover(|style| style.bg(rgb(theme::bg_hover())))
                 .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                     this.request_reindex();
+                    this.kick_index_status_poll(cx);
                     cx.notify();
                 }))
                 .child(

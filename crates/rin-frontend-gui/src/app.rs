@@ -113,10 +113,14 @@ const TASK_TIME_HINT_MS: u64 = 30_000;
 const IDLE_TIME_HINT_MS: u64 = 300_000;
 /// Delay before an automatic retry starts.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// How often the sidebar probes configured MCP servers for reachability.
+/// How often the Sessions sheet probes configured MCP servers for reachability.
 const MCP_STATUS_POLL: Duration = Duration::from_secs(2);
-/// How often the open project index popover refreshes its snapshot.
-const INDEX_POLL: Duration = Duration::from_millis(250);
+/// How often the open project index popover refreshes while a build runs.
+const INDEX_POLL_BUILDING: Duration = Duration::from_millis(250);
+/// How often the open project index popover refreshes when no build is running.
+const INDEX_POLL_IDLE: Duration = Duration::from_secs(2);
+/// Delay after the last window bounds change before saving UI state.
+const UI_STATE_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Animation period of the index progress bar sweep.
 const INDEX_BAR_TRAVEL: Duration = Duration::from_millis(1100);
 /// Largest number of indexed paths fed into one rendered tree.
@@ -153,8 +157,9 @@ const SMOOTH_SCROLL_MAX_STEP: f32 = 300.;
 const SMOOTH_SCROLL_TAIL_GUARD: f32 = 1.5;
 /// Exposed input box distance below which the follow share stops scrolling.
 const FOLLOW_SHARE_SLACK: f32 = 0.5;
-/// Interval between eased wheel scroll updates.
-const SMOOTH_SCROLL_TICK: Duration = Duration::from_millis(8);
+/// Interval between eased wheel scroll updates, kept near one 60 Hz frame so
+/// the timer does not wake the executor at twice the display rate.
+const SMOOTH_SCROLL_TICK: Duration = Duration::from_millis(16);
 /// One turn of the preparing spinner.
 const PREPARING_SPIN: Duration = Duration::from_millis(900);
 /// One sweep of the metallic sheen across the preparing text.
@@ -938,6 +943,17 @@ fn ensure_loaded_opening(session: &mut Session) {
     }
 }
 
+/// Background polling and debounced-save state for one view.
+#[derive(Default)]
+struct ViewRuntime {
+    mcp_poll_active: bool,
+    index_poll_active: bool,
+    index_poll_epoch: u64,
+    index_poll_burst: u8,
+    ui_state_generation: u64,
+    ui_state_save_running: bool,
+}
+
 pub struct RinView {
     session: Session,
     current_session: Option<PathBuf>,
@@ -945,6 +961,7 @@ pub struct RinView {
     pinned_dirs: Vec<String>,
     mcp_configs: Vec<McpConfig>,
     mcp_status: HashMap<String, McpStatus>,
+    runtime: ViewRuntime,
     sheet_form: Option<SheetForm>,
     mcp_form: Option<McpForm>,
     delete_confirm: Option<DeleteTarget>,
@@ -1120,11 +1137,7 @@ impl RinView {
         let context_list = context_list_for(&startup.session);
         let mut usage = sample::UsageCache::new(&startup.session);
         usage.set_tail(usage_tail_for(&startup.session));
-        // The first frame measures Markdown after the initial scroll request, so one follow-up
-        // pass keeps the bottom pinned once the real content height is known.
-        cx.on_next_frame(window, move |this, window, cx| {
-            this.finish_startup(window, cx, start_minimized);
-        });
+        Self::schedule_startup(window, cx, start_minimized);
         let mut view = Self {
             session: startup.session,
             current_session: startup.path,
@@ -1132,6 +1145,7 @@ impl RinView {
             pinned_dirs,
             mcp_configs,
             mcp_status: HashMap::new(),
+            runtime: ViewRuntime::default(),
             sheet_form: None,
             mcp_form: None,
             delete_confirm: None,
@@ -1202,15 +1216,27 @@ impl RinView {
         view
     }
 
+    fn schedule_startup(
+        window: &mut Window,
+        cx: &Context<'_, Self>,
+        start_minimized: bool,
+    ) {
+        // The first frame measures Markdown after the initial scroll request, so one follow-up
+        // pass keeps the bottom pinned once the real content height is known.
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.finish_startup(window, cx, start_minimized);
+        });
+    }
+
     fn finish_startup(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
         start_minimized: bool,
     ) {
-        Self::start_mcp_status_poll(cx);
-        Self::start_index_status_poll(cx);
-        self.sync_window_state(window, cx);
+        if self.sync_window_state(window, cx) {
+            self.persist_ui_state();
+        }
         if start_minimized {
             self.window.minimized = true;
             self.persist_ui_state();

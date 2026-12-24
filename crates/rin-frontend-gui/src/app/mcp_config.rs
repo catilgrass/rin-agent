@@ -53,10 +53,20 @@ impl RinView {
         self.mcp_status.retain(|name, _| names.contains(name));
     }
 
-    pub(super) fn start_mcp_status_poll(cx: &Context<'_, Self>) {
+    pub(super) fn start_mcp_status_poll(&mut self, cx: &Context<'_, Self>) {
+        if self.runtime.mcp_poll_active {
+            return;
+        }
+        self.runtime.mcp_poll_active = true;
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(configs) = this.update(cx, |view, _cx| view.mcp_configs.clone()) else {
+                let Ok(Some(configs)) = this.update(cx, |view, _cx| {
+                    if view.overlay != Overlay::Sessions {
+                        view.runtime.mcp_poll_active = false;
+                        return None;
+                    }
+                    Some(view.mcp_configs.clone())
+                }) else {
                     break;
                 };
                 let statuses = if configs.is_empty() {
@@ -74,7 +84,11 @@ impl RinView {
                         })
                         .await
                 };
-                let updated = this.update(cx, |view, cx| {
+                let Ok(true) = this.update(cx, |view, cx| {
+                    if view.overlay != Overlay::Sessions {
+                        view.runtime.mcp_poll_active = false;
+                        return false;
+                    }
                     let statuses: Vec<(String, McpStatus)> = statuses
                         .into_iter()
                         .filter(|(name, _)| {
@@ -89,10 +103,10 @@ impl RinView {
                         view.mcp_status = statuses.into_iter().collect();
                         cx.notify();
                     }
-                });
-                if updated.is_err() {
+                    true
+                }) else {
                     break;
-                }
+                };
                 cx.background_executor().timer(MCP_STATUS_POLL).await;
             }
         })
