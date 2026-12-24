@@ -239,9 +239,7 @@ impl RinView {
         if self.current_session.is_some() {
             self.append_context_element(ElementKind::Hint, None, "Reloaded");
             self.persist_session(cx, false);
-            if self.stick {
-                self.context_list.scroll_to_end();
-            }
+            self.follow_tail();
         }
         self.persist_ui_state();
     }
@@ -273,9 +271,7 @@ impl RinView {
         self.markdown = theme::markdown_style(zoom);
         self.context_list.remeasure();
         self.persist_ui_state();
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -308,9 +304,7 @@ impl RinView {
         let percent = drag_text_width(drag, pointer_x, width);
         if (percent - self.text_width_percent).abs() > f32::EPSILON {
             self.text_width_percent = percent;
-            if self.stick {
-                self.context_list.scroll_to_end();
-            }
+            self.follow_tail();
             cx.notify();
         }
     }

@@ -659,9 +659,7 @@ impl RinView {
             self.replace_queue_input(rest, window, cx);
             self.append_context_element(ElementKind::Skills, Some(round), body);
             self.save_current_session(cx);
-            if self.stick {
-                self.context_list.scroll_to_end();
-            }
+            self.follow_tail();
             cx.notify();
             return;
         }
@@ -770,9 +768,7 @@ impl RinView {
         });
         self.clear_pending_confirm();
         self.resume = false;
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
         true
     }
@@ -860,9 +856,7 @@ impl RinView {
             eprintln!("rin: cannot send stop: {error}");
         }
         self.save_current_session(cx);
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -1206,9 +1200,7 @@ impl RinView {
     // `Context::notify` takes `&mut self`; the lint misreads the deref call.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(super) fn finish_live_update(&mut self, cx: &mut Context<'_, Self>) {
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -1619,9 +1611,7 @@ impl RinView {
         self.resume = false;
         self.retry = None;
         self.save_current_session(cx);
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
         self.maybe_start_title_stream(window, cx);
         if let Some(summary) = summary {
@@ -1705,9 +1695,7 @@ impl RinView {
     pub(super) fn show_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
         self.error = Some(message);
         self.refresh_tail_item(CONTEXT_ERROR_ITEM);
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 

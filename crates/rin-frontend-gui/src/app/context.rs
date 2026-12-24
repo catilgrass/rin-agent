@@ -159,6 +159,43 @@ pub(super) fn smooth_scroll_step(remaining: Pixels, elapsed: Duration) -> Pixels
         .max(px(-SMOOTH_SCROLL_MAX_STEP))
 }
 
+/// Visible share of the input box inside the viewport.
+pub(super) fn exposed_share(viewport: gpui::Bounds<Pixels>, input: gpui::Bounds<Pixels>) -> f32 {
+    let height = input.size.height;
+    if height <= px(0.) {
+        return 0.;
+    }
+    let visible =
+        (input.bottom().min(viewport.bottom()) - input.top().max(viewport.top())).max(px(0.));
+    (visible / height).clamp(0., 1.)
+}
+
+/// Scroll distance that restores `share` of the input box in the viewport.
+///
+/// Positive values scroll toward the end of the list. A zero value means the
+/// input box already shows that share. With a full share the list only scrolls
+/// down, so an input box fully visible above the bottom edge stays put.
+pub(super) fn share_scroll(
+    viewport: gpui::Bounds<Pixels>,
+    input: gpui::Bounds<Pixels>,
+    share: f32,
+) -> Pixels {
+    let height = input.size.height;
+    if height <= px(0.) {
+        return px(0.);
+    }
+    let scroll = if share >= 1.0 {
+        (input.bottom() - viewport.bottom()).max(px(0.))
+    } else {
+        input.bottom() - viewport.bottom() - height * (1.0 - share)
+    };
+    if scroll.abs() < px(FOLLOW_SHARE_SLACK) {
+        px(0.)
+    } else {
+        scroll
+    }
+}
+
 impl RinView {
     pub(super) fn queue_smooth_scroll(&mut self, distance: Pixels, cx: &mut Context<'_, Self>) {
         if distance == px(0.) {
@@ -264,6 +301,69 @@ impl RinView {
 
     pub(super) fn smooth_scroll_active(&self) -> bool {
         self.smooth_scroll.remaining != px(0.)
+    }
+
+    /// Pins the tail to the bottom after a change while the tail is followed.
+    pub(super) fn follow_tail(&self) {
+        if self.context_list.is_following_tail() {
+            self.context_list.scroll_to_end();
+        }
+    }
+
+    /// Keeps the follow share in sync with the last layout.
+    ///
+    /// While following is partial, the frame after this one restores the share
+    /// of the input box after content growth, so growth scrolls the view down
+    /// instead of pushing the input box out of view.
+    pub(super) fn sync_follow_state(&mut self, window: &mut Window, cx: &Context<'_, Self>) {
+        if self.context_list.is_following_tail() {
+            self.follow_share = Some(1.0);
+            return;
+        }
+        if self.follow_share.is_some()
+            || self.smooth_scroll_active()
+            || self.context_list.is_scrollbar_dragging()
+        {
+            cx.on_next_frame(window, |this, _window, cx| this.sync_follow_share(cx));
+        }
+    }
+
+    /// Records the share the user scrolled to, or restores the recorded share
+    /// after content growth.
+    pub(super) fn sync_follow_share(&mut self, cx: &mut Context<'_, Self>) {
+        if self.context_list.is_following_tail() {
+            self.follow_share = Some(1.0);
+            return;
+        }
+        let Some((viewport, input)) = self.input_box_bounds() else {
+            return;
+        };
+        if self.smooth_scroll_active() || self.context_list.is_scrollbar_dragging() {
+            let share = exposed_share(viewport, input);
+            self.follow_share = (share > 0.).then_some(share);
+            return;
+        }
+        let Some(share) = self.follow_share else {
+            return;
+        };
+        let delta = share_scroll(viewport, input, share);
+        if delta == px(0.) {
+            return;
+        }
+        let offset = self.context_scroll_offset() - delta;
+        self.context_list
+            .set_offset_from_scrollbar(gpui::point(px(0.), offset));
+        cx.notify();
+    }
+
+    fn input_box_bounds(&self) -> Option<(gpui::Bounds<Pixels>, gpui::Bounds<Pixels>)> {
+        let viewport = self.context_list.viewport_bounds();
+        if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) {
+            return None;
+        }
+        let index = self.session.elements.len() + CONTEXT_INPUT_ITEM;
+        let input = self.context_list.bounds_for_item(index)?;
+        Some((viewport, input))
     }
 
     pub(super) fn smooth_scroll_canvas(cx: &Context<'_, Self>) -> AnyElement {
@@ -375,7 +475,7 @@ impl RinView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.stick = true;
+        self.follow_share = Some(1.0);
         self.context_list.scroll_to_end();
         cx.notify();
     }
@@ -424,9 +524,7 @@ impl RinView {
         }
         self.editing = None;
         self.input.update(cx, |state, cx| state.focus(window, cx));
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -546,9 +644,7 @@ impl RinView {
         let next = self.fold_state(index, element).next();
         self.folds.insert(index, next);
         self.refresh_context_item(index);
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 

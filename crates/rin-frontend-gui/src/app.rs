@@ -151,6 +151,8 @@ const SMOOTH_SCROLL_SNAP: f32 = 0.5;
 const SMOOTH_SCROLL_MAX_STEP: f32 = 300.;
 /// Upward step that clears the list's one-pixel tail re-engagement threshold.
 const SMOOTH_SCROLL_TAIL_GUARD: f32 = 1.5;
+/// Exposed input box distance below which the follow share stops scrolling.
+const FOLLOW_SHARE_SLACK: f32 = 0.5;
 /// Interval between eased wheel scroll updates.
 const SMOOTH_SCROLL_TICK: Duration = Duration::from_millis(8);
 /// One turn of the preparing spinner.
@@ -961,7 +963,9 @@ pub struct RinView {
     slash: SlashCompletion,
     editing: Option<ElementEditor>,
     context_list: ListState,
-    stick: bool,
+    /// Share of the input box kept in the viewport while following growth.
+    /// `None` when the input box is out of view, so growth leaves the scroll alone.
+    follow_share: Option<f32>,
     smooth_scroll: SmoothScroll,
     live: Option<LiveStream>,
     title_stream: Option<TitleStream>,
@@ -1146,7 +1150,7 @@ impl RinView {
             slash: SlashCompletion::new(skills),
             editing: None,
             context_list,
-            stick: true,
+            follow_share: Some(1.0),
             smooth_scroll: SmoothScroll::default(),
             live: None,
             title_stream: None,
@@ -1212,7 +1216,7 @@ impl RinView {
             self.persist_ui_state();
             window.minimize_window();
         }
-        if self.stick {
+        if self.context_list.is_following_tail() {
             self.context_list.scroll_to_end();
             cx.notify();
         }
@@ -1264,7 +1268,7 @@ impl RinView {
 
 impl Render for RinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        self.stick = self.context_list.is_following_tail();
+        self.sync_follow_state(window, cx);
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let overlay = self.render_overlay(window, cx);
@@ -1289,7 +1293,7 @@ impl Render for RinView {
             .child(self.render_top_bar(window, cx))
             .child(self.render_meta(&mono, cx))
             .child(self.render_context(window, cx))
-            .when(!self.stick, |this| {
+            .when(!self.context_list.is_following_tail(), |this| {
                 this.child(Self::render_jump_button(s, cx))
             })
             .when(self.overlay != Overlay::None, |this| {

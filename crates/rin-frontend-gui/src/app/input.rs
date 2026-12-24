@@ -227,9 +227,7 @@ impl RinView {
                     eprintln!("rin: queue token sync skipped: {error}");
                 }
                 self.refresh_tail_item(CONTEXT_INPUT_ITEM);
-                if self.stick {
-                    self.context_list.scroll_to_end();
-                }
+                self.follow_tail();
                 cx.notify();
             }
             InputEvent::PressEnter { secondary, shift } => {
@@ -653,9 +651,7 @@ impl RinView {
     ) {
         if changed {
             self.refresh_tail_item(CONTEXT_INPUT_ITEM);
-            if self.stick {
-                self.context_list.scroll_to_end();
-            }
+            self.follow_tail();
             cx.notify();
         }
     }
@@ -707,9 +703,7 @@ impl RinView {
         });
         let EditTarget::Element(index) = target;
         self.refresh_context_item(index);
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -723,9 +717,7 @@ impl RinView {
                     let EditTarget::Element(index) = editor.target;
                     self.refresh_context_item(index);
                 }
-                if self.stick {
-                    self.context_list.scroll_to_end();
-                }
+                self.follow_tail();
                 cx.notify();
             }
             _ => {}
@@ -743,9 +735,7 @@ impl RinView {
                 self.save_current_session(cx);
             }
         }
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 
@@ -753,9 +743,7 @@ impl RinView {
         if let Some(editor) = self.editing.take() {
             let EditTarget::Element(index) = editor.target;
             self.refresh_context_item(index);
-            if self.stick {
-                self.context_list.scroll_to_end();
-            }
+            self.follow_tail();
             cx.notify();
         }
     }

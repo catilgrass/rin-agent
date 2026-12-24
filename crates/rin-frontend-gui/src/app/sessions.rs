@@ -141,7 +141,7 @@ impl RinView {
         self.multi_select = false;
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
-        self.stick = true;
+        self.follow_share = Some(1.0);
         self.live = task.live;
         self.pending_confirm = task.pending_confirm;
         self.pending_question = task.pending_question;
@@ -167,7 +167,7 @@ impl RinView {
         self.context_list.scroll_to_end();
         self.request_reindex();
         cx.on_next_frame(window, |this, _window, cx| {
-            if this.stick {
+            if this.context_list.is_following_tail() {
                 this.context_list.scroll_to_end();
                 cx.notify();
             }
@@ -457,7 +457,7 @@ impl RinView {
         self.checked_sessions.clear();
         self.refresh_sessions(cx);
         self.request_reindex();
-        self.stick = true;
+        self.follow_share = Some(1.0);
         self.context_list.scroll_to_end();
         cx.notify();
     }

@@ -372,9 +372,7 @@ impl RinView {
         self.mcp_form = None;
         self.multi_select = false;
         self.checked_sessions.clear();
-        if self.stick {
-            self.context_list.scroll_to_end();
-        }
+        self.follow_tail();
         cx.notify();
     }
 }

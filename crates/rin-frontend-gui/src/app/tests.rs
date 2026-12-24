@@ -2,8 +2,8 @@
 
 use super::compact::clean_title;
 use super::context::{
-    default_fold, error_display, hint_title, pinned_title_index, preparing_label,
-    preview_fills_area, smooth_scroll_step, task_time_hint, time_gap_hint,
+    default_fold, error_display, exposed_share, hint_title, pinned_title_index, preparing_label,
+    preview_fills_area, share_scroll, smooth_scroll_step, task_time_hint, time_gap_hint,
 };
 use super::elements::ansi_highlight_lines;
 use super::input::{clipboard_paths, slash_candidates};
@@ -593,4 +593,55 @@ fn smooth_scroll_eases_and_clamps_steps() {
         smooth_scroll_step(px(0.25), Duration::from_millis(16)),
         px(0.25)
     );
+}
+
+#[test]
+fn measures_the_exposed_share_of_the_input_box() {
+    let viewport = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(500.)));
+    let inside = gpui::Bounds::new(
+        gpui::point(px(0.), px(300.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(exposed_share(viewport, inside), 1.);
+    let half = gpui::Bounds::new(
+        gpui::point(px(0.), px(450.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert!((exposed_share(viewport, half) - 0.5).abs() < f32::EPSILON);
+    let below = gpui::Bounds::new(
+        gpui::point(px(0.), px(520.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(exposed_share(viewport, below), 0.);
+    let above = gpui::Bounds::new(
+        gpui::point(px(0.), px(-120.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(exposed_share(viewport, above), 0.);
+}
+
+#[test]
+fn scrolls_to_keep_the_input_box_share() {
+    let viewport = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(500.)));
+    let peek = gpui::Bounds::new(
+        gpui::point(px(0.), px(490.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(share_scroll(viewport, peek, 0.1), px(0.));
+    let pushed = gpui::Bounds::new(
+        gpui::point(px(0.), px(540.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(share_scroll(viewport, pushed, 0.1), px(50.));
+    let full = gpui::Bounds::new(
+        gpui::point(px(0.), px(380.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(share_scroll(viewport, full, 1.0), px(0.));
+    let cut = gpui::Bounds::new(
+        gpui::point(px(0.), px(440.)),
+        gpui::size(px(300.), px(100.)),
+    );
+    assert_eq!(share_scroll(viewport, cut, 1.0), px(40.));
+    assert_eq!(share_scroll(viewport, full, 0.5), px(-70.));
 }

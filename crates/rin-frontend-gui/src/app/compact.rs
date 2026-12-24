@@ -604,7 +604,7 @@ impl RinView {
         self.multi_select = false;
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
-        self.stick = true;
+        self.follow_share = Some(1.0);
         self.input.update(cx, |state, cx| state.focus(window, cx));
         self.context_list.scroll_to_end();
         self.request_reindex();
