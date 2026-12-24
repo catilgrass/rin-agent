@@ -398,11 +398,7 @@ impl RinView {
             .iter()
             .enumerate()
             .map(|(index, project)| {
-                let icon = if is_ssh_directory(project) {
-                    icons::globe()
-                } else {
-                    icons::folder_simple()
-                };
+                let icon = icons::folder_simple();
                 let group = SharedString::from(format!("project-chip-{index}"));
                 let remove = div()
                     .id(view_id("project-remove", index, 0))

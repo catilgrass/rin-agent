@@ -2,6 +2,8 @@
 
 use std::process::Command;
 
+use gpui::TaskExt as _;
+
 use super::compact::collect_session_paths;
 use super::mcp_config::{mcp_status_icon, mcp_status_tip};
 use super::*;
@@ -112,7 +114,7 @@ impl RinView {
         self.mcp_form = None;
         let placeholder = match kind {
             SheetFormKind::NewSession => "Session name or folder/name (optional)",
-            SheetFormKind::NewDirectory => "Absolute path or ssh:// address",
+            SheetFormKind::NewDirectory => "Absolute path",
             SheetFormKind::NewMcp => "",
             SheetFormKind::RenameSession => "Session path",
         };
@@ -206,7 +208,11 @@ impl RinView {
         cx.notify();
     }
 
-    pub(super) fn browse_directory(window: &Window, cx: &Context<'_, Self>) {
+    pub(super) fn browse_directory(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if !self.is_local_backend() {
+            self.open_directory_picker(cx);
+            return;
+        }
         let options = PathPromptOptions {
             files: false,
             directories: true,
@@ -245,6 +251,50 @@ impl RinView {
             }
         })
         .detach();
+    }
+
+    fn open_directory_picker(&mut self, cx: &mut Context<'_, Self>) {
+        let backend = self.backend.clone();
+        let zoom = self.zoom;
+        let window_style = self.window_style;
+        let main = cx.weak_entity();
+        let on_confirm = Box::new(move |path: PathBuf, _window: &mut Window, cx: &mut App| {
+            let raw = path.display().to_string();
+            if let Some(view) = main.upgrade() {
+                view.update(cx, |view, cx| view.create_pinned_directory(&raw, cx));
+            }
+        });
+        let picker = cx
+            .new(|cx| crate::picker::PickerView::new(backend, zoom, window_style, on_confirm, cx));
+        self.picker = Some(picker.downgrade());
+        let bounds = gpui::WindowBounds::centered(None, gpui::size(px(440.), px(560.)), cx);
+        let window_decorations = if cfg!(target_os = "linux") {
+            Some(match window_style {
+                WindowStyle::TilingWm => gpui::WindowDecorations::Server,
+                WindowStyle::Windows | WindowStyle::Mac => gpui::WindowDecorations::Client,
+            })
+        } else {
+            None
+        };
+        let options = gpui::WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Select directory".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            app_owns_titlebar_drag: true,
+            window_decorations,
+            window_min_size: Some(gpui::size(px(320.), px(360.))),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            window.set_native_titlebar_visibility(false);
+            picker.update(cx, |picker, cx| picker.mount(window, cx));
+            cx.new(|cx| gpui_component::Root::new(picker, window, cx))
+        });
+        opened.detach_and_log_err(cx);
     }
 
     pub(super) fn start_rename(
@@ -610,8 +660,8 @@ impl RinView {
             ),
             "Choose folder",
         )
-        .on_click(cx.listener(|_this, _event: &ClickEvent, window, cx| {
-            Self::browse_directory(window, cx);
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.browse_directory(window, cx);
         }));
         let mut column = div()
             .flex()
@@ -948,11 +998,7 @@ impl RinView {
         }
         let mono = theme::mono(cx);
         let rows = self.pinned_dirs.iter().enumerate().map(|(index, path)| {
-            let icon = if is_ssh_directory(path) {
-                icons::globe()
-            } else {
-                icons::desktop()
-            };
+            let icon = icons::desktop();
             let row_group = SharedString::from(format!("pinned-dir-{index}"));
             let click_area = div()
                 .flex()

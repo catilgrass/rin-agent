@@ -4,10 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Pick directories from the backend in a dedicated window when the backend is remote, with main-window controls, breadcrumb jumps, a parent entry and confirm or cancel buttons
+- Upload pasted and attached files to remote backends and fetch image previews from the backend
+
 ### Changed
 
 - Move session, model, MCP, pinned-directory, attachment and UI-state storage into the backend
 - Use one persistent loopback connection with backend-owned commands and events, bumping the protocol to version 19 so mismatched frontends and backends refuse to connect
+- Remove the SSH address hint from the pinned directory form
+- Store window bounds, zoom, theme and column width on the frontend and keep only the last session on the backend
 
 ### Removed
 

@@ -629,8 +629,62 @@ impl RinView {
     }
 
     pub(super) fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<'_, Self>) {
+        if self.is_local_backend() {
+            for path in paths {
+                self.send_command(CommandBody::AttachFile { path: path.clone() }, cx);
+            }
+            return;
+        }
         for path in paths {
-            self.send_command(CommandBody::AttachFile { path: path.clone() }, cx);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let name = path.file_name().map_or_else(
+                        || "upload".to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    self.send_command(CommandBody::AttachBytes { name, bytes }, cx);
+                }
+                Err(error) => {
+                    self.show_error(format!("Cannot read `{}`: {error}", path.display()), cx);
+                }
+            }
+        }
+    }
+
+    /// Returns the local file used to open or preview one attachment, when available.
+    pub(super) fn local_attachment_path(&self, attachment: &Attachment) -> Option<PathBuf> {
+        if self.is_local_backend() {
+            return Some(PathBuf::from(&attachment.path));
+        }
+        self.preview.paths.get(&attachment.path).cloned()
+    }
+
+    /// Asks the backend for previews of image attachments not cached on this device yet.
+    pub(super) fn request_missing_previews(&mut self, cx: &mut Context<'_, Self>) {
+        if self.is_local_backend() {
+            return;
+        }
+        let mut wanted = Vec::new();
+        let attachments = self.pending_attachments.iter().chain(
+            self.session
+                .elements
+                .iter()
+                .flat_map(|element| element.attachments.iter()),
+        );
+        for attachment in attachments {
+            if attachment.is_image()
+                && !self.preview.paths.contains_key(&attachment.path)
+                && !self.preview.pending.contains(&attachment.path)
+                && !self.preview.failed.contains(&attachment.path)
+            {
+                wanted.push(attachment.path.clone());
+            }
+        }
+        for path in wanted {
+            self.preview.next = self.preview.next.wrapping_add(1).max(1);
+            let request = self.preview.next;
+            self.preview.pending.insert(path.clone());
+            self.send_command(CommandBody::RequestAttachmentPreview { request, path }, cx);
         }
     }
 
@@ -924,11 +978,8 @@ impl RinView {
             .child(header)
             .child(field);
         if !self.pending_attachments.is_empty() {
-            column = column.child(Self::render_pending_attachments(
-                s,
-                &self.pending_attachments,
-                cx,
-            ));
+            column =
+                column.child(self.render_pending_attachments(s, &self.pending_attachments, cx));
         }
         let row = div()
             .id("input-row")

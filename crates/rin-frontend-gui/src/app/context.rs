@@ -1069,7 +1069,7 @@ impl RinView {
             ElementKind::User => {
                 let mut body = vec![md(0, &element.body, false)];
                 if !element.attachments.is_empty() {
-                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
+                    body.push(self.attachment_row(s, index, &element.attachments, cx));
                 }
                 div()
                     .flex()
@@ -1095,7 +1095,7 @@ impl RinView {
             ElementKind::Answer => {
                 let mut body = vec![Self::answer_body(s, &element.body)];
                 if !element.attachments.is_empty() {
-                    body.push(Self::attachment_row(s, index, &element.attachments, cx));
+                    body.push(self.attachment_row(s, index, &element.attachments, cx));
                 }
                 div()
                     .flex()

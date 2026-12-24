@@ -600,6 +600,7 @@ impl RinView {
     }
 
     pub(super) fn render_pending_attachments(
+        &self,
         s: Scale,
         attachments: &[Attachment],
         cx: &Context<'_, Self>,
@@ -612,11 +613,13 @@ impl RinView {
             .gap(s.px(4.))
             .mt(s.px(4.))
             .children(attachments.iter().enumerate().map(|(index, attachment)| {
+                let local_path = self.local_attachment_path(attachment);
                 Self::attachment_chip(
                     s,
                     view_id("pending-attachment-chip", index, 0),
                     view_id("pending-attachment-group", index, 0),
                     attachment,
+                    local_path,
                     Some(index),
                     cx,
                 )
@@ -625,6 +628,7 @@ impl RinView {
     }
 
     pub(super) fn attachment_row(
+        &self,
         s: Scale,
         element_index: usize,
         attachments: &[Attachment],
@@ -638,11 +642,13 @@ impl RinView {
             .gap(s.px(4.))
             .mt(s.px(6.))
             .children(attachments.iter().enumerate().map(|(slot, attachment)| {
+                let local_path = self.local_attachment_path(attachment);
                 Self::attachment_chip(
                     s,
                     view_id("attachment-chip", element_index, slot),
                     view_id("attachment-group", element_index, slot),
                     attachment,
+                    local_path,
                     None,
                     cx,
                 )
@@ -655,6 +661,7 @@ impl RinView {
         id: SharedString,
         group: SharedString,
         attachment: &Attachment,
+        local_path: Option<PathBuf>,
         remove: Option<usize>,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
@@ -664,7 +671,6 @@ impl RinView {
         } else {
             icons::file_text()
         };
-        let path = PathBuf::from(&attachment.path);
         let tip = SharedString::from(attachment.path.clone());
         let mut chip = div()
             .id(id)
@@ -681,11 +687,6 @@ impl RinView {
             .border_1()
             .border_color(rgb(theme::line()))
             .rounded(s.px(4.))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgb(theme::line_strong())))
-            .on_click(cx.listener(move |_this, _event: &ClickEvent, _window, cx| {
-                cx.open_with_system(&path);
-            }))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
             .child(
@@ -694,8 +695,15 @@ impl RinView {
                     .text_color(rgb(theme::fg_dim()))
                     .child(attachment.name.clone()),
             );
-        if is_image {
-            let image_path = PathBuf::from(&attachment.path);
+        if let Some(local) = local_path.clone() {
+            chip = chip
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(theme::line_strong())))
+                .on_click(cx.listener(move |_this, _event: &ClickEvent, _window, cx| {
+                    cx.open_with_system(&local);
+                }));
+        }
+        if is_image && let Some(image_path) = local_path {
             chip = chip.child(
                 div()
                     .absolute()

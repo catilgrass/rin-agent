@@ -27,7 +27,10 @@ pub mod window;
 pub use ansi::{
     AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, parse_ansi, strip_ansi, tail_ansi,
 };
-pub use attachments::{ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, image_media_type};
+pub use attachments::{
+    ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment, AttachmentKind,
+    AttachmentPreview, image_media_type,
+};
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::is_ssh_directory;
 pub use document::{
@@ -49,10 +52,11 @@ pub use models::{
 };
 pub use paths::{DirectoryLayout, cas_dir, config_dir, home_dir, sessions_dir};
 pub use protocol::{
-    Command, CommandBody, ConfirmView, DEFAULT_HOST, DEFAULT_PORT, EventBody, FrameError, Hello,
-    IndexReport, MAX_FRAME_BYTES, McpView, Message, ModelsView, Opcode, PROTOCOL_VERSION,
-    ProjectIndexReport, ProjectIndexState, RetryView, RuntimeView, SessionChange, SkillSummary,
-    Snapshot, UsageKind, UsageSlice, UsageView, Welcome, read_message, write_message,
+    Command, CommandBody, ConfirmView, DEFAULT_HOST, DEFAULT_PORT, DirectoryEntry,
+    DirectoryEntryKind, DirectoryView, EventBody, FrameError, Hello, IndexReport, MAX_FRAME_BYTES,
+    McpView, Message, ModelsView, Opcode, PROTOCOL_VERSION, ProjectIndexReport, ProjectIndexState,
+    RetryView, RuntimeView, SessionChange, SkillSummary, Snapshot, UsageKind, UsageSlice,
+    UsageView, Welcome, read_message, write_message,
 };
 pub use queue::{
     LeadSegment, find_breakpoint, has_segment, is_keep_segment, segments, should_auto_send,
@@ -72,7 +76,8 @@ pub use timing::{
 };
 pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
-    TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference, UI_STATE_FILE, UiState,
-    WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN,
+    SESSION_STATE_FILE, SessionMemory, TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
+    ThemePreference, UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, ZOOM_DEFAULT,
+    ZOOM_MAX, ZOOM_MIN,
 };
 pub use window::WindowStyle;

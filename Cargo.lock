@@ -5321,6 +5321,7 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "rin-core",
+ "serde_yaml",
  "tempfile",
 ]
 

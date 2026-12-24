@@ -264,7 +264,6 @@ pub fn empty_snapshot() -> Snapshot {
         pinned_dirs: Vec::new(),
         skills: Vec::new(),
         pending_attachments: Vec::new(),
-        ui: rin_core::UiState::default(),
         runtime: rin_core::RuntimeView::default(),
         usage: rin_core::UsageView::default(),
     }

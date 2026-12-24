@@ -7,6 +7,9 @@ use std::path::Path;
 /// keep their absolute path.
 pub const ATTACHMENT_CAS_LIMIT: u64 = 2 * 1024 * 1024;
 
+/// Largest attachment preview the backend sends over one frame.
+pub const ATTACHMENT_PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// Whether an attachment enters the model as an image or as a referenced file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +41,16 @@ impl Attachment {
     pub const fn is_image(&self) -> bool {
         matches!(self.kind, AttachmentKind::Image)
     }
+}
+
+/// Encoded bytes of one attachment served to a frontend for preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentPreview {
+    /// Encoded file bytes.
+    pub bytes: Vec<u8>,
+    /// Media type recognized from the file extension, when known.
+    #[serde(default)]
+    pub media_type: Option<String>,
 }
 
 /// Returns the media type of an image path by extension, when recognized.

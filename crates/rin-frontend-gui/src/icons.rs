@@ -43,13 +43,13 @@ icon_set!("regular";
     folder_simple => "folder-simple",
     gear_six => "gear-six",
     git_fork => "git-fork",
-    globe => "globe",
     hand_palm => "hand-palm",
     hard_drives => "hard-drives",
     image => "image",
     info => "info",
     lightning => "lightning",
     list_checks => "list-checks",
+    link_simple => "link-simple",
     lock_simple => "lock-simple",
     lock_simple_open => "lock-simple-open",
     moon => "moon",
@@ -74,6 +74,7 @@ icon_set!("regular";
 
 icon_set!("fill";
     check_square_fill => "check-square-fill",
+    folder_simple_fill => "folder-simple-fill",
     lock_simple_fill => "lock-simple-fill",
     pause_fill => "pause-fill",
     play_fill => "play-fill",

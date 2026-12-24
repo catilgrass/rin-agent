@@ -1,6 +1,6 @@
 //! The main window view: top bar, context document and the input queue.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -32,11 +32,11 @@ use rin_core::models::{
     self, CustomProvider, ModelEntry, ModelProtocol, ModelSelection, ModelsConfig, ReasoningEffort,
 };
 use rin_core::{
-    AnsiAttributes, AnsiSpan, Attachment, CommandBody, Element, ElementKind, EventBody,
-    IndexReport, InputLock, InternalMcpSummary, McpConfig, McpStatus, ModelsView, Permission,
-    ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange, SessionFile,
-    SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference,
-    UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN, format_since_ms, is_ssh_directory,
+    AnsiAttributes, AnsiSpan, Attachment, AttachmentPreview, CommandBody, Element, ElementKind,
+    EventBody, IndexReport, InputLock, InternalMcpSummary, McpConfig, McpStatus, ModelsView,
+    Permission, ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange,
+    SessionFile, SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
+    ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN, format_since_ms,
     parse_ansi, session_relative_path, split_hint_body, validate_config,
 };
 
@@ -166,6 +166,15 @@ impl ResizeSide {
             Self::Right => 1,
         }
     }
+}
+
+/// Local cache of backend attachment previews for remote backends.
+#[derive(Default)]
+struct PreviewCache {
+    paths: HashMap<String, PathBuf>,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    next: u32,
 }
 
 /// Active text column resize drag.
@@ -697,6 +706,7 @@ pub struct RinView {
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
     pending_attachments: Vec<Attachment>,
+    preview: PreviewCache,
     models: ModelsConfig,
     selection: ModelSelection,
     model_picker: MenuState,
@@ -709,6 +719,8 @@ pub struct RinView {
     context_list: ListState,
     context_rows: Vec<ContextRow>,
     backend: client::BackendClient,
+    host: IpAddr,
+    picker: Option<gpui::WeakEntity<crate::picker::PickerView>>,
     backend_snapshot: Option<Snapshot>,
     backend_runtime: RuntimeView,
     /// Share of the input box kept in the viewport while following growth.
@@ -747,6 +759,11 @@ pub struct RinView {
 }
 
 impl RinView {
+    /// Returns whether the connected backend runs on this machine.
+    pub(super) fn is_local_backend(&self) -> bool {
+        self.host == IpAddr::from([127, 0, 0, 1])
+    }
+
     fn subscribe_completion_keys(cx: &mut Context<'_, Self>) -> Subscription {
         let view = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
@@ -846,7 +863,7 @@ impl RinView {
         let context_rows = context_rows_for(&snapshot.session, &HashMap::new(), None);
         let context_list = context_list_for(context_rows.len());
         Self::schedule_startup(window, cx, start_minimized);
-        let view = Self {
+        let mut view = Self {
             session: snapshot.session.clone(),
             sessions_root: snapshot.sessions_root.clone(),
             current_session: snapshot.session_path.clone(),
@@ -868,6 +885,7 @@ impl RinView {
             checked_sessions: BTreeSet::new(),
             input,
             pending_attachments: snapshot.pending_attachments.clone(),
+            preview: PreviewCache::default(),
             models: snapshot.models.config.clone(),
             selection: snapshot.models.selection.clone(),
             model_picker: MenuState::Closed,
@@ -880,6 +898,8 @@ impl RinView {
             context_list,
             context_rows,
             backend: client::BackendClient::new(),
+            host,
+            picker: None,
             backend_snapshot: None,
             backend_runtime: RuntimeView::default(),
             follow_share: Some(1.0),
@@ -926,9 +946,10 @@ impl RinView {
         view
     }
 
-    fn finish_new(&self, host: IpAddr, port: u16, window: &Window, cx: &Context<'_, Self>) {
+    fn finish_new(&mut self, host: IpAddr, port: u16, window: &Window, cx: &mut Context<'_, Self>) {
         self.request_reindex();
         self.start_backend_events(host, port, window, cx);
+        self.request_missing_previews(cx);
     }
 
     fn start_backend_events(

@@ -1,10 +1,12 @@
-//! Window size, interface scale, text column width and theme preference.
+//! Window size, interface scale, text column width, theme preference and backend session memory.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// File name of the persisted UI state inside the config directory.
+/// File name of the frontend UI state persisted on the local device.
 pub const UI_STATE_FILE: &str = "ui.yaml";
+/// File name of the last session remembered by the backend.
+pub const SESSION_STATE_FILE: &str = "session.yaml";
 /// Default window width in logical pixels.
 pub const WINDOW_DEFAULT_WIDTH: f32 = 400.;
 /// Default window height in logical pixels.
@@ -61,7 +63,7 @@ impl ThemePreference {
     }
 }
 
-/// Last window size, position, display, maximized/minimized state, interface scale, text column width, theme and opened session persisted across restarts.
+/// Last window size, position, display, maximized/minimized state, interface scale, text column width and theme persisted on the local device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -85,8 +87,27 @@ pub struct UiState {
     pub text_width_percent: f32,
     /// Theme preference, following the system by default.
     pub theme: ThemePreference,
-    /// Session file the window showed last.
+}
+
+/// Last session selected on the backend, persisted across restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionMemory {
+    /// Session file the backend selected last, when any.
     pub last_session: Option<PathBuf>,
+}
+
+impl SessionMemory {
+    /// Clears an empty session path so the file round-trips canonically.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        Self {
+            last_session: self
+                .last_session
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
+        }
+    }
 }
 
 impl Default for UiState {
@@ -102,7 +123,6 @@ impl Default for UiState {
             zoom: ZOOM_DEFAULT,
             text_width_percent: TEXT_WIDTH_DEFAULT,
             theme: ThemePreference::System,
-            last_session: None,
         }
     }
 }
@@ -126,12 +146,6 @@ impl UiState {
             text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
                 .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
             theme: self.theme,
-            // An empty path carries no session, and keeping it would make the file
-            // round-trip to a value the frontend has to filter again.
-            last_session: self
-                .last_session
-                .clone()
-                .filter(|path| !path.as_os_str().is_empty()),
         }
     }
 }
@@ -146,7 +160,7 @@ fn finite_positive(value: f32, fallback: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemePreference, UiState};
+    use super::{SessionMemory, ThemePreference, UiState};
     use std::path::PathBuf;
 
     #[test]
@@ -174,7 +188,6 @@ mod tests {
             zoom: 99.,
             text_width_percent: 200.,
             theme: ThemePreference::Dark,
-            last_session: Some(PathBuf::new()),
         }
         .normalized();
         assert_eq!(
@@ -190,7 +203,6 @@ mod tests {
                 zoom: 3.,
                 text_width_percent: 100.,
                 theme: ThemePreference::Dark,
-                last_session: None,
             }
         );
         let state = UiState {
@@ -199,7 +211,6 @@ mod tests {
             zoom: -1.,
             text_width_percent: 10.,
             theme: ThemePreference::System,
-            last_session: None,
             ..UiState::default()
         }
         .normalized();
@@ -211,9 +222,28 @@ mod tests {
                 zoom: 1.,
                 text_width_percent: 30.,
                 theme: ThemePreference::System,
-                last_session: None,
                 ..UiState::default()
             }
+        );
+    }
+
+    #[test]
+    fn session_memory_drops_empty_paths() {
+        assert_eq!(
+            SessionMemory {
+                last_session: Some(PathBuf::new()),
+            }
+            .normalized(),
+            SessionMemory::default()
+        );
+        let path = Some(PathBuf::from("sessions").join("sample.md"));
+        assert_eq!(
+            SessionMemory {
+                last_session: path.clone(),
+            }
+            .normalized()
+            .last_session,
+            path
         );
     }
 }

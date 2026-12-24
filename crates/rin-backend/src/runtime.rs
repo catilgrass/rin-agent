@@ -30,10 +30,10 @@ use crate::agent::{self, RunOutcome, StreamControl};
 use crate::server::{SharedConnections, SharedState, broadcast, lock};
 use crate::state::AppState;
 use crate::storage::opening::skill_content;
+use crate::storage::session_state;
 use crate::storage::sessions::{
     archive_session, list_sessions, rename_session, save_session, session_relative_path,
 };
-use crate::storage::ui_state;
 use crate::tools::{Decision, Emitter};
 
 const AUTO_RETRIES: u32 = 3;
@@ -1311,13 +1311,12 @@ fn spawn_title_worker(state: &SharedState, connections: &SharedConnections, path
         guard.session.front.desc = Some(stem);
         guard.session_path = Some(new_path.clone());
         let _ = save_session(&guard.session, &new_path);
-        guard.ui_state.last_session = Some(new_path.clone());
-        let _ = ui_state::save(&storage, &guard.ui_state);
+        guard.session_memory.last_session = Some(new_path.clone());
+        let _ = session_state::save(&storage, &guard.session_memory);
         events.push(EventBody::Session {
             path: Some(new_path),
             change: SessionChange::Replace(guard.session.clone()),
         });
-        events.push(EventBody::Ui(guard.ui_state.clone()));
         if let Ok(nodes) = list_sessions(&root) {
             guard.tree.clone_from(&nodes);
             events.push(EventBody::Tree { nodes });

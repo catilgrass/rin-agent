@@ -9,7 +9,9 @@ mod app;
 mod client;
 mod content;
 mod icons;
+mod picker;
 mod sample;
+mod state;
 mod theme;
 
 use std::net::IpAddr;
@@ -30,7 +32,7 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
             client::empty_snapshot()
         }
     };
-    let ui_state = snapshot.ui.normalized();
+    let ui_state = state::load().normalized();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         let system_dark = theme::appearance_is_dark(cx.window_appearance());

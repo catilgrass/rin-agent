@@ -3,12 +3,11 @@
 //! Handshake frames use postcard; command and event frames use JSON so domain
 //! documents and configurations keep their file-format serde attributes.
 
-use crate::attachments::Attachment;
+use crate::attachments::{Attachment, AttachmentPreview};
 use crate::document::{Element, FrontMatter, InputLock, Permission, Session};
 use crate::mcp::{InternalMcpSummary, McpConfig, McpStatus};
 use crate::models::{ModelProtocol, ModelSelection, ModelsConfig};
 use crate::sessions::SessionNode;
-use crate::ui_state::UiState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 22;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -77,7 +76,7 @@ pub struct Welcome {
 }
 
 /// Client command envelope sent over the persistent connection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     /// Client-chosen request identifier echoed by error responses.
     pub id: u32,
@@ -86,7 +85,7 @@ pub struct Command {
 }
 
 /// Command sent from a frontend to the backend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandBody {
     /// Ask the backend to broadcast a fresh state snapshot.
     RefreshSnapshot,
@@ -178,10 +177,24 @@ pub enum CommandBody {
         /// Encoded image bytes.
         bytes: Vec<u8>,
     },
+    /// Upload frontend-local file bytes as a pending attachment.
+    AttachBytes {
+        /// Display file name.
+        name: String,
+        /// File bytes.
+        bytes: Vec<u8>,
+    },
     /// Remove one pending attachment.
     RemoveAttachment {
         /// Pending attachment index.
         index: usize,
+    },
+    /// Read one cached attachment for a frontend preview on another device.
+    RequestAttachmentPreview {
+        /// Client-chosen identifier echoed by [`EventBody::AttachmentPreview`].
+        request: u32,
+        /// Attachment path returned by the backend.
+        path: String,
     },
     /// Reload the skill list for the current session projects.
     RefreshSkills,
@@ -247,15 +260,17 @@ pub enum CommandBody {
         /// Raw path or ssh address.
         path: String,
     },
+    /// Read one directory on the backend for the directory picker.
+    ListDirectory {
+        /// Client-chosen identifier echoed by [`EventBody::Directory`].
+        request: u32,
+        /// Directory to read, or `None` for the backend home directory.
+        path: Option<PathBuf>,
+    },
     /// Remove a pinned directory by index.
     RemovePinnedDirectory {
         /// Index of the directory to remove.
         index: usize,
-    },
-    /// Persist UI state and window metrics.
-    SaveUiState {
-        /// New UI state.
-        state: UiState,
     },
     /// Rebuild project indexes.
     ReindexProjects {
@@ -296,7 +311,7 @@ pub enum CommandBody {
 }
 
 /// Server event sent over the persistent connection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventBody {
     /// Complete authoritative state view sent after connect and on refresh.
     Snapshot(Box<Snapshot>),
@@ -332,12 +347,26 @@ pub enum EventBody {
     PinnedDirs(Vec<String>),
     /// Skill list changed.
     Skills(Vec<SkillSummary>),
-    /// Persisted UI state changed.
-    Ui(UiState),
+    /// Result of one directory listing request for the directory picker.
+    Directory {
+        /// Request identifier from [`CommandBody::ListDirectory`].
+        request: u32,
+        /// Listing, or an explicit read error shown in the picker.
+        result: Result<DirectoryView, String>,
+    },
     /// Project index status changed.
     Index(IndexReport),
     /// Pending attachments changed.
     Attachments(Vec<Attachment>),
+    /// Result of one attachment preview request.
+    AttachmentPreview {
+        /// Request identifier from [`CommandBody::RequestAttachmentPreview`].
+        request: u32,
+        /// Attachment path that was requested.
+        path: String,
+        /// Bytes and media type, or an explicit read error shown by the frontend.
+        result: Result<AttachmentPreview, String>,
+    },
     /// Runtime state of one session changed.
     Runtime {
         /// Session file path, when the session lives at a path.
@@ -370,8 +399,6 @@ pub struct Snapshot {
     pub skills: Vec<SkillSummary>,
     /// Pending attachments for the next message.
     pub pending_attachments: Vec<Attachment>,
-    /// Persisted UI state.
-    pub ui: UiState,
     /// Runtime state of the current session.
     pub runtime: RuntimeView,
     /// Context usage estimate of the current session.
@@ -400,6 +427,40 @@ pub struct McpView {
     pub status: BTreeMap<String, McpStatus>,
     /// Embedded servers compiled into Rin.
     pub internal: Vec<InternalMcpSummary>,
+}
+
+/// Kind of one entry in a backend directory listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryEntryKind {
+    /// Directory that can be selected or entered.
+    Dir,
+    /// File shown in the listing but never selectable.
+    File,
+}
+
+/// One entry returned by a backend directory listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    /// Display name of the entry.
+    pub name: String,
+    /// Full path on the backend.
+    pub path: PathBuf,
+    /// Whether the entry is a directory or a file.
+    pub kind: DirectoryEntryKind,
+    /// Whether the entry is a symbolic link or a Windows shortcut.
+    pub is_link: bool,
+}
+
+/// Result of reading one directory on the backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryView {
+    /// Directory that was read.
+    pub path: PathBuf,
+    /// Parent directory, absent at a filesystem root.
+    pub parent: Option<PathBuf>,
+    /// Entries with directories before files.
+    pub entries: Vec<DirectoryEntry>,
 }
 
 /// Skill list entry shown to frontends.
@@ -603,7 +664,7 @@ pub struct IndexReport {
 }
 
 /// One protocol message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Client handshake.
     Hello(Hello),
@@ -807,15 +868,15 @@ fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, CommandBody, EventBody, Hello, IndexReport, McpView, Message, ModelsView, Opcode,
-        PROTOCOL_VERSION, ProjectIndexReport, ProjectIndexState, RuntimeView, SessionChange,
-        SkillSummary, Snapshot, UsageKind, UsageSlice, UsageView, Welcome, read_message,
-        write_message,
+        Command, CommandBody, DirectoryEntry, DirectoryEntryKind, DirectoryView, EventBody, Hello,
+        IndexReport, McpView, Message, ModelsView, Opcode, PROTOCOL_VERSION, ProjectIndexReport,
+        ProjectIndexState, RuntimeView, SessionChange, SkillSummary, Snapshot, UsageKind,
+        UsageSlice, UsageView, Welcome, read_message, write_message,
     };
+    use crate::attachments::AttachmentPreview;
     use crate::document::{InputLock, Permission, Session};
     use crate::models::{ModelsConfig, current_selection};
     use crate::sessions::{SessionFile, SessionNode};
-    use crate::ui_state::UiState;
     use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::path::PathBuf;
@@ -858,7 +919,6 @@ mod tests {
                 path: PathBuf::from("bsc/SKILL.md"),
             }],
             pending_attachments: Vec::new(),
-            ui: UiState::default(),
             runtime: RuntimeView::default(),
             usage: UsageView::default(),
         }
@@ -903,6 +963,27 @@ mod tests {
             id: 8,
             body: CommandBody::Send,
         }));
+        round_trip(&Message::Command(Command {
+            id: 9,
+            body: CommandBody::ListDirectory {
+                request: 42,
+                path: Some(PathBuf::from("D:\\rin")),
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 10,
+            body: CommandBody::AttachBytes {
+                name: "notes.txt".to_string(),
+                bytes: b"hello".to_vec(),
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 11,
+            body: CommandBody::RequestAttachmentPreview {
+                request: 5,
+                path: "cache/image.png".to_string(),
+            },
+        }));
     }
 
     #[test]
@@ -927,7 +1008,36 @@ mod tests {
         ])));
         round_trip(&Message::Event(EventBody::Skills(Vec::new())));
         round_trip(&Message::Event(EventBody::Attachments(Vec::new())));
-        round_trip(&Message::Event(EventBody::Ui(UiState::default())));
+        round_trip(&Message::Event(EventBody::AttachmentPreview {
+            request: 5,
+            path: "cache/image.png".to_string(),
+            result: Ok(AttachmentPreview {
+                bytes: vec![1, 2, 3],
+                media_type: Some("image/png".to_string()),
+            }),
+        }));
+        round_trip(&Message::Event(EventBody::AttachmentPreview {
+            request: 6,
+            path: "cache/other.png".to_string(),
+            result: Err("Attachment is not in the backend cache.".to_string()),
+        }));
+        round_trip(&Message::Event(EventBody::Directory {
+            request: 42,
+            result: Ok(DirectoryView {
+                path: PathBuf::from("D:\\rin"),
+                parent: Some(PathBuf::from("D:\\")),
+                entries: vec![DirectoryEntry {
+                    name: "src".to_string(),
+                    path: PathBuf::from("D:\\rin\\src"),
+                    kind: DirectoryEntryKind::Dir,
+                    is_link: false,
+                }],
+            }),
+        }));
+        round_trip(&Message::Event(EventBody::Directory {
+            request: 43,
+            result: Err("Permission denied".to_string()),
+        }));
         round_trip(&Message::Event(EventBody::Runtime {
             path: Some(PathBuf::from("a.md")),
             view: Box::new(RuntimeView::default()),

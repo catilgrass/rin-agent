@@ -9,10 +9,11 @@ use rin_core::DirectoryLayout;
 
 pub mod atomic;
 pub mod attachments;
+pub mod browse;
 pub mod directories;
 pub mod opening;
+pub mod session_state;
 pub mod sessions;
-pub mod ui_state;
 
 /// Backend storage rooted at one user home, or unset when no home is known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

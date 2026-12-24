@@ -217,7 +217,14 @@ impl RinView {
     pub(super) fn apply_theme(&mut self, dark: bool, cx: &mut Context<'_, Self>) {
         theme::apply(cx, dark);
         self.markdown = theme::markdown_style(self.zoom);
+        self.sync_picker_theme(cx);
         cx.notify();
+    }
+
+    fn sync_picker_theme(&self, cx: &mut Context<'_, Self>) {
+        if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            picker.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(super) fn on_cycle_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -287,11 +294,8 @@ impl RinView {
             zoom: self.zoom,
             text_width_percent: self.text_width_percent,
             theme: self.theme,
-            last_session: self.current_session.clone(),
         };
-        if let Err(error) = self.backend.send(CommandBody::SaveUiState { state }) {
-            eprintln!("rin: cannot save UI state: {error}");
-        }
+        crate::state::save(&state);
     }
 
     pub(super) fn set_zoom(&mut self, zoom: f32, cx: &mut Context<'_, Self>) {
@@ -301,6 +305,9 @@ impl RinView {
         self.zoom = zoom;
         self.markdown = theme::markdown_style(zoom);
         self.context_list.remeasure();
+        if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            picker.update(cx, |picker, cx| picker.set_zoom(zoom, cx));
+        }
         self.persist_ui_state();
         self.follow_tail();
         cx.notify();

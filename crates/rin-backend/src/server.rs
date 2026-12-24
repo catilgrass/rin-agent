@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use crate::mcp;
 use crate::models as model_store;
 use crate::runtime;
 use crate::state::AppState;
+use crate::storage::attachments;
+use crate::storage::browse;
 
 /// Timeout for the handshake and for writing to a client that stops reading.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -232,6 +235,53 @@ fn respond_command_except(
     }
 }
 
+/// Sends one picker listing or attachment preview to the requesting connection
+/// only, because both are private to the window that asked for them.
+fn spawn_unicast_command(
+    id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    body: CommandBody,
+) {
+    match body {
+        CommandBody::ListDirectory { request, path } => {
+            spawn_list_directory(id, writer, state, request, path);
+        }
+        CommandBody::RequestAttachmentPreview { request, path } => {
+            spawn_attachment_preview(id, writer, state, request, path);
+        }
+        _ => {}
+    }
+}
+
+/// Sends one attachment preview to the requesting connection only, because
+/// previews are private to the window that asked for them.
+fn spawn_attachment_preview(
+    id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    request: u32,
+    path: String,
+) {
+    let writer = Arc::clone(writer);
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let storage = lock(&state).storage.clone();
+        let result = attachments::preview_attachment(&storage, &path);
+        let event = Message::Event(EventBody::AttachmentPreview {
+            request,
+            path,
+            result,
+        });
+        if let Err(error) = send(&writer, &event) {
+            eprintln!("rin: backend send failed: {error}");
+        }
+        if let Err(error) = send(&writer, &Message::Event(EventBody::Ack { id })) {
+            eprintln!("rin: backend send failed: {error}");
+        }
+    });
+}
+
 fn spawn_command<F>(
     id: u32,
     writer: &Arc<Mutex<TcpStream>>,
@@ -247,6 +297,30 @@ fn spawn_command<F>(
     std::thread::spawn(move || {
         let result = task(Arc::clone(&state), Arc::clone(&connections));
         respond_command(&writer, &connections, id, result);
+    });
+}
+
+/// Answers one picker listing on the requesting connection only, because
+/// listings are private to the window that asked for them.
+fn spawn_list_directory(
+    id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    request: u32,
+    path: Option<std::path::PathBuf>,
+) {
+    let writer = Arc::clone(writer);
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let home = lock(&state).storage.home().map(Path::to_path_buf);
+        let result = browse::browse(home.as_deref(), path.as_deref());
+        let event = Message::Event(EventBody::Directory { request, result });
+        if let Err(error) = send(&writer, &event) {
+            eprintln!("rin: backend send failed: {error}");
+        }
+        if let Err(error) = send(&writer, &Message::Event(EventBody::Ack { id })) {
+            eprintln!("rin: backend send failed: {error}");
+        }
     });
 }
 
@@ -347,6 +421,10 @@ fn dispatch_command(
             let result = lock(state).apply(CommandBody::SetQueue { text });
             respond_command_except(writer, connections, id, result, Some(connection_id));
         }
+        body @ (CommandBody::ListDirectory { .. }
+        | CommandBody::RequestAttachmentPreview { .. }) => {
+            spawn_unicast_command(id, writer, state, body);
+        }
         body => {
             let result = lock(state).apply(body);
             respond_command(writer, connections, id, result);
@@ -423,7 +501,7 @@ mod tests {
     use crate::storage::Storage;
     use rin_core::{
         Command, CommandBody, EventBody, Hello, McpConfig, Message, ModelSelection,
-        PROTOCOL_VERSION, UiState, read_message, write_message,
+        PROTOCOL_VERSION, read_message, write_message,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -687,6 +765,7 @@ mod tests {
             } if session.front.desc.as_deref() == Some("alpha")
         )));
         assert!(layout.sessions.join("alpha.md").is_file());
+        assert!(layout.config.join("session.yaml").is_file());
 
         let project = home.path().join("project");
         write_message(
@@ -710,18 +789,21 @@ mod tests {
         write_message(
             &mut client,
             &Message::Command(Command {
-                id: 3,
-                body: CommandBody::SaveUiState {
-                    state: UiState {
-                        zoom: 1.25,
-                        ..UiState::default()
-                    },
+                id: 21,
+                body: CommandBody::ListDirectory {
+                    request: 77,
+                    path: Some(home.path().to_path_buf()),
                 },
             }),
         )
-        .expect("writes ui state");
-        read_until_ack(&mut client, 3);
-        assert!(layout.config.join("ui.yaml").is_file());
+        .expect("writes list directory");
+        let events = read_until_ack(&mut client, 21);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Directory { request: 77, result: Ok(view) }
+                if view.path == home.path()
+                    && view.entries.iter().any(|entry| entry.name == "project" && entry.kind == rin_core::DirectoryEntryKind::Dir)
+        )));
 
         let mcp = McpConfig {
             name: "demo".to_string(),
@@ -784,6 +866,71 @@ mod tests {
         let attachment_path = std::path::Path::new(&attachment_path);
         assert!(attachment_path.starts_with(&layout.cas));
         assert!(attachment_path.is_file());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 22,
+                body: CommandBody::AttachBytes {
+                    name: "pasted.txt".to_string(),
+                    bytes: b"uploaded".to_vec(),
+                },
+            }),
+        )
+        .expect("writes upload");
+        let events = read_until_ack(&mut client, 22);
+        let uploaded = events
+            .iter()
+            .find_map(|event| match event {
+                EventBody::Attachments(items) => {
+                    items.iter().find(|item| item.name == "pasted.txt").cloned()
+                }
+                _ => None,
+            })
+            .expect("uploaded attachment event");
+        assert!(std::path::Path::new(&uploaded.path).is_file());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 23,
+                body: CommandBody::RequestAttachmentPreview {
+                    request: 81,
+                    path: uploaded.path.clone(),
+                },
+            }),
+        )
+        .expect("writes preview request");
+        let events = read_until_ack(&mut client, 23);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::AttachmentPreview {
+                request: 81,
+                path,
+                result: Ok(preview),
+            } if path == &uploaded.path && preview.bytes == b"uploaded"
+        )));
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 24,
+                body: CommandBody::RequestAttachmentPreview {
+                    request: 82,
+                    path: project.display().to_string(),
+                },
+            }),
+        )
+        .expect("writes rejected preview request");
+        let events = read_until_ack(&mut client, 24);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::AttachmentPreview {
+                request: 82,
+                result: Err(message),
+                ..
+            } if message.contains("not in the backend cache")
+        )));
 
         write_message(
             &mut client,

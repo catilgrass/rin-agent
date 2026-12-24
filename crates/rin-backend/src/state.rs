@@ -13,22 +13,24 @@ use rin_core::models::{
 use rin_core::{
     Attachment, CommandBody, ConfirmView, Element, ElementKind, EventBody, ForkInfo, FrontMatter,
     InputLock, McpConfig, McpRef, McpStatus, McpView, ModelSelection, ModelsConfig, ModelsView,
-    Permission, RetryView, RuntimeView, Session, SessionChange, SessionNode, Skill, SkillSummary,
-    Snapshot, UiState, UsageView,
+    Permission, RetryView, RuntimeView, Session, SessionChange, SessionMemory, SessionNode, Skill,
+    SkillSummary, Snapshot, UsageView,
 };
 
 use crate::agent::StreamControl;
 use crate::mcp;
 use crate::models as model_store;
 use crate::storage::Storage;
-use crate::storage::attachments::{attach_file, attach_image_bytes};
+use crate::storage::attachments::{
+    attach_file, attach_image_bytes, attach_upload as upload_attachment,
+};
 use crate::storage::directories::{self, add as add_pinned_directory};
 use crate::storage::opening::{build_opening, build_project_opening, list_skills};
+use crate::storage::session_state;
 use crate::storage::sessions::{
     archive_session, delete_session, fork_session_path, list_sessions, load_session, move_session,
     new_session_draft_path, new_session_path, rename_session, save_session,
 };
-use crate::storage::ui_state;
 use crate::usage::{self, UsageCache, UsageTail};
 
 /// Automatic retry state for one session.
@@ -151,8 +153,8 @@ pub struct AppState {
     pub skills: Vec<Skill>,
     /// Pending attachments for the next message.
     pub pending_attachments: Vec<Attachment>,
-    /// Persisted UI state.
-    pub ui_state: UiState,
+    /// Last session selected on the backend, remembered across restarts.
+    pub session_memory: SessionMemory,
     /// Runtime state of the current session.
     pub runtime: RuntimeState,
     /// Context usage estimate of the current session.
@@ -178,7 +180,7 @@ impl Default for AppState {
             pinned_dirs: Vec::new(),
             skills: Vec::new(),
             pending_attachments: Vec::new(),
-            ui_state: UiState::default(),
+            session_memory: SessionMemory::default(),
             runtime: RuntimeState::default(),
             usage: UsageCache::default(),
             tasks: BTreeMap::new(),
@@ -187,18 +189,18 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Loads the session, configurations, skill list and UI state from the environment.
+    /// Loads the session, configurations, skill list and session memory from the environment.
     pub fn load() -> Self {
         Self::load_with(Storage::from_environment())
     }
 
-    /// Loads the session, configurations, skill list and UI state from `storage`.
+    /// Loads the session, configurations, skill list and session memory from `storage`.
     pub fn load_with(storage: Storage) -> Self {
-        let ui_state = match ui_state::load(&storage) {
-            Ok(state) => state.normalized(),
+        let session_memory = match session_state::load(&storage) {
+            Ok(memory) => memory.normalized(),
             Err(error) => {
-                eprintln!("rin: backend: cannot load UI state: {error}");
-                UiState::default()
+                eprintln!("rin: backend: cannot load session memory: {error}");
+                SessionMemory::default()
             }
         };
         let root = storage.sessions_dir().map(Path::to_path_buf);
@@ -218,7 +220,7 @@ impl AppState {
                 ),
             }
         }
-        let remembered = ui_state
+        let remembered = session_memory
             .last_session
             .as_deref()
             .filter(|path| {
@@ -283,7 +285,7 @@ impl AppState {
             pinned_dirs,
             skills,
             pending_attachments: Vec::new(),
-            ui_state,
+            session_memory,
             runtime: RuntimeState::default(),
             usage,
             tasks: BTreeMap::new(),
@@ -302,7 +304,6 @@ impl AppState {
             pinned_dirs: self.pinned_dirs.clone(),
             skills: self.skills_view(),
             pending_attachments: self.pending_attachments.clone(),
-            ui: self.ui_state.clone(),
             runtime: self.runtime.view(self.session_path.clone()),
             usage: self.usage_view(),
         }
@@ -448,12 +449,13 @@ impl AppState {
             .map_err(|error| format!("Cannot save session `{}`: {error}", path.display()))
     }
 
-    fn sync_ui_last_session(&mut self) -> EventBody {
-        self.ui_state.last_session.clone_from(&self.session_path);
-        if let Err(error) = ui_state::save(&self.storage, &self.ui_state) {
-            eprintln!("rin: backend: cannot save UI state: {error}");
+    fn sync_last_session(&mut self) {
+        self.session_memory
+            .last_session
+            .clone_from(&self.session_path);
+        if let Err(error) = session_state::save(&self.storage, &self.session_memory) {
+            eprintln!("rin: backend: cannot save session state: {error}");
         }
-        EventBody::Ui(self.ui_state.clone())
     }
 
     fn save_models(&mut self) -> Result<(), String> {
@@ -495,6 +497,7 @@ impl AppState {
             CommandBody::SetInputLock { input_lock } => self.set_input_lock(input_lock),
             CommandBody::AttachFile { path } => self.attach_file_path(&path),
             CommandBody::AttachImage { bytes } => self.attach_image(&bytes),
+            CommandBody::AttachBytes { name, bytes } => self.attach_upload(&name, &bytes),
             CommandBody::RemoveAttachment { index } => self.remove_attachment(index),
             CommandBody::RefreshSkills => Ok(vec![self.refresh_skills()]),
             CommandBody::SetModelSelection { selection } => self.set_model_selection(selection),
@@ -505,7 +508,6 @@ impl AppState {
             CommandBody::DeleteMcpConfig { name } => self.delete_mcp_config(&name),
             CommandBody::AddPinnedDirectory { path } => self.add_pinned(&path),
             CommandBody::RemovePinnedDirectory { index } => self.remove_pinned(index),
-            CommandBody::SaveUiState { state } => self.save_ui(&state),
             CommandBody::ReindexProjects { projects } => {
                 crate::index::rebuild(&projects);
                 Ok(vec![EventBody::Index(crate::index::status(&projects))])
@@ -514,6 +516,8 @@ impl AppState {
                 Ok(vec![EventBody::Index(crate::index::status(&projects))])
             }
             CommandBody::ProbeMcpStatus
+            | CommandBody::ListDirectory { .. }
+            | CommandBody::RequestAttachmentPreview { .. }
             | CommandBody::StopMcpServer { .. }
             | CommandBody::AddMcpUsage { .. }
             | CommandBody::CreateCustomProvider { .. }
@@ -547,10 +551,9 @@ impl AppState {
         self.pending_attachments.clear();
         self.sync_usage();
         let skills = self.refresh_skills();
-        let ui = self.sync_ui_last_session();
+        self.sync_last_session();
         let mut events = vec![self.session_event(SessionChange::Replace(self.session.clone()))];
         events.push(skills);
-        events.push(ui);
         events.push(self.attachments_event());
         events.push(Self::runtime_event(Some(path.to_path_buf()), &self.runtime));
         events.push(EventBody::Usage(self.usage_view()));
@@ -599,11 +602,10 @@ impl AppState {
         self.sync_usage();
         let tree = self.reload_tree()?;
         let skills = self.refresh_skills();
-        let ui = self.sync_ui_last_session();
+        self.sync_last_session();
         let mut events = vec![self.session_event(SessionChange::Replace(self.session.clone()))];
         events.push(tree);
         events.push(skills);
-        events.push(ui);
         events.push(self.attachments_event());
         events.push(Self::runtime_event(
             self.session_path.clone(),
@@ -647,7 +649,7 @@ impl AppState {
         let mut events = Vec::new();
         if is_current {
             events.push(self.session_event(SessionChange::Replace(self.session.clone())));
-            events.push(self.sync_ui_last_session());
+            self.sync_last_session();
         }
         events.push(self.reload_tree()?);
         Ok(events)
@@ -668,7 +670,7 @@ impl AppState {
             self.session_path = Some(moved);
             self.save_session()?;
             events.push(self.session_event(SessionChange::Replace(self.session.clone())));
-            events.push(self.sync_ui_last_session());
+            self.sync_last_session();
         }
         events.push(self.reload_tree()?);
         Ok(events)
@@ -769,10 +771,9 @@ impl AppState {
         self.pending_attachments.clear();
         self.sync_usage();
         let tree = self.reload_tree()?;
-        let ui = self.sync_ui_last_session();
+        self.sync_last_session();
         let mut events = vec![self.session_event(SessionChange::Replace(self.session.clone()))];
         events.push(tree);
-        events.push(ui);
         events.push(self.attachments_event());
         events.push(Self::runtime_event(
             self.session_path.clone(),
@@ -786,7 +787,7 @@ impl AppState {
         let mut events = Vec::new();
         if self.session_path.as_deref() == Some(path) {
             self.session_path = Some(archived);
-            events.push(self.sync_ui_last_session());
+            self.sync_last_session();
         }
         events.push(self.reload_tree()?);
         Ok(events)
@@ -945,6 +946,12 @@ impl AppState {
         Ok(vec![self.attachments_event()])
     }
 
+    fn attach_upload(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<EventBody>, String> {
+        let attachment = upload_attachment(&self.storage, name, bytes)?;
+        self.push_attachment(attachment);
+        Ok(vec![self.attachments_event()])
+    }
+
     fn push_attachment(&mut self, attachment: Attachment) {
         if !self
             .pending_attachments
@@ -1037,13 +1044,6 @@ impl AppState {
         directories::save(&self.storage, &entries)?;
         self.pinned_dirs = entries;
         Ok(vec![EventBody::PinnedDirs(self.pinned_dirs.clone())])
-    }
-
-    fn save_ui(&mut self, state: &UiState) -> Result<Vec<EventBody>, String> {
-        let state = state.normalized();
-        ui_state::save(&self.storage, &state)?;
-        self.ui_state = state;
-        Ok(vec![EventBody::Ui(self.ui_state.clone())])
     }
 
     /// Applies probed MCP statuses and reports whether the view changed.
@@ -1372,7 +1372,6 @@ mod tests {
             description: "BSC compiler".to_string(),
             path: PathBuf::from("bsc/SKILL.md"),
         });
-        state.ui_state.zoom = 1.5;
         let snapshot = state.snapshot();
         assert_eq!(snapshot.session_path, Some(PathBuf::from("a.md")));
         assert_eq!(snapshot.session.elements.len(), 1);
@@ -1389,7 +1388,20 @@ mod tests {
                 path: PathBuf::from("bsc/SKILL.md"),
             }]
         );
-        assert_eq!(snapshot.ui.zoom, 1.5);
+    }
+
+    #[test]
+    fn remembers_the_last_session_on_the_backend() {
+        let home = tempdir().expect("temp home");
+        let mut state = AppState {
+            storage: Storage::from_home(home.path().to_path_buf()),
+            ..AppState::default()
+        };
+        let path = home.path().join("sessions").join("sample.md");
+        state.session_path = Some(path.clone());
+        state.sync_last_session();
+        let stored = crate::storage::session_state::load(&state.storage).expect("loads state");
+        assert_eq!(stored.last_session, Some(path));
     }
 
     #[test]

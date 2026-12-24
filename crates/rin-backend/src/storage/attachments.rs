@@ -5,7 +5,10 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use rin_core::attachments::{ATTACHMENT_CAS_LIMIT, Attachment, AttachmentKind, image_media_type};
+use rin_core::attachments::{
+    ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment, AttachmentKind,
+    AttachmentPreview, image_media_type,
+};
 use sha2::{Digest, Sha256};
 
 use super::Storage;
@@ -19,6 +22,51 @@ pub fn attach_file(storage: &Storage, source: &Path) -> Result<Attachment, Strin
 /// Captures encoded image bytes as an image attachment using backend storage.
 pub fn attach_image_bytes(storage: &Storage, bytes: &[u8]) -> Result<Attachment, String> {
     attach_image_bytes_in(bytes, storage.cas_dir())
+}
+
+/// Captures uploaded file bytes as an attachment using backend storage.
+///
+/// Uploaded files always enter the CAS because a path on the frontend device
+/// does not exist on a remote backend.
+///
+/// # Errors
+///
+/// Returns a message when the CAS directory is unknown or writing fails.
+pub fn attach_upload(storage: &Storage, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
+    attach_upload_in(name, bytes, storage.cas_dir())
+}
+
+/// Reads one cached attachment inside the backend CAS for a frontend preview.
+///
+/// # Errors
+///
+/// Returns a message when the CAS directory is unknown, the path escapes the
+/// cache, the file is too large for one frame, or reading fails.
+pub fn preview_attachment(storage: &Storage, path: &str) -> Result<AttachmentPreview, String> {
+    let cas = storage
+        .cas_dir()
+        .ok_or_else(|| "Cannot locate the attachment cache directory.".to_string())?;
+    let cache_root = fs::canonicalize(cas)
+        .map_err(|error| format!("Cannot locate the attachment cache directory: {error}"))?;
+    let resolved = fs::canonicalize(Path::new(path))
+        .map_err(|error| format!("Cannot read `{path}`: {error}"))?;
+    if !resolved.starts_with(&cache_root) {
+        return Err("Attachment is not in the backend cache.".to_string());
+    }
+    let metadata =
+        fs::metadata(&resolved).map_err(|error| format!("Cannot read `{path}`: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("`{path}` is not a file."));
+    }
+    if metadata.len() > ATTACHMENT_PREVIEW_MAX_BYTES as u64 {
+        return Err(format!(
+            "Attachment `{path}` is too large to preview ({} bytes, limit {ATTACHMENT_PREVIEW_MAX_BYTES} bytes).",
+            metadata.len()
+        ));
+    }
+    let bytes = fs::read(&resolved).map_err(|error| format!("Cannot read `{path}`: {error}"))?;
+    let media_type = image_media_type(Path::new(path)).map(str::to_string);
+    Ok(AttachmentPreview { bytes, media_type })
 }
 
 fn attach_file_in(source: &Path, cas: Option<&Path>) -> Result<Attachment, String> {
@@ -62,6 +110,35 @@ fn attach_image_bytes_in(bytes: &[u8], cas: Option<&Path>) -> Result<Attachment,
         path,
         media_type: Some(media_type.to_string()),
     })
+}
+
+fn attach_upload_in(name: &str, bytes: &[u8], cas: Option<&Path>) -> Result<Attachment, String> {
+    let name = sanitize_upload_name(name);
+    let cas = cas.ok_or_else(|| "Cannot locate the attachment cache directory.".to_string())?;
+    let extension = Path::new(&name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let (_, path) = store_bytes_in_cas(bytes, extension, cas)?;
+    let media_type = image_media_type(Path::new(&name)).map(str::to_string);
+    let kind = media_type
+        .as_ref()
+        .map_or(AttachmentKind::File, |_| AttachmentKind::Image);
+    Ok(Attachment {
+        kind,
+        name,
+        path,
+        media_type,
+    })
+}
+
+fn sanitize_upload_name(name: &str) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        "upload".to_string()
+    } else {
+        leaf.to_string()
+    }
 }
 
 fn normalize_image_bytes(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, &'static str), String> {
@@ -149,9 +226,13 @@ fn plain_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{attach_file_in, attach_image_bytes_in, plain_path};
+    use super::{
+        attach_file_in, attach_image_bytes_in, attach_upload, attach_upload_in, plain_path,
+        preview_attachment,
+    };
+    use crate::storage::Storage;
     use rin_core::AttachmentKind;
-    use rin_core::attachments::ATTACHMENT_CAS_LIMIT;
+    use rin_core::attachments::{ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES};
     use std::fs;
     use std::io::Cursor;
     use std::path::Path;
@@ -178,6 +259,58 @@ mod tests {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
         );
         assert_eq!(fs::read(&first.path).expect("reads cas"), bytes);
+    }
+
+    #[test]
+    fn uploads_bytes_into_the_cas_with_sanitized_names() {
+        let root = tempdir().expect("temp dir");
+        let cas = root.path().join("cas");
+        let first =
+            attach_upload_in("..\\pictures/Photo.PNG", b"img", Some(&cas)).expect("uploads image");
+        assert_eq!(first.name, "Photo.PNG");
+        assert_eq!(first.kind, AttachmentKind::Image);
+        assert_eq!(first.media_type.as_deref(), Some("image/png"));
+        assert!(Path::new(&first.path).starts_with(&cas));
+        assert_eq!(fs::read(&first.path).expect("reads cas"), b"img");
+
+        let second = attach_upload_in("copy.png", b"img", Some(&cas)).expect("uploads again");
+        assert_eq!(first.path, second.path);
+        let notes = attach_upload_in("notes.txt", b"text", Some(&cas)).expect("uploads file");
+        assert_eq!(notes.kind, AttachmentKind::File);
+        assert_eq!(notes.media_type, None);
+        assert_eq!(
+            attach_upload_in("", b"x", Some(&cas))
+                .expect("uploads unnamed")
+                .name,
+            "upload"
+        );
+    }
+
+    #[test]
+    fn previews_only_files_inside_the_cas_under_the_size_limit() {
+        let root = tempdir().expect("temp dir");
+        let storage = Storage::from_home(root.path().to_path_buf());
+        let attachment =
+            attach_upload(&storage, "shot.png", b"\x89PNG\r\n\x1a\n").expect("uploads");
+        let preview = preview_attachment(&storage, &attachment.path).expect("previews");
+        assert_eq!(preview.bytes, b"\x89PNG\r\n\x1a\n");
+        assert_eq!(preview.media_type.as_deref(), Some("image/png"));
+
+        let outside = root.path().join("outside.png");
+        fs::write(&outside, b"secret").expect("writes outside");
+        let error = preview_attachment(&storage, &outside.display().to_string())
+            .expect_err("rejects outside path");
+        assert!(error.contains("not in the backend cache"), "{error}");
+
+        let cas = storage.cas_dir().expect("cas dir");
+        fs::create_dir_all(cas).expect("creates cas");
+        let big = cas.join("big.png");
+        let file = fs::File::create(&big).expect("creates big");
+        file.set_len(u64::try_from(ATTACHMENT_PREVIEW_MAX_BYTES).expect("fits") + 1)
+            .expect("extends big");
+        let error =
+            preview_attachment(&storage, &big.display().to_string()).expect_err("rejects big file");
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[test]

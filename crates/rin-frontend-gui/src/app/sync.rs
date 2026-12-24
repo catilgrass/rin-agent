@@ -68,8 +68,10 @@ impl RinView {
                 self.apply_skills(skills);
                 cx.notify();
             }
-            client::ConnectionEvent::Event(EventBody::Ui(state)) => {
-                self.apply_ui_state(&state, cx);
+            client::ConnectionEvent::Event(EventBody::Directory { request, result }) => {
+                if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                    picker.update(cx, |picker, cx| picker.on_directory(request, result, cx));
+                }
             }
             client::ConnectionEvent::Event(EventBody::Index(report)) => {
                 self.index_error = None;
@@ -78,9 +80,15 @@ impl RinView {
             }
             client::ConnectionEvent::Event(EventBody::Attachments(items)) => {
                 self.pending_attachments = items;
+                self.request_missing_previews(cx);
                 self.refresh_tail_item(CONTEXT_INPUT_ITEM);
                 self.follow_tail();
                 cx.notify();
+            }
+            client::ConnectionEvent::Event(EventBody::AttachmentPreview {
+                path, result, ..
+            }) => {
+                self.apply_attachment_preview(path, result, cx);
             }
             client::ConnectionEvent::Event(EventBody::Runtime { path, view }) => {
                 if path.as_deref() == self.current_session.as_deref() || path.is_none() {
@@ -120,7 +128,32 @@ impl RinView {
         self.usage_view = snapshot.usage;
         self.apply_session_document(snapshot.session, window, cx);
         self.apply_runtime_view(snapshot.runtime, window, cx);
-        self.apply_ui_state(&snapshot.ui, cx);
+        self.request_missing_previews(cx);
+    }
+
+    fn apply_attachment_preview(
+        &mut self,
+        path: String,
+        result: Result<AttachmentPreview, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.preview.pending.remove(&path);
+        match result {
+            Ok(preview) => match crate::state::save_preview(&path, &preview.bytes) {
+                Ok(local) => {
+                    self.preview.paths.insert(path, local);
+                    cx.notify();
+                }
+                Err(error) => {
+                    eprintln!("rin: cannot cache attachment preview: {error}");
+                    self.preview.failed.insert(path);
+                }
+            },
+            Err(error) => {
+                eprintln!("rin: cannot preview attachment: {error}");
+                self.preview.failed.insert(path);
+            }
+        }
     }
 
     fn apply_skills(&mut self, skills: Vec<SkillSummary>) {
@@ -179,24 +212,6 @@ impl RinView {
             refresh.error = Some(message.to_string());
         }
         self.show_error(message.to_string(), cx);
-    }
-
-    fn apply_ui_state(&mut self, state: &UiState, cx: &mut Context<'_, Self>) {
-        let zoom = normalized_zoom(state.zoom);
-        if (self.zoom - zoom).abs() > f32::EPSILON {
-            self.zoom = zoom;
-            self.markdown = theme::markdown_style(zoom);
-            self.context_list.remeasure();
-        }
-        if (self.text_width_percent - state.text_width_percent).abs() > f32::EPSILON {
-            self.text_width_percent = state
-                .text_width_percent
-                .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX);
-        }
-        if self.theme != state.theme {
-            self.theme = state.theme;
-        }
-        cx.notify();
     }
 
     fn apply_session_document(
@@ -271,6 +286,7 @@ impl RinView {
                 cx.notify();
             }
         }
+        self.request_missing_previews(cx);
     }
 
     fn apply_runtime_view(
