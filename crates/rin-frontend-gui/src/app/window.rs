@@ -133,11 +133,7 @@ pub(super) fn zoom_after(zoom: f32, lines: f32) -> f32 {
 }
 
 impl RinView {
-    pub(super) fn on_window_bounds_changed(
-        &mut self,
-        window: &Window,
-        cx: &Context<'_, Self>,
-    ) {
+    pub(super) fn on_window_bounds_changed(&mut self, window: &Window, cx: &Context<'_, Self>) {
         if self.sync_window_state(window, cx) {
             self.schedule_ui_state_save(cx);
         }
