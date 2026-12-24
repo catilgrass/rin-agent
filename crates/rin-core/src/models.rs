@@ -346,9 +346,7 @@ pub fn default_selection() -> ModelSelection {
         provider: provider
             .map_or("deepseek", |provider| provider.id)
             .to_string(),
-        model: model
-            .map_or("deepseek-v4-flash", |model| model.id)
-            .to_string(),
+        model: model.map_or("deepseek-flash", |model| model.id).to_string(),
         effort: ReasoningEffort::High,
     }
 }
@@ -973,7 +971,7 @@ mod tests {
         let selection = default_selection();
         let resolved = resolve_selection(&config, &selection).expect("resolves builtin");
         assert_eq!(resolved.provider, "deepseek");
-        assert_eq!(resolved.model, "deepseek-v4-flash");
+        assert_eq!(resolved.model, "deepseek-flash");
         assert_eq!(resolved.protocol, ModelProtocol::OpenAiCompatible);
         assert_eq!(resolved.context_window, 1_048_576);
         assert!(resolved.builtin);
@@ -1023,7 +1021,7 @@ mod tests {
         let mut config = ModelsConfig::default();
         let fetched = vec![
             FetchedModel {
-                id: "deepseek-v4-flash".to_string(),
+                id: "deepseek-flash".to_string(),
                 name: None,
                 context_window: 0,
             },

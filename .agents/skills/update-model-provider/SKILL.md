@@ -34,7 +34,7 @@ Each provider entry has exactly `id`, `name`, `protocol`, `base_url`, `api_key_e
   - `id`: exact wire model id, case-sensitive.
   - `name`: English display name.
   - `context_window`: context window in tokens. Use `0` only when the value is unknown; it falls back to `DEFAULT_CONTEXT_WINDOW` (1,000,000). Do not guess a positive value.
-  - Put the recommended model first within a provider. The default provider is `deepseek`, and its first model is the default selection. Today that model is `deepseek-v4-flash`, which is also used by legacy config in `crates/rin-backend/src/config.rs`. If the default model changes, update `default_selection` in `crates/rin-core/src/models.rs`, `DEEPSEEK_MODEL` in `crates/rin-backend/src/config.rs`, and their tests together.
+  - Put the recommended model first within a provider. The default provider is `deepseek`, and its first model is the default selection. Today that model is `deepseek-flash`, which is also used by legacy config in `crates/rin-backend/src/config.rs`. If the default model changes, update `default_selection` in `crates/rin-core/src/models.rs`, `DEEPSEEK_MODEL` in `crates/rin-backend/src/config.rs`, and their tests together.
   - Provider order is display order. Keep the default provider first.
 
 ## SOP

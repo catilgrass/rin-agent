@@ -12,7 +12,7 @@ use rin_core::models::{
 use serde::Deserialize;
 
 const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
-const DEEPSEEK_MODEL: &str = "deepseek-v4-flash";
+const DEEPSEEK_MODEL: &str = "deepseek-flash";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEEPSEEK_KEY_ENV: &str = "DEEPSEEK_API_KEY";
 const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
@@ -240,7 +240,7 @@ mod tests {
         let config = resolve_legacy(deepseek_file("key"), None).expect("resolves");
         assert_eq!(config.protocol, ModelProtocol::OpenAiCompatible);
         assert_eq!(config.provider_id, "deepseek");
-        assert_eq!(config.model, "deepseek-v4-flash");
+        assert_eq!(config.model, "deepseek-flash");
         assert_eq!(config.url, "https://api.deepseek.com/chat/completions");
         assert_eq!(config.api_key.as_deref(), Some("key"));
         assert_eq!(config.reasoning_effort, ReasoningEffort::High);

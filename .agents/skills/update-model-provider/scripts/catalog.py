@@ -36,7 +36,7 @@ MODEL_LIST_LIMIT = "1000"
 FETCH_TIMEOUT = 15.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_PROVIDER = "deepseek"
-DEFAULT_MODEL = "deepseek-v4-flash"
+DEFAULT_MODEL = "deepseek-flash"
 
 
 def load_catalog(path: Path) -> dict:

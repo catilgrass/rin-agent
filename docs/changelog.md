@@ -11,12 +11,15 @@ All notable changes to this project will be documented in this file.
 - Inject a context budget hint when usage crosses each 10% step, including auto-compaction settings and budget advice
 - Show the pixel icon on the Windows executable
 - Add smooth mouse wheel scrolling to the context document
+- Add the Kimi K3.1 Pro Highspeed and Kimi K2.7 Code Highspeed models
 
 ### Changed
 
 - Merge the User and Assistant context usage slices into Chat and count Hints separately
 - Replace inline timing notes with Time hints for tasks over 30 seconds and messages sent over 5 minutes after a session ends
 - Move compaction triggering, transcript building and summary generation into the backend
+- Rename the DeepSeek Flash model id to `deepseek-flash`
+- Set the Kimi context windows to 1M for K3 and K3.1 Pro and 256K for K2.6 and K2.7 Code
 
 ### Fixed
 
