@@ -347,20 +347,6 @@ pub fn slash_query(text: &str, cursor: usize) -> Option<SlashQuery> {
     })
 }
 
-/// Splits a leading slash command into its name and the message after it.
-///
-pub fn split_slash_command(text: &str) -> Option<(&str, &str)> {
-    let trimmed = text.trim();
-    let rest = trimmed.strip_prefix('/')?;
-    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let name = rest.get(..name_end)?;
-    if name.is_empty() {
-        return None;
-    }
-    let message = rest.get(name_end..)?.trim();
-    Some((name, message))
-}
-
 fn keep_marker(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
     let segment = &text[start..end];
     let trimmed = segment.trim_start();
@@ -377,7 +363,7 @@ mod tests {
     use super::{
         CommandTokenKind, PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind,
         SlashQuery, answer_lines, highlight_command, parse_questions, preview, queue_tokens,
-        slash_query, split_slash_command, split_tool_body, split_tool_call, split_tool_result,
+        slash_query, split_tool_body, split_tool_call, split_tool_result,
     };
 
     #[test]
@@ -610,16 +596,5 @@ mod tests {
         );
         assert_eq!(slash_query("text /bsc", 9), None);
         assert_eq!(slash_query(";;/compact", 10), None);
-    }
-
-    #[test]
-    fn splits_a_slash_command_from_its_message() {
-        assert_eq!(
-            split_slash_command("/bsc build the widget"),
-            Some(("bsc", "build the widget"))
-        );
-        assert_eq!(split_slash_command("/compact"), Some(("compact", "")));
-        assert_eq!(split_slash_command("/"), None);
-        assert_eq!(split_slash_command("plain text"), None);
     }
 }

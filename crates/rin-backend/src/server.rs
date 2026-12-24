@@ -1,34 +1,49 @@
-//! TCP listener: handshake, request dispatch and streamed frames.
+//! TCP listener: handshake, command dispatch and event broadcast.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
 use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rin_core::{
-    ChatRequest, CompactRequest, CompactedEvent, CompleteRequest, ConfirmEvent, ConfirmReply,
-    Delta, DeltaKind, Done, FileStamp, FinishReason, FrameError, HintEvent, Message,
-    PROTOCOL_VERSION, PreparingEvent, QuestionEvent, QueueEvent, RoundEvent, ServerError, Stop,
-    Timing, ToolCallEvent, ToolOutputEvent, ToolResultEvent, Welcome, read_message, write_message,
+    Command, CommandBody, EventBody, FrameError, McpStatus, Message, PROTOCOL_VERSION, Welcome,
+    read_message, write_message,
 };
 
 use crate::ServerConfig;
-use crate::agent::{self, RunOutcome, StreamControl};
-use crate::index;
-use crate::tools::{Decision, Emitter};
+use crate::mcp;
+use crate::models as model_store;
+use crate::runtime;
+use crate::state::AppState;
 
 /// Timeout for the handshake and for writing to a client that stops reading.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-type ActiveStreams = Arc<Mutex<HashMap<u32, Arc<StreamControl>>>>;
+/// Shared backend state.
+pub type SharedState = Arc<Mutex<AppState>>;
+
+/// Connected frontend writers.
+#[derive(Default)]
+pub struct Connections {
+    next_id: u64,
+    writers: Vec<(u64, Arc<Mutex<TcpStream>>)>,
+}
+
+/// Shared connected frontend writers.
+pub type SharedConnections = Arc<Mutex<Connections>>;
 
 enum Handshake {
     Accepted,
     Rejected,
 }
 
+/// Runs the backend server until it stops.
+///
+/// # Errors
+///
+/// Returns an error when the listener cannot bind, the handshake token cannot
+/// be prepared or the server fails while running.
 pub fn serve(config: &ServerConfig) -> io::Result<()> {
     rin_core::tooling::init_shell();
     let token = if config.token_auth {
@@ -37,13 +52,19 @@ pub fn serve(config: &ServerConfig) -> io::Result<()> {
         None
     };
     let token = Arc::new(token);
+    let state = Arc::new(Mutex::new(AppState::load()));
+    let connections: SharedConnections = Arc::new(Mutex::new(Connections::default()));
     let listener = TcpListener::bind((config.host, config.port))?;
     eprintln!("rin: backend listening on {}", listener.local_addr()?);
     for incoming in listener.incoming() {
         let stream = incoming?;
         let token = Arc::clone(&token);
+        let state = Arc::clone(&state);
+        let connections = Arc::clone(&connections);
         std::thread::spawn(move || {
-            if let Err(error) = handle_connection(stream, token.as_ref().as_deref()) {
+            if let Err(error) =
+                handle_connection(stream, token.as_ref().as_deref(), &state, &connections)
+            {
                 eprintln!("rin: backend connection failed: {error}");
             }
         });
@@ -51,14 +72,21 @@ pub fn serve(config: &ServerConfig) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_connection(stream: TcpStream, expected_token: Option<&str>) -> io::Result<()> {
-    handle_connection_with_timeout(stream, expected_token, IO_TIMEOUT)
+fn handle_connection(
+    stream: TcpStream,
+    expected_token: Option<&str>,
+    state: &SharedState,
+    connections: &SharedConnections,
+) -> io::Result<()> {
+    handle_connection_with_timeout(stream, expected_token, IO_TIMEOUT, state, connections)
 }
 
 fn handle_connection_with_timeout(
     stream: TcpStream,
     expected_token: Option<&str>,
     io_timeout: Duration,
+    state: &SharedState,
+    connections: &SharedConnections,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(io_timeout))?;
@@ -69,36 +97,64 @@ fn handle_connection_with_timeout(
         Handshake::Accepted => {}
         Handshake::Rejected => return Ok(()),
     }
-    // A cloned socket keeps its own read timeout on Windows, so clear the handle the loop
-    // reads from rather than the writer clone.
     reader.set_read_timeout(None)?;
+    let connection_id = register_connection(connections, &writer);
+    serve_connection(BufReader::new(reader), &writer, state, connections);
+    unregister_connection(connections, connection_id);
+    Ok(())
+}
 
-    let active: ActiveStreams = Arc::new(Mutex::new(HashMap::new()));
-    let mut reader = BufReader::new(reader);
+fn register_connection(connections: &SharedConnections, writer: &Arc<Mutex<TcpStream>>) -> u64 {
+    let mut guard = lock(connections);
+    guard.next_id = guard.next_id.wrapping_add(1);
+    let id = guard.next_id;
+    guard.writers.push((id, Arc::clone(writer)));
+    id
+}
+
+fn unregister_connection(connections: &SharedConnections, id: u64) {
+    lock(connections)
+        .writers
+        .retain(|(writer_id, _)| *writer_id != id);
+}
+
+pub fn broadcast(connections: &SharedConnections, message: &Message) {
+    let writers: Vec<Arc<Mutex<TcpStream>>> = lock(connections)
+        .writers
+        .iter()
+        .map(|(_, writer)| Arc::clone(writer))
+        .collect();
+    for writer in writers {
+        if let Err(error) = send(&writer, message) {
+            eprintln!("rin: backend broadcast failed: {error}");
+        }
+    }
+}
+
+fn serve_connection(
+    mut reader: BufReader<TcpStream>,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    connections: &SharedConnections,
+) {
+    let snapshot = Message::Event(EventBody::Snapshot(Box::new(lock(state).snapshot())));
+    if let Err(error) = send(writer, &snapshot) {
+        eprintln!("rin: backend send failed: {error}");
+        return;
+    }
     loop {
         match read_message(&mut reader) {
-            Ok(Some(Message::Chat(request))) => start_stream(request, &writer, &active),
-            Ok(Some(Message::Compact(request))) => start_compact(request, &writer, &active),
-            Ok(Some(Message::Complete(request))) => start_complete(request, &writer, &active),
-            Ok(Some(Message::Stop(stop))) => cancel_stream(&stop, &active),
-            Ok(Some(Message::ConfirmReply(reply))) => reply_confirm(&reply, &active),
-            Ok(Some(Message::Reindex(request))) => index::rebuild(&request.projects),
-            Ok(Some(Message::IndexStatus(request))) => {
-                let report = index::status(&request.projects);
-                if let Err(error) = send(&writer, &Message::IndexReport(report)) {
-                    eprintln!("rin: backend send failed: {error}");
-                    break;
-                }
+            Ok(Some(Message::Command(command))) => {
+                dispatch_command(command, writer, state, connections);
             }
             Ok(Some(Message::Hello(_))) => {
-                if let Err(error) = send_error(&writer, None, "connection is already authenticated")
-                {
+                if let Err(error) = send_error(writer, "connection is already authenticated") {
                     eprintln!("rin: backend send failed: {error}");
                     break;
                 }
             }
             Ok(Some(_)) => {
-                if let Err(error) = send_error(&writer, None, "client sent a server frame") {
+                if let Err(error) = send_error(writer, "client sent a server frame") {
                     eprintln!("rin: backend send failed: {error}");
                     break;
                 }
@@ -110,8 +166,152 @@ fn handle_connection_with_timeout(
             }
         }
     }
-    cancel_all(&active);
-    Ok(())
+}
+
+pub fn respond_command(
+    writer: &Arc<Mutex<TcpStream>>,
+    connections: &SharedConnections,
+    id: u32,
+    result: Result<Vec<EventBody>, String>,
+) {
+    match result {
+        Ok(events) => {
+            for event in events {
+                broadcast(connections, &Message::Event(event));
+            }
+            if let Err(error) = send(writer, &Message::Event(EventBody::Ack { id })) {
+                eprintln!("rin: backend send failed: {error}");
+            }
+        }
+        Err(message) => {
+            if let Err(error) = send(
+                writer,
+                &Message::Event(EventBody::Error {
+                    id: Some(id),
+                    message,
+                }),
+            ) {
+                eprintln!("rin: backend send failed: {error}");
+            }
+        }
+    }
+}
+
+fn spawn_command<F>(
+    id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    connections: &SharedConnections,
+    task: F,
+) where
+    F: FnOnce(SharedState, SharedConnections) -> Result<Vec<EventBody>, String> + Send + 'static,
+{
+    let writer = Arc::clone(writer);
+    let state = Arc::clone(state);
+    let connections = Arc::clone(connections);
+    std::thread::spawn(move || {
+        let result = task(Arc::clone(&state), Arc::clone(&connections));
+        respond_command(&writer, &connections, id, result);
+    });
+}
+
+fn dispatch_command(
+    command: Command,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    connections: &SharedConnections,
+) {
+    let Command { id, body } = command;
+    if matches!(
+        &body,
+        CommandBody::Send
+            | CommandBody::Stop
+            | CommandBody::Resume
+            | CommandBody::Retry
+            | CommandBody::AddRetries
+            | CommandBody::ConfirmReply { .. }
+            | CommandBody::AnswerQuestion { .. }
+            | CommandBody::CompactNow
+            | CommandBody::ClearError
+    ) {
+        if let Some(outcome) = runtime::handle_command(body, state, connections) {
+            let follow = outcome.follow_up;
+            respond_command(writer, connections, id, outcome.result);
+            if let Some(follow) = follow {
+                runtime::spawn_follow_up(follow, state, connections);
+            }
+        }
+        return;
+    }
+    match body {
+        CommandBody::ProbeMcpStatus => spawn_command(id, writer, state, connections, |state, _| {
+            let configs = lock(&state).mcp_configs.clone();
+            let statuses: BTreeMap<String, McpStatus> = configs
+                .iter()
+                .map(|config| (config.name.clone(), mcp::probe_status(config)))
+                .collect();
+            Ok(lock(&state).apply_mcp_probe(statuses))
+        }),
+        CommandBody::StopMcpServer { name } => {
+            spawn_command(id, writer, state, connections, move |state, _| {
+                let storage = lock(&state).storage.clone();
+                mcp::stop_server(&storage, &name)?;
+                Ok(lock(&state).apply_mcp_status(&name, McpStatus::Stopped))
+            });
+        }
+        CommandBody::AddMcpUsage { name } => {
+            spawn_command(id, writer, state, connections, move |state, _| {
+                let (projects, has_session, storage) = {
+                    let state = lock(&state);
+                    (
+                        state.session.front.projects.clone(),
+                        state.session_path.is_some(),
+                        state.storage.clone(),
+                    )
+                };
+                if !has_session {
+                    return Err("Cannot determine the current session".to_string());
+                }
+                let body = mcp::usage_for_server(&storage, &name, &projects)?;
+                lock(&state).apply_mcp_usage(&name, body)
+            });
+        }
+        CommandBody::CreateCustomProvider {
+            name,
+            protocol,
+            base_url,
+            api_key,
+        } => {
+            spawn_command(id, writer, state, connections, move |state, _| {
+                let fetched = model_store::fetch_models(protocol, &base_url, api_key.as_deref())?;
+                lock(&state).apply_custom_provider(name, protocol, base_url, api_key, fetched)
+            });
+        }
+        CommandBody::RefreshCustomProvider { id: provider_id } => {
+            spawn_command(id, writer, state, connections, move |state, _| {
+                let provider = lock(&state).custom_provider(&provider_id)?;
+                let fetched = model_store::fetch_models(
+                    provider.protocol,
+                    &provider.base_url,
+                    provider.api_key.as_deref(),
+                )?;
+                lock(&state).apply_custom_refresh(&provider_id, fetched)
+            });
+        }
+        CommandBody::SaveBuiltinProvider { provider, api_key } => {
+            spawn_command(id, writer, state, connections, move |state, _| {
+                let (protocol, base_url, request_key) =
+                    lock(&state).prepare_builtin(&provider, api_key.clone())?;
+                let fetched =
+                    model_store::fetch_models(protocol, &base_url, request_key.as_deref())?;
+                lock(&state).apply_builtin_models(&provider, api_key.as_ref(), fetched)
+            });
+        }
+        body => {
+            let result = lock(state).apply(body);
+            respond_command(writer, connections, id, result);
+        }
+    }
 }
 
 fn handshake(
@@ -122,7 +322,7 @@ fn handshake(
     let hello = match read_message(reader) {
         Ok(Some(Message::Hello(hello))) => hello,
         Ok(Some(_)) => {
-            send_error(writer, None, "expected a `Hello` handshake frame")?;
+            send_error(writer, "expected a `Hello` handshake frame")?;
             return Ok(Handshake::Rejected);
         }
         Ok(None) => return Ok(Handshake::Rejected),
@@ -133,17 +333,13 @@ fn handshake(
             "protocol version {} is not supported; backend speaks {}",
             hello.version, PROTOCOL_VERSION
         );
-        send_error(writer, None, &message)?;
+        send_error(writer, &message)?;
         return Ok(Handshake::Rejected);
     }
     if let Some(expected) = expected_token
         && hello.token.as_deref() != Some(expected)
     {
-        send_error(
-            writer,
-            None,
-            "authentication failed: missing or mismatched token",
-        )?;
+        send_error(writer, "authentication failed: missing or mismatched token")?;
         return Ok(Handshake::Rejected);
     }
     send(
@@ -155,275 +351,7 @@ fn handshake(
     Ok(Handshake::Accepted)
 }
 
-fn register_stream(
-    stream_id: u32,
-    writer: &Arc<Mutex<TcpStream>>,
-    active: &ActiveStreams,
-) -> Option<Arc<StreamControl>> {
-    let control = Arc::new(StreamControl::new());
-    let duplicate = {
-        let mut map = lock(active);
-        if let Entry::Vacant(slot) = map.entry(stream_id) {
-            slot.insert(Arc::clone(&control));
-            false
-        } else {
-            true
-        }
-    };
-    if duplicate {
-        let message = format!("stream `{stream_id}` is already active");
-        if let Err(error) = send_error(writer, Some(stream_id), &message) {
-            eprintln!("rin: backend send failed: {error}");
-        }
-        return None;
-    }
-    Some(control)
-}
-
-fn start_stream(request: ChatRequest, writer: &Arc<Mutex<TcpStream>>, active: &ActiveStreams) {
-    let stream_id = request.stream_id;
-    let Some(control) = register_stream(stream_id, writer, active) else {
-        return;
-    };
-    let writer = Arc::clone(writer);
-    let active = Arc::clone(active);
-    std::thread::spawn(move || run_stream(stream_id, &request, &writer, &control, &active));
-}
-
-fn start_complete(
-    request: CompleteRequest,
-    writer: &Arc<Mutex<TcpStream>>,
-    active: &ActiveStreams,
-) {
-    let stream_id = request.stream_id;
-    let Some(control) = register_stream(stream_id, writer, active) else {
-        return;
-    };
-    let writer = Arc::clone(writer);
-    let active = Arc::clone(active);
-    std::thread::spawn(move || run_complete(stream_id, &request, &writer, &control, &active));
-}
-
-fn start_compact(request: CompactRequest, writer: &Arc<Mutex<TcpStream>>, active: &ActiveStreams) {
-    let stream_id = request.stream_id;
-    let Some(control) = register_stream(stream_id, writer, active) else {
-        return;
-    };
-    let writer = Arc::clone(writer);
-    let active = Arc::clone(active);
-    std::thread::spawn(move || run_compact(stream_id, &request, &writer, &control, &active));
-}
-
-fn run_stream(
-    stream_id: u32,
-    request: &ChatRequest,
-    writer: &Arc<Mutex<TcpStream>>,
-    control: &Arc<StreamControl>,
-    active: &ActiveStreams,
-) {
-    let mut sink = StreamSink {
-        writer: Arc::clone(writer),
-        stream_id,
-        control: Arc::clone(control),
-    };
-    finish_stream(
-        stream_id,
-        agent::run(request, control, &mut sink),
-        writer,
-        active,
-    );
-}
-
-fn run_complete(
-    stream_id: u32,
-    request: &CompleteRequest,
-    writer: &Arc<Mutex<TcpStream>>,
-    control: &Arc<StreamControl>,
-    active: &ActiveStreams,
-) {
-    let mut sink = StreamSink {
-        writer: Arc::clone(writer),
-        stream_id,
-        control: Arc::clone(control),
-    };
-    finish_stream(
-        stream_id,
-        agent::complete(request, control, &mut sink),
-        writer,
-        active,
-    );
-}
-
-fn run_compact(
-    stream_id: u32,
-    request: &CompactRequest,
-    writer: &Arc<Mutex<TcpStream>>,
-    control: &Arc<StreamControl>,
-    active: &ActiveStreams,
-) {
-    let mut sink = StreamSink {
-        writer: Arc::clone(writer),
-        stream_id,
-        control: Arc::clone(control),
-    };
-    finish_stream(
-        stream_id,
-        agent::compact(request, control, &mut sink),
-        writer,
-        active,
-    );
-}
-
-fn finish_message(stream_id: u32, result: Result<RunOutcome, String>) -> Message {
-    match result {
-        Ok(RunOutcome::Done) => Message::Done(Done {
-            stream_id,
-            finish: FinishReason::Done,
-        }),
-        Ok(RunOutcome::NeedsDiscussed) => Message::Done(Done {
-            stream_id,
-            finish: FinishReason::NeedsDiscussed,
-        }),
-        Ok(RunOutcome::Stopped) => Message::Done(Done {
-            stream_id,
-            finish: FinishReason::UnexpectedTermination,
-        }),
-        Err(message) => Message::Error(ServerError {
-            stream_id: Some(stream_id),
-            message,
-        }),
-    }
-}
-
-fn finish_stream(
-    stream_id: u32,
-    result: Result<RunOutcome, String>,
-    writer: &Arc<Mutex<TcpStream>>,
-    active: &ActiveStreams,
-) {
-    let message = finish_message(stream_id, result);
-    if let Err(error) = send(writer, &message) {
-        eprintln!("rin: backend send failed: {error}");
-    }
-    lock(active).remove(&stream_id);
-}
-
-struct StreamSink {
-    writer: Arc<Mutex<TcpStream>>,
-    stream_id: u32,
-    control: Arc<StreamControl>,
-}
-
-impl StreamSink {
-    fn send(&self, message: &Message) -> Result<(), String> {
-        send(&self.writer, message).map_err(|error| format!("connection write failed: {error}"))
-    }
-}
-
-impl Emitter for StreamSink {
-    fn delta(&mut self, kind: DeltaKind, text: &str) -> Result<(), String> {
-        self.send(&Message::Delta(Delta {
-            stream_id: self.stream_id,
-            kind,
-            text: text.to_string(),
-        }))
-    }
-
-    fn tool_call(&mut self, name: &str, summary: &str, arguments: &str) -> Result<(), String> {
-        self.send(&Message::ToolCall(ToolCallEvent {
-            stream_id: self.stream_id,
-            name: name.to_string(),
-            summary: summary.to_string(),
-            arguments: arguments.to_string(),
-        }))
-    }
-
-    fn tool_result(
-        &mut self,
-        name: &str,
-        ok: bool,
-        summary: &str,
-        output: &str,
-        file: Option<&FileStamp>,
-        timing: Option<Timing>,
-    ) -> Result<(), String> {
-        self.send(&Message::ToolResult(ToolResultEvent {
-            stream_id: self.stream_id,
-            name: name.to_string(),
-            ok,
-            summary: summary.to_string(),
-            output: output.to_string(),
-            file: file.cloned(),
-            timing,
-        }))
-    }
-
-    fn tool_output(&mut self, text: &str) -> Result<(), String> {
-        self.send(&Message::ToolOutput(ToolOutputEvent {
-            stream_id: self.stream_id,
-            text: text.to_string(),
-        }))
-    }
-
-    fn hint(&mut self, body: &str) -> Result<(), String> {
-        self.send(&Message::Hint(HintEvent {
-            stream_id: self.stream_id,
-            body: body.to_string(),
-        }))
-    }
-
-    fn compacted(&mut self, summary: &str) -> Result<(), String> {
-        self.send(&Message::Compacted(CompactedEvent {
-            stream_id: self.stream_id,
-            summary: summary.to_string(),
-        }))
-    }
-
-    fn question(&mut self, body: &str) -> Result<(), String> {
-        self.send(&Message::Question(QuestionEvent {
-            stream_id: self.stream_id,
-            body: body.to_string(),
-        }))
-    }
-
-    fn round(&mut self, index: u32) -> Result<(), String> {
-        self.send(&Message::Round(RoundEvent {
-            stream_id: self.stream_id,
-            index,
-        }))
-    }
-
-    fn preparing(&mut self, tool: &str) -> Result<(), String> {
-        self.send(&Message::Preparing(PreparingEvent {
-            stream_id: self.stream_id,
-            tool: tool.to_string(),
-        }))
-    }
-
-    fn queue(&mut self, content: &str) -> Result<(), String> {
-        self.send(&Message::Queue(QueueEvent {
-            stream_id: self.stream_id,
-            content: content.to_string(),
-        }))
-    }
-
-    fn confirm(&mut self, title: &str, detail: &str) -> Result<Decision, String> {
-        let id = self.control.begin_confirm();
-        self.send(&Message::Confirm(ConfirmEvent {
-            stream_id: self.stream_id,
-            id,
-            title: title.to_string(),
-            detail: detail.to_string(),
-        }))?;
-        match self.control.wait_confirm(id) {
-            Some(true) => Ok(Decision::Allow),
-            Some(false) => Ok(Decision::Deny),
-            None => Ok(Decision::Cancelled),
-        }
-    }
-}
-
-fn send(writer: &Arc<Mutex<TcpStream>>, message: &Message) -> io::Result<()> {
+pub fn send(writer: &Arc<Mutex<TcpStream>>, message: &Message) -> io::Result<()> {
     let mut stream = lock(writer);
     write_message(&mut *stream, message).map_err(|error| match error {
         FrameError::Io(error) => error,
@@ -431,61 +359,46 @@ fn send(writer: &Arc<Mutex<TcpStream>>, message: &Message) -> io::Result<()> {
     })
 }
 
-fn send_error(
-    writer: &Arc<Mutex<TcpStream>>,
-    stream_id: Option<u32>,
-    message: &str,
-) -> io::Result<()> {
+fn send_error(writer: &Arc<Mutex<TcpStream>>, message: &str) -> io::Result<()> {
     send(
         writer,
-        &Message::Error(ServerError {
-            stream_id,
+        &Message::Event(EventBody::Error {
+            id: None,
             message: message.to_string(),
         }),
     )
 }
 
-fn cancel_stream(stop: &Stop, active: &ActiveStreams) {
-    let control = lock(active).get(&stop.stream_id).cloned();
-    if let Some(control) = control {
-        control.cancel();
-    }
-}
-
-fn reply_confirm(reply: &ConfirmReply, active: &ActiveStreams) {
-    let control = lock(active).get(&reply.stream_id).cloned();
-    if let Some(control) = control
-        && !control.reply_confirm(reply.id, reply.allow)
-    {
-        eprintln!(
-            "rin: confirmation {} for stream {} was not pending",
-            reply.id, reply.stream_id
-        );
-    }
-}
-
-fn cancel_all(active: &ActiveStreams) {
-    let controls: Vec<Arc<StreamControl>> = lock(active).values().cloned().collect();
-    for control in controls {
-        control.cancel();
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_message, handle_connection, handle_connection_with_timeout};
-    use crate::agent::RunOutcome;
-    use rin_core::{
-        Done, FinishReason, Hello, IndexStatusRequest, Message, PROTOCOL_VERSION,
-        ProjectIndexState, read_message, write_message,
+    use super::{
+        Connections, SharedConnections, SharedState, handle_connection,
+        handle_connection_with_timeout,
     };
+    use crate::state::AppState;
+    use crate::storage::Storage;
+    use rin_core::{
+        Command, CommandBody, EventBody, Hello, McpConfig, Message, ModelSelection,
+        PROTOCOL_VERSION, UiState, read_message, write_message,
+    };
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
+    use tempfile::tempdir;
+
+    fn shared() -> (SharedState, SharedConnections) {
+        (
+            Arc::new(Mutex::new(AppState::default())),
+            Arc::new(Mutex::new(Connections::default())),
+        )
+    }
 
     fn handshake_reply(
         token: Option<&'static str>,
@@ -495,7 +408,9 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
-            handle_connection(stream, expected).expect("handles the connection");
+            let (state, connections) = shared();
+            handle_connection(stream, expected, &state, &connections)
+                .expect("handles the connection");
         });
         let mut client = TcpStream::connect(addr).expect("connects");
         client
@@ -504,11 +419,14 @@ mod tests {
         client
             .set_write_timeout(Some(Duration::from_secs(2)))
             .expect("sets write timeout");
-        let hello = Message::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            token: token.map(str::to_string),
-        });
-        write_message(&mut client, &hello).expect("writes the hello frame");
+        write_message(
+            &mut client,
+            &Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                token: token.map(str::to_string),
+            }),
+        )
+        .expect("writes the hello frame");
         let reply = read_message(&mut client).expect("reads the reply frame");
         drop(client);
         server.join().expect("joins the server thread");
@@ -516,38 +434,157 @@ mod tests {
     }
 
     #[test]
-    fn maps_run_outcomes_to_finish_statuses() {
-        let done = |outcome, finish| {
-            matches!(
-                finish_message(1, Ok(outcome)),
-                Message::Done(Done {
-                    stream_id: 1,
-                    finish: actual,
-                }) if actual == finish
-            )
-        };
-        assert!(done(RunOutcome::Done, FinishReason::Done));
-        assert!(done(
-            RunOutcome::NeedsDiscussed,
-            FinishReason::NeedsDiscussed
-        ));
-        assert!(done(
-            RunOutcome::Stopped,
-            FinishReason::UnexpectedTermination
-        ));
+    fn sends_snapshot_and_answers_commands() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let (state, connections) = shared();
+        state
+            .lock()
+            .expect("locks state")
+            .session
+            .push(rin_core::ElementKind::User, None, "hello");
+        let server_state = Arc::clone(&state);
+        let server_connections = Arc::clone(&connections);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            handle_connection(stream, None, &server_state, &server_connections)
+                .expect("handles the connection");
+        });
+        let mut client = TcpStream::connect(addr).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets read timeout");
+        write_message(
+            &mut client,
+            &Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                token: None,
+            }),
+        )
+        .expect("writes hello");
         assert!(matches!(
-            finish_message(1, Err("failed".to_string())),
-            Message::Error(error) if error.stream_id == Some(1)
+            read_message(&mut client).expect("reads welcome"),
+            Some(Message::Welcome(_))
         ));
+        let snapshot = read_message(&mut client).expect("reads snapshot");
+        assert!(matches!(
+            snapshot,
+            Some(Message::Event(EventBody::Snapshot(snapshot)))
+                if snapshot.session.elements.len() == 1
+        ));
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 9,
+                body: CommandBody::RefreshSnapshot,
+            }),
+        )
+        .expect("writes command");
+        let refreshed = read_message(&mut client).expect("reads refreshed snapshot");
+        assert!(matches!(
+            refreshed,
+            Some(Message::Event(EventBody::Snapshot(_)))
+        ));
+        let mut acked = false;
+        for _ in 0..4 {
+            let frame = read_message(&mut client).expect("reads ack");
+            if matches!(frame, Some(Message::Event(EventBody::Ack { id: 9 }))) {
+                acked = true;
+                break;
+            }
+        }
+        assert!(acked);
+        drop(client);
+        server.join().expect("joins the server thread");
     }
 
     #[test]
-    fn answers_index_status_requests() {
+    fn answers_command_errors_with_request_id() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("addr");
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
-            handle_connection(stream, None).expect("handles the connection");
+            let (state, connections) = shared();
+            handle_connection(stream, None, &state, &connections).expect("handles the connection");
+        });
+        let mut client = TcpStream::connect(addr).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets read timeout");
+        write_message(
+            &mut client,
+            &Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                token: None,
+            }),
+        )
+        .expect("writes hello");
+        let _ = read_message(&mut client);
+        let _ = read_message(&mut client);
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 7,
+                body: CommandBody::DeleteElement { index: 0 },
+            }),
+        )
+        .expect("writes command");
+        let reply = read_message(&mut client).expect("reads error");
+        assert!(matches!(
+            reply,
+            Some(Message::Event(EventBody::Error { id: Some(7), message }))
+                if message.contains("out of range")
+        ));
+        drop(client);
+        server.join().expect("joins the server thread");
+    }
+
+    fn read_until_ack(stream: &mut TcpStream, id: u32) -> Vec<EventBody> {
+        let mut events = Vec::new();
+        for _ in 0..32 {
+            let frame = read_message(stream)
+                .expect("reads frame")
+                .expect("frame exists");
+            match frame {
+                Message::Event(EventBody::Ack { id: ack }) if ack == id => return events,
+                Message::Event(event) => events.push(event),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        panic!("ack {id} not received");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    // One loopback connection exercises each storage domain in sequence.
+    fn loopback_mutations_stay_in_temporary_storage() {
+        let home = tempdir().expect("temp home");
+        fs::create_dir_all(home.path().join(".agents").join("skills").join("demo"))
+            .expect("creates skill folder");
+        fs::write(home.path().join(".agents").join("AGENTS.md"), "temp rules")
+            .expect("writes global rules");
+        fs::write(
+            home.path()
+                .join(".agents")
+                .join("skills")
+                .join("demo")
+                .join("SKILL.md"),
+            "---\nname: demo\ndescription: Temp skill\n---\n\n# demo\n",
+        )
+        .expect("writes skill");
+        let layout = rin_core::DirectoryLayout::from_home(home.path().to_path_buf());
+        let state = Arc::new(Mutex::new(AppState::load_with(Storage::from_home(
+            home.path().to_path_buf(),
+        ))));
+        let connections = Arc::new(Mutex::new(Connections::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server_state = Arc::clone(&state);
+        let server_connections = Arc::clone(&connections);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            handle_connection(stream, None, &server_state, &server_connections)
+                .expect("handles the connection");
         });
         let mut client = TcpStream::connect(addr).expect("connects");
         client
@@ -556,24 +593,158 @@ mod tests {
         client
             .set_write_timeout(Some(Duration::from_secs(2)))
             .expect("sets write timeout");
-        let hello = Message::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            token: None,
-        });
-        write_message(&mut client, &hello).expect("writes the hello frame");
-        let welcome = read_message(&mut client).expect("reads the reply frame");
-        assert!(matches!(welcome, Some(Message::Welcome(_))));
-        let request = Message::IndexStatus(IndexStatusRequest {
-            projects: vec!["ssh://example/project".to_string()],
-        });
-        write_message(&mut client, &request).expect("writes the index request");
-        let reply = read_message(&mut client).expect("reads the index report");
+        write_message(
+            &mut client,
+            &Message::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                token: None,
+            }),
+        )
+        .expect("writes hello");
         assert!(matches!(
-            reply,
-            Some(Message::IndexReport(report))
-                if report.projects.len() == 1
-                    && report.projects[0].state == ProjectIndexState::Remote
+            read_message(&mut client).expect("reads welcome"),
+            Some(Message::Welcome(_))
         ));
+        let snapshot = match read_message(&mut client).expect("reads snapshot") {
+            Some(Message::Event(EventBody::Snapshot(snapshot))) => *snapshot,
+            other => panic!("unexpected snapshot frame: {other:?}"),
+        };
+        assert_eq!(
+            snapshot.sessions_root.as_deref(),
+            Some(layout.sessions.as_path())
+        );
+        assert!(
+            snapshot
+                .session_path
+                .as_deref()
+                .is_some_and(|path| path.starts_with(&layout.sessions))
+        );
+        assert!(
+            snapshot
+                .session
+                .elements
+                .iter()
+                .any(|element| element.body.starts_with("temp rules"))
+        );
+        assert!(snapshot.skills.iter().any(|skill| skill.name == "demo"));
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 1,
+                body: CommandBody::CreateSession {
+                    name: "alpha".to_string(),
+                },
+            }),
+        )
+        .expect("writes create session");
+        let events = read_until_ack(&mut client, 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: rin_core::SessionChange::Replace(session),
+                ..
+            } if session.front.desc.as_deref() == Some("alpha")
+        )));
+        assert!(layout.sessions.join("alpha.md").is_file());
+
+        let project = home.path().join("project");
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 2,
+                body: CommandBody::AddPinnedDirectory {
+                    path: project.display().to_string(),
+                },
+            }),
+        )
+        .expect("writes pinned directory");
+        let events = read_until_ack(&mut client, 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::PinnedDirs(dirs) if dirs.iter().any(|dir| dir == &project.display().to_string())
+        )));
+        assert!(layout.config.join("directories.yaml").is_file());
+        assert!(project.is_dir());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 3,
+                body: CommandBody::SaveUiState {
+                    state: UiState {
+                        zoom: 1.25,
+                        ..UiState::default()
+                    },
+                },
+            }),
+        )
+        .expect("writes ui state");
+        read_until_ack(&mut client, 3);
+        assert!(layout.config.join("ui.yaml").is_file());
+
+        let mcp = McpConfig {
+            name: "demo".to_string(),
+            url: "http://127.0.0.1:1/mcp".to_string(),
+            headers: BTreeMap::new(),
+            start: None,
+            stop: None,
+            process: None,
+            cwd: "project".to_string(),
+        };
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 4,
+                body: CommandBody::SaveMcpConfig {
+                    previous: None,
+                    config: mcp,
+                },
+            }),
+        )
+        .expect("writes mcp config");
+        read_until_ack(&mut client, 4);
+        assert!(layout.config.join("mcps").join("demo.json").is_file());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 5,
+                body: CommandBody::SetModelSelection {
+                    selection: ModelSelection {
+                        provider: "deepseek".to_string(),
+                        model: "deepseek-flash".to_string(),
+                        effort: rin_core::ReasoningEffort::High,
+                    },
+                },
+            }),
+        )
+        .expect("writes model selection");
+        read_until_ack(&mut client, 5);
+        assert!(layout.config.join("models.json").is_file());
+
+        write_message(
+            &mut client,
+            &Message::Command(Command {
+                id: 6,
+                body: CommandBody::AttachImage {
+                    bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+                },
+            }),
+        )
+        .expect("writes attach image");
+        let events = read_until_ack(&mut client, 6);
+        let attachment_path = events
+            .iter()
+            .find_map(|event| match event {
+                EventBody::Attachments(items) if items.len() == 1 => Some(items[0].path.clone()),
+                _ => None,
+            })
+            .expect("attachment event");
+        let attachment_path = std::path::Path::new(&attachment_path);
+        assert!(attachment_path.starts_with(&layout.cas));
+        assert!(attachment_path.is_file());
+
         drop(client);
         server.join().expect("joins the server thread");
     }
@@ -591,20 +762,15 @@ mod tests {
         let reply = handshake_reply(None, Some("secret"));
         assert!(matches!(
             reply,
-            Some(Message::Error(error))
-                if error.stream_id.is_none()
-                    && error.message.contains("authentication failed")
+            Some(Message::Event(EventBody::Error { message, .. }))
+                if message.contains("authentication failed")
         ));
         let reply = handshake_reply(Some("wrong"), Some("secret"));
-        assert!(
-            matches!(reply, Some(Message::Error(error)) if error.message.contains("authentication failed"))
-        );
-    }
-
-    #[test]
-    fn skips_the_token_when_auth_is_disabled() {
-        let reply = handshake_reply(None, None);
-        assert!(matches!(reply, Some(Message::Welcome(_))));
+        assert!(matches!(
+            reply,
+            Some(Message::Event(EventBody::Error { message, .. }))
+                if message.contains("authentication failed")
+        ));
     }
 
     #[test]
@@ -613,31 +779,41 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
-            handle_connection_with_timeout(stream, None, Duration::from_millis(100))
-                .expect("handles the connection");
+            let (state, connections) = shared();
+            handle_connection_with_timeout(
+                stream,
+                None,
+                Duration::from_millis(100),
+                &state,
+                &connections,
+            )
+            .expect("handles the connection");
         });
         let mut client = TcpStream::connect(addr).expect("connects");
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("sets read timeout");
-        client
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .expect("sets write timeout");
         let hello = Message::Hello(Hello {
             version: PROTOCOL_VERSION,
             token: None,
         });
-        write_message(&mut client, &hello).expect("writes the hello frame");
+        write_message(&mut client, &hello).expect("writes hello");
         assert!(matches!(
-            read_message(&mut client).expect("reads the welcome"),
+            read_message(&mut client).expect("reads welcome"),
             Some(Message::Welcome(_))
         ));
+        assert!(matches!(
+            read_message(&mut client).expect("reads snapshot"),
+            Some(Message::Event(EventBody::Snapshot(_)))
+        ));
         thread::sleep(Duration::from_millis(300));
-        write_message(&mut client, &hello).expect("writes the second hello frame");
-        let reply = read_message(&mut client).expect("reads the error frame");
-        assert!(
-            matches!(reply, Some(Message::Error(error)) if error.message.contains("already authenticated"))
-        );
+        write_message(&mut client, &hello).expect("writes second hello");
+        let reply = read_message(&mut client).expect("reads error");
+        assert!(matches!(
+            reply,
+            Some(Message::Event(EventBody::Error { message, .. }))
+                if message.contains("already authenticated")
+        ));
         drop(client);
         server.join().expect("joins the server thread");
     }

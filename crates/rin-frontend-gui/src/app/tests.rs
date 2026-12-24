@@ -1,29 +1,25 @@
 //! Unit tests for the main window view.
 
-use super::compact::clean_title;
 use super::context::{
-    ContextRow, context_rows_for, default_fold, error_display, exposed_share, hint_title,
-    markdown_chunk_ranges, pinned_element_index, preparing_label, preview_fills_area, share_scroll,
-    smooth_scroll_step, task_time_hint, time_gap_hint,
+    ContextRow, context_rows_for, default_fold, exposed_share, markdown_chunk_ranges,
+    pinned_element_index, preparing_label, preview_fills_area, share_scroll, smooth_scroll_step,
 };
 use super::elements::ansi_highlight_lines;
 use super::input::{clipboard_paths, slash_candidates};
 use super::overlays::{build_index_tree, format_index_bytes};
+use super::sync::skills_from_summaries;
 use super::window::{drag_text_width, initial_window_state, near_handle, zoom_after};
 use super::{
-    AUTO_RETRIES, FoldState, LiveStream, LiveToolResult, PREVIEW_CHARS, PREVIEW_LINES, RETRY_ADD,
-    RequestRetry, ResizeDrag, ResizeSide, SessionTask, TITLE_MAX_CHARS, WindowMetrics, ZOOM_MAX,
-    ZOOM_MIN, format_elapsed, startup_session_path,
+    FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, WindowMetrics, ZOOM_MAX,
+    ZOOM_MIN, format_elapsed,
 };
 use crate::theme;
 use gpui::{px, rgb};
 use rin_core::{
-    DeltaKind, Element, ElementKind, Session, Skill, Timing, UiState, WindowStyle, list_sessions,
-    new_session_draft_path, tool_result_body,
+    Element, ElementKind, Session, Skill, SkillSummary, UiState, WindowStyle, tool_result_body,
 };
 use std::collections::HashMap;
 use std::fs;
-use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -101,142 +97,17 @@ fn lists_only_keep_plus_skills_plus_compact() {
 }
 
 #[test]
-fn prefers_the_remembered_session_at_startup() {
-    let root = tempdir().expect("temp dir");
-    let alpha = root.path().join("alpha.md");
-    let beta = root.path().join("beta.md");
-    fs::write(&alpha, "").expect("writes session");
-    fs::write(&beta, "").expect("writes session");
-    let tree = list_sessions(root.path()).expect("lists tree");
-    assert_eq!(
-        startup_session_path(Some(root.path()), &tree, Some(&beta)),
-        Some(beta)
-    );
-    assert_eq!(
-        startup_session_path(Some(root.path()), &tree, None),
-        Some(alpha.clone())
-    );
-    let missing = root.path().join("gone.md");
-    assert_eq!(
-        startup_session_path(Some(root.path()), &tree, Some(&missing)),
-        Some(alpha.clone())
-    );
-    let outside = tempdir().expect("temp dir");
-    let foreign = outside.path().join("foreign.md");
-    fs::write(&foreign, "").expect("writes foreign session");
-    assert_eq!(
-        startup_session_path(Some(root.path()), &tree, Some(&foreign)),
-        Some(alpha)
-    );
-}
-
-#[test]
-fn falls_back_to_the_hidden_new_session_draft() {
-    let root = tempdir().expect("temp dir");
-    let draft = new_session_draft_path(root.path());
-    fs::write(&draft, "body").expect("writes draft");
-    let tree = list_sessions(root.path()).expect("lists tree");
-    assert_eq!(tree, Vec::new());
-    assert_eq!(
-        startup_session_path(Some(root.path()), &tree, None),
-        Some(draft)
-    );
-}
-
-#[test]
-fn background_tasks_apply_deltas_tools_and_completion() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
-    let addr = listener.local_addr().expect("addr");
-    let stream = TcpStream::connect(addr).expect("connects");
-    let mut session = Session::default();
-    session.front.desc = Some("untitled".to_string());
-    let mut task = SessionTask {
-        session,
-        live: Some(LiveStream {
-            id: 7,
-            round: 1,
-            round_pending: false,
-            started: std::time::Instant::now(),
-            stop_stream: stream,
-            thinking_index: None,
-            assistant_index: None,
-            streamed_result: None,
-            preparing: None,
-        }),
-        pending_confirm: None,
-        pending_question: None,
-        pending_compaction: None,
-        resume: false,
-        error: None,
-        retry: None,
-    };
-
-    task.on_round(7);
-    assert!(task.live.as_ref().is_some_and(|live| live.round_pending));
-    task.on_delta(7, DeltaKind::Text, "hello");
-    assert!(
-        task.session
-            .elements
-            .iter()
-            .any(|element| { element.kind == ElementKind::Assistant && element.body == "hello" })
-    );
-    assert_eq!(
-        task.session
-            .elements
-            .iter()
-            .filter_map(|item| item.round)
-            .max(),
-        Some(1)
-    );
-    task.on_round(7);
-    assert!(task.on_tool_call(7, "terminal", "echo hi", "{}"));
-    assert!(
-        task.session
-            .elements
-            .iter()
-            .any(|element| { element.kind == ElementKind::ToolCall && element.round == Some(2) })
-    );
-    assert_eq!(
-        task.session
-            .elements
-            .iter()
-            .filter(|element| element.kind == ElementKind::ToolCall)
-            .count(),
-        1
-    );
-    assert!(
-        task.live
-            .as_ref()
-            .and_then(|live| live.streamed_result.as_ref())
-            .is_some()
-    );
-    task.on_tool_output(7, "ok");
-    assert!(
-        task.session.elements.iter().any(|element| {
-            element.kind == ElementKind::ToolResult && element.body.contains("ok")
-        })
-    );
-    assert!(task.on_tool_result(
-        7,
-        &LiveToolResult {
-            name: "terminal",
-            ok: true,
-            summary: "terminal, done",
-            output: "ok",
-            file: None,
-            timing: None,
-        }
-    ));
-    assert!(
-        task.live
-            .as_ref()
-            .is_some_and(|live| live.streamed_result.is_none())
-    );
-    let (saved, excerpt) = task.on_done(7);
-    assert!(saved);
-    assert!(excerpt.is_some_and(|text| text.contains("hello")));
-    assert!(task.live.is_none());
-    assert!(!task.is_active());
+fn maps_snapshot_skills_into_slash_candidates() {
+    let skills = skills_from_summaries(vec![SkillSummary {
+        name: "bsc".to_string(),
+        description: "BSC compiler".to_string(),
+        path: PathBuf::from("bsc/SKILL.md"),
+    }]);
+    let labels: Vec<String> = slash_candidates(&skills, "b")
+        .into_iter()
+        .map(|candidate| candidate.label)
+        .collect();
+    assert_eq!(labels, vec!["/bsc"]);
 }
 
 #[test]
@@ -244,43 +115,6 @@ fn cycles_fold_states_in_order() {
     assert_eq!(FoldState::Half.next(), FoldState::Collapsed);
     assert_eq!(FoldState::Collapsed.next(), FoldState::Expanded);
     assert_eq!(FoldState::Expanded.next(), FoldState::Half);
-}
-
-#[test]
-fn retries_requests_up_to_the_limit_and_adds_more() {
-    let mut retry = RequestRetry::new();
-    assert_eq!(retry.limit, AUTO_RETRIES);
-    assert!(retry.start_attempt());
-    assert!(retry.start_attempt());
-    assert!(retry.start_attempt());
-    assert!(!retry.start_attempt());
-    assert!(!retry.can_retry());
-    retry.active = false;
-    retry.add(RETRY_ADD);
-    assert!(retry.can_retry());
-    assert!(retry.start_attempt());
-    assert_eq!(retry.tried, 4);
-    assert_eq!(retry.limit, AUTO_RETRIES + RETRY_ADD);
-}
-
-#[test]
-fn shows_retry_counts_in_the_error_line() {
-    let mut retry = RequestRetry::new();
-    assert_eq!(error_display("reset", None), "reset");
-    assert_eq!(
-        error_display("reset", Some(&retry)),
-        "reset (retrying 1 of 3)"
-    );
-    assert!(retry.start_attempt());
-    assert_eq!(
-        error_display("reset", Some(&retry)),
-        "reset (retrying 2 of 3)"
-    );
-    retry.active = false;
-    assert_eq!(
-        error_display("reset", Some(&retry)),
-        "reset (retried 1 of 3)"
-    );
 }
 
 #[test]
@@ -362,31 +196,6 @@ fn defaults_fold_by_element_kind() {
             "Time\n\nThe task took 00h 00m 31s."
         )),
         FoldState::Collapsed
-    );
-}
-
-#[test]
-fn builds_time_hints_at_the_thresholds() {
-    assert!(time_gap_hint(Timing::at(0, Some(300_000))).is_none());
-    let gap = time_gap_hint(Timing::at(0, Some(301_000))).expect("gap hint");
-    assert_eq!(hint_title(&gap), "Time");
-    assert!(
-        gap.contains(
-            "The user started a new session 00h 05m 01s after the previous session ended."
-        )
-    );
-    assert!(task_time_hint(std::time::Instant::now()).is_none());
-    let long = task_time_hint(
-        std::time::Instant::now()
-            .checked_sub(Duration::from_secs(31))
-            .expect("instant in the past"),
-    )
-    .expect("task hint");
-    assert_eq!(hint_title(&long), "Time");
-    assert!(long.contains("The task took 00h 00m 3"));
-    assert_eq!(
-        hint_title("Compacted Context\n\nSummary"),
-        "Compacted Context"
     );
 }
 
@@ -627,23 +436,6 @@ fn labels_tool_preparation() {
         Some("Preparing mcp__ssh-mcp__bash".to_string())
     );
     assert_eq!(preparing_label("question"), None);
-}
-
-#[test]
-fn cleans_model_titles_for_file_names() {
-    assert_eq!(
-        clean_title("  \"Fix CRLF parsing\"  "),
-        Some("Fix CRLF parsing".to_string())
-    );
-    assert_eq!(
-        clean_title("Title: Session name"),
-        Some("Session name".to_string())
-    );
-    assert_eq!(clean_title("a/b: c?\nnext"), Some("a b c".to_string()));
-    assert_eq!(clean_title("   \n  "), None);
-    let long = "word ".repeat(40);
-    let cleaned = clean_title(&long).expect("keeps a long title");
-    assert!(cleaned.chars().count() <= TITLE_MAX_CHARS);
 }
 
 #[test]

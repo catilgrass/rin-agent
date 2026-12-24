@@ -1,100 +1,149 @@
-//! Background connection to the Rin backend.
+//! Persistent connection to the Rin backend.
 
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 
 use rin_core::{
-    DeltaKind, FileStamp, FinishReason, Hello, IndexReport, IndexStatusRequest, Message,
-    PROTOCOL_VERSION, Timing, ToolResultEvent, read_message, write_message,
+    Command, CommandBody, EventBody, Hello, Message, PROTOCOL_VERSION, Snapshot, read_message,
+    write_message,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
-/// Event delivered from a backend connection to the view.
-pub enum BackendEvent {
-    /// Incremental text for the active reply.
-    Delta {
-        stream_id: u32,
-        kind: DeltaKind,
-        text: String,
-    },
-    /// Tool call element.
-    ToolCall {
-        stream_id: u32,
-        name: String,
-        summary: String,
-        arguments: String,
-    },
-    /// Tool result element.
-    ToolResult {
-        stream_id: u32,
-        name: String,
-        ok: bool,
-        summary: String,
-        output: String,
-        /// File fingerprint after a file tool handled a file.
-        file: Option<FileStamp>,
-        /// Timing recorded for a terminal command result.
-        timing: Option<Timing>,
-    },
-    /// Rendered output snapshot from a running tool.
-    ToolOutput { stream_id: u32, text: String },
-    /// Blocking question element.
-    Question { stream_id: u32, body: String },
-    /// Model round boundary.
-    Round { stream_id: u32 },
-    /// Notice that the model is composing a tool call.
-    Preparing { stream_id: u32, tool: String },
-    /// Input queue replacement.
-    Queue { stream_id: u32, content: String },
-    /// Blocking confirmation request.
-    Confirm {
-        stream_id: u32,
-        id: u32,
-        title: String,
-        detail: String,
-    },
-    /// Context hint injected by the backend.
-    Hint { stream_id: u32, body: String },
-    /// Summary produced by backend auto-compaction.
-    Compacted { stream_id: u32, summary: String },
-    /// Stream completion.
-    Done {
-        stream_id: u32,
-        finish: FinishReason,
-    },
-    /// Error reported by the backend.
-    Error {
-        stream_id: Option<u32>,
-        message: String,
-    },
-    /// Connection ended before a terminal frame arrived.
-    Closed { stream_id: u32, message: String },
+/// Event delivered on the persistent backend connection.
+pub enum ConnectionEvent {
+    /// One server event frame.
+    Event(EventBody),
+    /// The connection closed or failed; a reconnect follows.
+    Closed(String),
 }
 
-impl BackendEvent {
-    /// Builds a tool result event from a protocol frame.
-    fn tool_result(stream_id: u32, result: ToolResultEvent) -> Self {
-        Self::ToolResult {
-            stream_id,
-            name: result.name,
-            ok: result.ok,
-            summary: result.summary,
-            output: result.output,
-            file: result.file,
-            timing: result.timing,
+/// Sends commands on the persistent backend connection.
+#[derive(Clone, Default)]
+pub struct BackendClient {
+    writer: Arc<Mutex<Option<TcpStream>>>,
+    next_id: Arc<AtomicU32>,
+}
+
+impl BackendClient {
+    /// Creates a disconnected client.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(None)),
+            next_id: Arc::new(AtomicU32::new(1)),
         }
     }
 
-    /// Returns whether the connection reader stops after this event.
-    #[must_use]
-    pub const fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Done { .. } | Self::Error { .. } | Self::Closed { .. }
-        )
+    /// Sends one command over the active connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the backend is not connected or the write fails.
+    pub fn send(&self, body: CommandBody) -> Result<u32, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let message = Message::Command(Command { id, body });
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = writer
+            .as_mut()
+            .ok_or_else(|| "Not connected to the backend yet".to_string())?;
+        write_message(stream, &message)
+            .map_err(|error| format!("Cannot send backend command: {error}"))?;
+        drop(writer);
+        Ok(id)
+    }
+
+    /// Opens the persistent event connection and reconnects after a drop.
+    pub fn spawn_events(
+        &self,
+        host: IpAddr,
+        port: u16,
+        events: async_channel::Sender<ConnectionEvent>,
+    ) {
+        let client = self.clone();
+        std::thread::spawn(move || {
+            let mut last_error: Option<String> = None;
+            loop {
+                match connect(host, port) {
+                    Ok(stream) => {
+                        last_error = None;
+                        match stream.try_clone() {
+                            Ok(writer) => {
+                                *client
+                                    .writer
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(writer);
+                            }
+                            Err(error) => {
+                                if events
+                                    .send_blocking(ConnectionEvent::Closed(format!(
+                                        "Cannot open backend writer: {error}"
+                                    )))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                std::thread::sleep(RECONNECT_DELAY);
+                                continue;
+                            }
+                        }
+                        let message = read_connection_events(stream, &events);
+                        *client
+                            .writer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        if events
+                            .send_blocking(ConnectionEvent::Closed(message))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if last_error.as_deref() != Some(error.as_str()) {
+                            if events
+                                .send_blocking(ConnectionEvent::Closed(error.clone()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            last_error = Some(error);
+                        }
+                    }
+                }
+                std::thread::sleep(RECONNECT_DELAY);
+            }
+        });
+    }
+}
+
+fn read_connection_events(
+    stream: TcpStream,
+    events: &async_channel::Sender<ConnectionEvent>,
+) -> String {
+    let mut reader = BufReader::new(stream);
+    loop {
+        match read_message(&mut reader) {
+            Ok(Some(Message::Event(event))) => {
+                if events.send_blocking(ConnectionEvent::Event(event)).is_err() {
+                    return "Event receiver closed".to_string();
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return "Backend closed the event connection".to_string(),
+            Err(error) => return format!("Backend event connection failed: {error}"),
+        }
     }
 }
 
@@ -139,11 +188,11 @@ pub fn connect(host: IpAddr, port: u16) -> Result<TcpStream, String> {
                 ));
             }
         }
-        Some(Message::Error(error)) => {
-            return Err(format!(
-                "Backend rejected the connection: {}",
-                error.message
-            ));
+        Some(Message::Event(EventBody::Error { message, .. })) => {
+            return Err(format!("Backend rejected the connection: {message}"));
+        }
+        Some(Message::Event(_)) => {
+            return Err("Backend sent an unexpected handshake frame".to_string());
         }
         Some(_) => return Err("Backend sent an unexpected handshake frame".to_string()),
         None => return Err("Backend closed the connection during the handshake".to_string()),
@@ -157,170 +206,68 @@ pub fn connect(host: IpAddr, port: u16) -> Result<TcpStream, String> {
     Ok(socket)
 }
 
-/// Requests a project index snapshot from the backend.
+/// Fetches the initial state snapshot before the window opens.
 ///
 /// # Errors
 ///
-/// Returns a message when the backend cannot be reached, rejects the request,
-/// or closes the connection before replying.
-pub fn query_index_status(
-    host: IpAddr,
-    port: u16,
-    projects: &[String],
-) -> Result<IndexReport, String> {
-    let mut socket = connect(host, port)?;
-    let request = Message::IndexStatus(IndexStatusRequest {
-        projects: projects.to_vec(),
-    });
-    write_message(&mut socket, &request)
-        .map_err(|error| format!("Cannot request index status: {error}"))?;
-    loop {
-        match read_message(&mut socket) {
-            Ok(Some(Message::IndexReport(report))) => return Ok(report),
-            Ok(Some(Message::Error(error))) => return Err(error.message),
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Err("Backend closed the connection before replying".to_string());
+/// Returns a message when the backend cannot be reached or closes before the
+/// snapshot arrives.
+pub fn fetch_snapshot(host: IpAddr, port: u16) -> Result<Snapshot, String> {
+    let mut last_error = "Cannot connect to backend".to_string();
+    for _ in 0..30 {
+        match connect(host, port) {
+            Ok(socket) => {
+                let mut reader = BufReader::new(socket);
+                loop {
+                    match read_message(&mut reader) {
+                        Ok(Some(Message::Event(EventBody::Snapshot(snapshot)))) => {
+                            return Ok(*snapshot);
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            last_error = "Backend closed before sending a snapshot".to_string();
+                            break;
+                        }
+                        Err(error) => {
+                            last_error = format!("Cannot read backend snapshot: {error}");
+                            break;
+                        }
+                    }
+                }
             }
-            Err(error) => return Err(format!("Cannot read index status: {error}")),
+            Err(error) => last_error = error,
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
+    Err(last_error)
 }
 
-/// Reads frames for one stream on a worker thread and forwards them as events.
-pub fn spawn_reader(
-    stream: TcpStream,
-    stream_id: u32,
-    events: async_channel::Sender<BackendEvent>,
-) {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        loop {
-            let (event, terminal) = match read_message(&mut reader) {
-                Ok(Some(message)) => match stream_event(stream_id, message) {
-                    Some(event) => event,
-                    None => continue,
-                },
-                Ok(None) => (
-                    BackendEvent::Closed {
-                        stream_id,
-                        message: "Backend closed the connection before the stream finished"
-                            .to_string(),
-                    },
-                    true,
-                ),
-                Err(error) => (
-                    BackendEvent::Closed {
-                        stream_id,
-                        message: format!("Backend connection failed: {error}"),
-                    },
-                    true,
-                ),
-            };
-            if events.send_blocking(event).is_err() || terminal {
-                break;
-            }
-        }
-    });
-}
-
-fn stream_event(stream_id: u32, message: Message) -> Option<(BackendEvent, bool)> {
-    let event = match message {
-        Message::Delta(delta) if delta.stream_id == stream_id => (
-            BackendEvent::Delta {
-                stream_id,
-                kind: delta.kind,
-                text: delta.text,
-            },
-            false,
-        ),
-        Message::ToolCall(call) if call.stream_id == stream_id => (
-            BackendEvent::ToolCall {
-                stream_id,
-                name: call.name,
-                summary: call.summary,
-                arguments: call.arguments,
-            },
-            false,
-        ),
-        Message::ToolResult(result) if result.stream_id == stream_id => {
-            (BackendEvent::tool_result(stream_id, result), false)
-        }
-        Message::ToolOutput(output) if output.stream_id == stream_id => (
-            BackendEvent::ToolOutput {
-                stream_id,
-                text: output.text,
-            },
-            false,
-        ),
-        Message::Question(question) if question.stream_id == stream_id => (
-            BackendEvent::Question {
-                stream_id,
-                body: question.body,
-            },
-            false,
-        ),
-        Message::Round(round) if round.stream_id == stream_id => {
-            (BackendEvent::Round { stream_id }, false)
-        }
-        Message::Preparing(preparing) if preparing.stream_id == stream_id => (
-            BackendEvent::Preparing {
-                stream_id,
-                tool: preparing.tool,
-            },
-            false,
-        ),
-        Message::Queue(queue) if queue.stream_id == stream_id => (
-            BackendEvent::Queue {
-                stream_id,
-                content: queue.content,
-            },
-            false,
-        ),
-        Message::Confirm(confirm) if confirm.stream_id == stream_id => (
-            BackendEvent::Confirm {
-                stream_id,
-                id: confirm.id,
-                title: confirm.title,
-                detail: confirm.detail,
-            },
-            false,
-        ),
-        Message::Hint(hint) if hint.stream_id == stream_id => (
-            BackendEvent::Hint {
-                stream_id,
-                body: hint.body,
-            },
-            false,
-        ),
-        Message::Compacted(compacted) if compacted.stream_id == stream_id => (
-            BackendEvent::Compacted {
-                stream_id,
-                summary: compacted.summary,
-            },
-            false,
-        ),
-        Message::Done(done) if done.stream_id == stream_id => (
-            BackendEvent::Done {
-                stream_id,
-                finish: done.finish,
-            },
-            true,
-        ),
-        Message::Error(error)
-            if error.stream_id.is_none() || error.stream_id == Some(stream_id) =>
-        {
-            (
-                BackendEvent::Error {
-                    stream_id: Some(stream_id),
-                    message: error.message,
-                },
-                true,
-            )
-        }
-        _ => return None,
-    };
-    Some(event)
+/// Builds an empty snapshot used when the backend is unreachable at startup.
+#[must_use]
+pub fn empty_snapshot() -> Snapshot {
+    let config = rin_core::ModelsConfig::default();
+    Snapshot {
+        session_path: None,
+        sessions_root: None,
+        session: rin_core::Session::default(),
+        tree: Vec::new(),
+        models: rin_core::ModelsView {
+            selection: rin_core::current_selection(&config),
+            config,
+            error: None,
+        },
+        mcp: rin_core::McpView {
+            configs: Vec::new(),
+            status: std::collections::BTreeMap::default(),
+            internal: Vec::new(),
+        },
+        pinned_dirs: Vec::new(),
+        skills: Vec::new(),
+        pending_attachments: Vec::new(),
+        ui: rin_core::UiState::default(),
+        runtime: rin_core::RuntimeView::default(),
+        usage: rin_core::UsageView::default(),
+    }
 }
 
 fn read_token() -> Result<Option<String>, String> {

@@ -1,6 +1,5 @@
 //! Session document model: front matter, input block and context elements.
 
-use crate::atomic::write_atomic;
 use crate::attachments::Attachment;
 use crate::mcp::McpRef;
 use crate::timing::Timing;
@@ -8,9 +7,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::Path;
 
 /// Fence line that opens and closes the YAML front matter.
 const FRONT_MATTER_FENCE: &str = "---";
@@ -324,11 +320,9 @@ impl Element {
     }
 }
 
-/// Error returned when a session document cannot be read, parsed or written.
+/// Error returned when a session document cannot be parsed.
 #[derive(Debug)]
 pub enum DocumentError {
-    /// Reading or writing a session file failed.
-    Io(io::Error),
     /// The front matter has no closing fence.
     UnterminatedFrontMatter,
     /// Front matter is not valid YAML for the session metadata.
@@ -369,7 +363,6 @@ pub enum DocumentError {
 impl fmt::Display for DocumentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "session file error: {error}"),
             Self::UnterminatedFrontMatter => {
                 write!(formatter, "front matter has no closing `---` line")
             }
@@ -399,21 +392,14 @@ impl fmt::Display for DocumentError {
 impl std::error::Error for DocumentError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
             Self::FrontMatter(error) => Some(error),
             _ => None,
         }
     }
 }
 
-impl From<io::Error> for DocumentError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
 /// A complete session document.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     /// Metadata from the YAML front matter.
     pub front: FrontMatter,
@@ -488,12 +474,17 @@ impl Session {
     /// Returns [`DocumentError`] when front matter, the input fence or an
     /// element marker is malformed.
     pub fn parse(text: &str) -> Result<Self, DocumentError> {
-        Self::parse_document(text).map(|(session, _)| session)
+        Self::parse_with_repair(text).map(|(session, _)| session)
     }
 
     /// Parses a document and reports whether a wrapped metadata comment was
     /// joined back into one line.
-    fn parse_document(text: &str) -> Result<(Self, bool), DocumentError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError`] when front matter, the input fence or an
+    /// element marker is malformed.
+    pub fn parse_with_repair(text: &str) -> Result<(Self, bool), DocumentError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines: Vec<&str> = text.lines().collect();
         let mut cursor = 0_usize;
@@ -648,38 +639,6 @@ impl Session {
             }
         }
         out
-    }
-
-    /// Loads and parses a session file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DocumentError`] when the file cannot be read or parsed.
-    pub fn load(path: &Path) -> Result<Self, DocumentError> {
-        let text = fs::read_to_string(path)?;
-        let (session, repaired) = Self::parse_document(&text)?;
-        if repaired {
-            // Rewriting the canonical single-line comments fixes the file and
-            // leaves element bodies byte-identical, so provider prompt
-            // prefixes and their cache hits stay the same.
-            if let Err(error) = write_atomic(path, session.render().as_bytes()) {
-                eprintln!(
-                    "rin: cannot rewrite repaired session `{}`: {error}",
-                    path.display()
-                );
-            }
-        }
-        Ok(session)
-    }
-
-    /// Renders and writes a session file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DocumentError`] when the file cannot be written.
-    pub fn save(&self, path: &Path) -> Result<(), DocumentError> {
-        write_atomic(path, self.render().as_bytes())?;
-        Ok(())
     }
 }
 
@@ -1219,31 +1178,6 @@ read
     }
 
     #[test]
-    fn repairs_wrapped_comments_when_loading_a_session() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("session.md");
-        let canonical = Session {
-            elements: vec![
-                Element::new(ElementKind::ToolResult, Some(1), "read").with_file(FileStamp {
-                    path: "D:\\a.txt".to_string(),
-                    hash: "abc".to_string(),
-                }),
-            ],
-            ..Session::default()
-        }
-        .render();
-        let wrapped = canonical.replace("} -->", "} \n-->");
-        std::fs::write(&path, &wrapped).expect("writes session");
-        let session = Session::load(&path).expect("loads repaired session");
-        assert_eq!(session.elements[0].body, "read");
-        assert_eq!(session.render(), canonical);
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("reads repaired"),
-            canonical
-        );
-    }
-
-    #[test]
     fn keeps_malformed_file_comments_in_the_body() {
         let text = "<!-- rin:tool_result 1 -->\n\nread\n\n<!-- rin-file not-json -->\n";
         let session = Session::parse(text).expect("parses");
@@ -1282,23 +1216,6 @@ read
         assert_eq!(reparsed.elements[0].body, body);
         assert_eq!(reparsed.elements[1].body, reply);
         assert!(reparsed.elements[1].file.is_none());
-    }
-
-    #[test]
-    fn escapes_comment_like_body_lines_when_loading_a_session() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("session.md");
-        let legacy = "<!-- rin:thinking 1 -->\n\nfirst\n<!-- rin-file {...} -->\nlast\n";
-        std::fs::write(&path, legacy).expect("writes session");
-        let session = Session::load(&path).expect("loads");
-        assert_eq!(
-            session.elements[0].body,
-            "first\n<!-- rin-file {...} -->\nlast"
-        );
-        let text = std::fs::read_to_string(&path).expect("reads repaired");
-        assert!(text.contains("\\<!-- rin-file {...} -->"));
-        let reparsed = Session::parse(&text).expect("parses repaired");
-        assert_eq!(reparsed, session);
     }
 
     #[test]

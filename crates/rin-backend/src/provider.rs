@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
-use rin_core::models::{ModelProtocol, ReasoningEffort};
+use rin_core::models::ModelProtocol;
 use rin_core::{DsmlEvent, DsmlFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{self, ProviderConfig};
+use crate::config::ProviderConfig;
 
 /// Timeout for connecting to a provider endpoint.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -180,24 +180,6 @@ pub enum Outcome {
 /// `cancel` is checked between streamed chunks; a blocking read cannot be
 /// interrupted portably, so a cancellation lands when the next chunk arrives
 /// or the provider closes the response.
-///
-/// # Errors
-///
-/// Returns an error message when the config is unusable, the request fails,
-/// the provider returns an error or the stream cannot be decoded.
-pub fn stream_completion(
-    messages: &[ProviderMessage],
-    tools: &[ToolSpec],
-    provider: Option<&str>,
-    model: Option<&str>,
-    effort: Option<ReasoningEffort>,
-    cancel: &AtomicBool,
-    emit: &mut dyn FnMut(StreamEvent) -> Result<(), String>,
-) -> Result<Outcome, String> {
-    let config = config::load_for(provider, model, effort)?;
-    stream_completion_with_config(messages, tools, &config, cancel, emit)
-}
-
 pub fn stream_completion_with_config(
     messages: &[ProviderMessage],
     tools: &[ToolSpec],

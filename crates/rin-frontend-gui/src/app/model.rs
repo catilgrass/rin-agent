@@ -3,17 +3,6 @@
 use super::overlays::{usage_arc, usage_track};
 use super::*;
 
-pub(super) fn custom_models_from_fetched(fetched: Vec<models::FetchedModel>) -> Vec<CustomModel> {
-    fetched
-        .into_iter()
-        .map(|model| CustomModel {
-            id: model.id,
-            name: model.name,
-            context_window: model.context_window,
-        })
-        .collect()
-}
-
 pub(super) fn provider_icon(name: &str) -> Svg {
     icons::provider(name).unwrap_or_else(icons::plugs_connected)
 }
@@ -58,27 +47,9 @@ impl RinView {
         cx.notify();
     }
 
-    pub(super) fn persist_models(&mut self) -> Result<(), String> {
-        self.models.selected = Some(self.selection.clone());
-        models::save_models_config(&self.models)
-    }
-
     pub(super) fn persist_selection(&mut self, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.persist_models() {
-            self.show_error(error, cx);
-        }
-    }
-
-    pub(super) fn context_window_tokens(&self) -> u64 {
-        models::find_model(
-            &self.models,
-            &self.selection.provider,
-            &self.selection.model,
-        )
-        .map_or_else(
-            || u64::from(models::DEFAULT_CONTEXT_WINDOW),
-            |entry| u64::from(entry.context_window),
-        )
+        let selection = self.selection.clone();
+        self.send_command(CommandBody::SetModelSelection { selection }, cx);
     }
 
     pub(super) fn model_picker_shows(&self, entry: &ModelEntry) -> bool {
@@ -152,10 +123,7 @@ impl RinView {
             ));
         }
         api_key.update(cx, |state, cx| state.focus(window, cx));
-        let id = self.next_form_id;
-        self.next_form_id = self.next_form_id.wrapping_add(1).max(1);
         self.provider_form = Some(ProviderForm {
-            id,
             kind,
             name,
             base_url,
@@ -193,7 +161,6 @@ impl RinView {
         if form.fetching {
             return;
         }
-        let id = form.id;
         let kind = form.kind;
         let name = form.name.read(cx).value().trim().to_string();
         let base_url = form.base_url.read(cx).value().trim().to_string();
@@ -213,101 +180,21 @@ impl RinView {
             form.fetching = true;
             form.error = None;
         }
+        self.send_command(
+            CommandBody::CreateCustomProvider {
+                name,
+                protocol: kind.protocol(),
+                base_url,
+                api_key: (!key_value.is_empty()).then_some(key_value),
+            },
+            cx,
+        );
         cx.notify();
-        let api_key = (!key_value.is_empty()).then_some(key_value);
-        let draft = ProviderDraft {
-            id,
-            name,
-            kind,
-            base_url,
-            api_key,
-        };
-        let protocol = draft.kind.protocol();
-        let request_base = draft.base_url.clone();
-        let request_key = draft.api_key.clone();
-        let task = cx.background_spawn(async move {
-            models::fetch_models(protocol, &request_base, request_key.as_deref())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if let Err(error) = this.update(cx, |view, cx| {
-                view.finish_provider_form(&draft, result, cx);
-            }) {
-                eprintln!("rin: provider form update dropped: {error}");
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn finish_provider_form(
-        &mut self,
-        draft: &ProviderDraft,
-        result: Result<Vec<models::FetchedModel>, String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self
-            .provider_form
-            .as_ref()
-            .is_none_or(|form| form.id != draft.id)
-        {
-            return;
-        }
-        match result {
-            Ok(fetched) if fetched.is_empty() => {
-                if let Some(form) = self.provider_form.as_mut() {
-                    form.fetching = false;
-                    form.error = Some("The endpoint returned no models".to_string());
-                }
-                cx.notify();
-            }
-            Ok(fetched) => {
-                self.provider_form = None;
-                let id = models::unique_provider_id(&draft.name, &self.models);
-                let custom = CustomProvider {
-                    id: id.clone(),
-                    name: draft.name.clone(),
-                    protocol: draft.kind.protocol(),
-                    base_url: draft.base_url.clone(),
-                    api_key: draft.api_key.clone(),
-                    models: custom_models_from_fetched(fetched),
-                };
-                let first_model = custom.models.first().map(|model| model.id.clone());
-                self.models.providers.push(custom);
-                if let Some(model) = first_model {
-                    self.selection = ModelSelection {
-                        provider: id,
-                        model,
-                        effort: self.selection.effort,
-                    };
-                }
-                self.persist_selection(cx);
-                self.refresh_tail_item(CONTEXT_ASSISTANT_ITEM);
-                cx.notify();
-            }
-            Err(error) => {
-                if let Some(form) = self.provider_form.as_mut() {
-                    form.fetching = false;
-                    form.error = Some(error);
-                }
-                cx.notify();
-            }
-        }
     }
 
     pub(super) fn set_provider_form_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
         if let Some(form) = self.provider_form.as_mut() {
             form.error = Some(message);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn set_provider_editor_error(
-        &mut self,
-        message: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(editor) = self.provider_editor.as_mut() {
-            editor.error = Some(message);
         }
         cx.notify();
     }
@@ -350,10 +237,7 @@ impl RinView {
             },
         );
         api_key.update(cx, |state, cx| state.focus(window, cx));
-        let id = self.next_form_id;
-        self.next_form_id = self.next_form_id.wrapping_add(1).max(1);
         self.provider_editor = Some(BuiltInEditor {
-            id,
             provider: provider.id,
             api_key,
             fetching: false,
@@ -387,119 +271,15 @@ impl RinView {
         if editor.fetching {
             return;
         }
-        let Some(provider) = models::builtin_provider(editor.provider) else {
-            return;
-        };
-        let id = editor.id;
+        let provider = editor.provider.to_string();
         let key = editor.api_key.read(cx).value().trim().to_string();
         let api_key = (!key.is_empty()).then_some(key);
-        if let Some(settings) = self.models.builtin.get_mut(provider.id) {
-            settings.api_key.clone_from(&api_key);
-        } else if api_key.is_some() {
-            self.models.builtin.insert(
-                provider.id.to_string(),
-                BuiltInConfig {
-                    api_key: api_key.clone(),
-                    models: Vec::new(),
-                },
-            );
-        }
-        if self
-            .models
-            .builtin
-            .get(provider.id)
-            .is_some_and(|settings| settings.api_key.is_none() && settings.models.is_empty())
-        {
-            self.models.builtin.remove(provider.id);
-        }
-        if let Err(error) = self.persist_models() {
-            self.set_provider_editor_error(error, cx);
-            return;
-        }
-        let request_key = api_key
-            .clone()
-            .or_else(|| models::builtin_env_key(provider));
         if let Some(editor) = self.provider_editor.as_mut() {
             editor.fetching = true;
             editor.error = None;
         }
+        self.send_command(CommandBody::SaveBuiltinProvider { provider, api_key }, cx);
         cx.notify();
-        let draft = BuiltInDraft {
-            id,
-            provider: provider.id,
-            api_key,
-        };
-        let task = cx.background_spawn(async move {
-            models::fetch_models(provider.protocol, provider.base_url, request_key.as_deref())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if let Err(error) = this.update(cx, |view, cx| {
-                view.finish_builtin_fetch(&draft, result, cx);
-            }) {
-                eprintln!("rin: provider editor update dropped: {error}");
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn finish_builtin_fetch(
-        &mut self,
-        draft: &BuiltInDraft,
-        result: Result<Vec<models::FetchedModel>, String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self
-            .provider_editor
-            .as_ref()
-            .is_none_or(|editor| editor.id != draft.id)
-        {
-            return;
-        }
-        match result {
-            Ok(fetched) if fetched.is_empty() => {
-                self.set_provider_editor_error("The endpoint returned no models".to_string(), cx);
-            }
-            Ok(fetched) => {
-                let Some(provider) = models::builtin_provider(draft.provider) else {
-                    return;
-                };
-                let merged = models::merge_builtin_models(provider, fetched);
-                let entry = self
-                    .models
-                    .builtin
-                    .entry(provider.id.to_string())
-                    .or_default();
-                entry.api_key.clone_from(&draft.api_key);
-                entry.models = merged;
-                let missing_selection = self.selection.provider == provider.id
-                    && models::find_model(
-                        &self.models,
-                        &self.selection.provider,
-                        &self.selection.model,
-                    )
-                    .is_none();
-                let next_model = missing_selection
-                    .then(|| models::provider_models(&self.models, provider))
-                    .and_then(|entries| entries.into_iter().next())
-                    .map(|entry| entry.model);
-                let selection_changed = next_model.is_some();
-                if let Some(model) = next_model {
-                    self.selection.model = model;
-                }
-                match self.persist_models() {
-                    Ok(()) => {
-                        self.provider_editor = None;
-                        if selection_changed {
-                            self.refresh_tail_item(CONTEXT_ASSISTANT_ITEM);
-                        }
-                        cx.notify();
-                    }
-                    Err(error) => self.set_provider_editor_error(error, cx),
-                }
-            }
-            Err(error) => self.set_provider_editor_error(error, cx),
-        }
     }
 
     pub(super) fn refresh_custom_provider(
@@ -507,14 +287,14 @@ impl RinView {
         provider_id: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(provider) = self
+        if !self
             .models
             .providers
             .iter()
-            .find(|provider| provider.id == provider_id)
-        else {
+            .any(|provider| provider.id == provider_id)
+        {
             return;
-        };
+        }
         if self
             .provider_refresh
             .as_ref()
@@ -522,98 +302,27 @@ impl RinView {
         {
             return;
         }
-        let protocol = provider.protocol;
-        let base_url = provider.base_url.clone();
-        let api_key = provider.api_key.clone();
-        let id = provider.id.clone();
         self.provider_refresh = Some(ProviderRefresh {
-            provider: id.clone(),
+            provider: provider_id.to_string(),
             fetching: true,
             error: None,
         });
+        self.send_command(
+            CommandBody::RefreshCustomProvider {
+                id: provider_id.to_string(),
+            },
+            cx,
+        );
         cx.notify();
-        let task = cx.background_spawn(async move {
-            models::fetch_models(protocol, &base_url, api_key.as_deref())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if let Err(error) = this.update(cx, |view, cx| {
-                view.finish_custom_refresh(&id, result, cx);
-            }) {
-                eprintln!("rin: provider refresh update dropped: {error}");
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn finish_custom_refresh(
-        &mut self,
-        provider_id: &str,
-        result: Result<Vec<models::FetchedModel>, String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self
-            .provider_refresh
-            .as_ref()
-            .is_none_or(|refresh| refresh.provider != provider_id)
-        {
-            return;
-        }
-        match result {
-            Ok(fetched) if fetched.is_empty() => {
-                if let Some(refresh) = self.provider_refresh.as_mut() {
-                    refresh.fetching = false;
-                    refresh.error = Some("The endpoint returned no models".to_string());
-                }
-                cx.notify();
-            }
-            Ok(fetched) => {
-                let new_models = custom_models_from_fetched(fetched);
-                let first_model = new_models.first().map(|model| model.id.clone());
-                let Some(provider) = self
-                    .models
-                    .providers
-                    .iter_mut()
-                    .find(|provider| provider.id == provider_id)
-                else {
-                    self.provider_refresh = None;
-                    cx.notify();
-                    return;
-                };
-                provider.models = new_models;
-                let missing_selection = self.selection.provider == provider_id
-                    && models::find_model(
-                        &self.models,
-                        &self.selection.provider,
-                        &self.selection.model,
-                    )
-                    .is_none();
-                let next_model = missing_selection.then_some(first_model).flatten();
-                let selection_changed = next_model.is_some();
-                if let Some(model) = next_model {
-                    self.selection.model = model;
-                }
-                self.provider_refresh = None;
-                self.persist_selection(cx);
-                if selection_changed {
-                    self.refresh_tail_item(CONTEXT_ASSISTANT_ITEM);
-                }
-                cx.notify();
-            }
-            Err(error) => {
-                if let Some(refresh) = self.provider_refresh.as_mut() {
-                    refresh.fetching = false;
-                    refresh.error = Some(error);
-                }
-                cx.notify();
-            }
-        }
     }
 
     pub(super) fn remove_custom_provider(&mut self, id: &str, cx: &mut Context<'_, Self>) {
-        let before = self.models.providers.len();
-        self.models.providers.retain(|provider| provider.id != id);
-        if self.models.providers.len() == before {
+        if !self
+            .models
+            .providers
+            .iter()
+            .any(|provider| provider.id == id)
+        {
             return;
         }
         if self
@@ -623,16 +332,7 @@ impl RinView {
         {
             self.provider_refresh = None;
         }
-        if self.selection.provider == id {
-            let fallback = models::default_selection();
-            self.selection = ModelSelection {
-                provider: fallback.provider,
-                model: fallback.model,
-                effort: self.selection.effort,
-            };
-        }
-        self.persist_selection(cx);
-        self.refresh_tail_item(CONTEXT_ASSISTANT_ITEM);
+        self.send_command(CommandBody::RemoveCustomProvider { id: id.to_string() }, cx);
         cx.notify();
     }
 

@@ -17,11 +17,6 @@ const MAX_TEMP_INDEX: u32 = 1000;
 /// `.rin-writing.0N`, where `N` is the first unused counter so concurrent
 /// writers do not collide. A failed write or rename removes the temporary
 /// file.
-///
-/// # Errors
-///
-/// Returns an I/O error when the target has no file name, the temporary file
-/// cannot be created or written, or the rename fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some(name) = path.file_name() else {
         return Err(io::Error::new(
@@ -84,8 +79,7 @@ mod tests {
         fs::write(&target, "old").expect("writes old target");
         let taken = root.path().join("session.md.rin-writing.00");
         fs::write(&taken, "occupied").expect("writes occupied temp");
-
-        write_atomic(&target, b"new").expect("writes atomically");
+        write_atomic(&target, b"new").expect("writes target");
         assert_eq!(fs::read(&target).expect("reads target"), b"new");
         assert_eq!(fs::read(&taken).expect("reads occupied temp"), b"occupied");
         assert_eq!(
@@ -95,12 +89,11 @@ mod tests {
     }
 
     #[test]
-    fn cleans_up_the_temporary_file_when_the_rename_fails() {
+    fn removes_the_temporary_file_when_the_target_cannot_be_replaced() {
         let root = tempdir().expect("temp dir");
-        let target = root.path().join("target.md");
+        let target = root.path().join("directory-target");
         fs::create_dir(&target).expect("creates directory target");
-
-        assert!(write_atomic(&target, b"nope").is_err());
+        assert!(write_atomic(&target, b"data").is_err());
         assert_eq!(leftover_temps(root.path()), Vec::<OsString>::new());
     }
 }

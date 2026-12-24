@@ -4,16 +4,6 @@ use super::overlays::permission_icon;
 use super::*;
 
 impl RinView {
-    pub(super) fn parent_session_name(&self) -> String {
-        self.current_session
-            .as_ref()
-            .and_then(|path| path.file_stem())
-            .map_or_else(
-                || self.session_title(),
-                |stem| stem.to_string_lossy().into_owned(),
-            )
-    }
-
     pub(super) fn session_title(&self) -> String {
         self.session
             .front

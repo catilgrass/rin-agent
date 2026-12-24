@@ -1,12 +1,9 @@
 //! The main window view: top bar, context document and the input queue.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::net::{IpAddr, TcpStream};
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -32,27 +29,18 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use rin_core::models::{
-    self, BuiltInConfig, CustomModel, CustomProvider, ModelEntry, ModelProtocol, ModelSelection,
-    ModelsConfig, ReasoningEffort,
+    self, CustomProvider, ModelEntry, ModelProtocol, ModelSelection, ModelsConfig, ReasoningEffort,
 };
 use rin_core::{
-    AnsiAttributes, AnsiSpan, Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest,
-    CompactRequest, CompleteRequest, ConfirmReply, DeltaKind, Element, ElementKind, FileStamp,
-    FinishReason, ForkInfo, FrontMatter, IndexReport, InputLock, McpConfig, McpRef, McpStatus,
-    Message, Permission, ProjectIndexReport, ProjectIndexState, READ_BEFORE_WRITE_HINT,
-    ReindexRequest, Session, SessionFile, SessionNode, Skill, Stop, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
-    ThemePreference, Timing, UiState, WindowStyle, ZOOM_MAX, ZOOM_MIN, add_pinned_directory,
-    archive_session, attach_file, attach_image_bytes, build_chat_messages, build_opening,
-    build_project_opening, create_config, delete_config, delete_session, fork_session_path,
-    format_duration_ms, format_since_ms, hint_body, home_dir, internal_mcps,
-    is_read_before_write_failure, is_ssh_directory, list_sessions, list_skills,
-    load_pinned_directories, mcp, move_session, new_session_draft_path, new_session_path, now_ms,
-    parse_ansi, rename_session, save_pinned_directories, save_ui_state, session_relative_path,
-    sessions_dir, should_auto_send, split_hint_body, strip_ansi, strip_dsml_markup, take_lead,
-    tool_result_body, update_config, write_message,
+    AnsiAttributes, AnsiSpan, Attachment, CommandBody, Element, ElementKind, EventBody,
+    IndexReport, InputLock, InternalMcpSummary, McpConfig, McpStatus, ModelsView, Permission,
+    ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange, SessionFile,
+    SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemePreference,
+    UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN, format_since_ms, is_ssh_directory,
+    parse_ansi, session_relative_path, split_hint_body, validate_config,
 };
 
-use crate::client::{self, BackendEvent};
+use crate::client;
 use crate::content::{self, QueueTokenKind};
 use crate::icons;
 use crate::sample;
@@ -68,14 +56,14 @@ mod model;
 mod overlays;
 mod sessions;
 mod stream;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod top_bar;
 mod window;
 
 use self::context::{ContextRow, context_list_for, context_rows_for};
-use self::input::{load_skills, queue_content};
-use self::sessions::pinned_directories_or_error;
+use self::input::queue_content;
 #[cfg(debug_assertions)]
 use self::window::take_debug_resume;
 use self::window::{initial_window_state, normalized_zoom, window_metrics};
@@ -84,12 +72,6 @@ use self::window::{initial_window_state, normalized_zoom, window_metrics};
 const ZOOM_STEP: f32 = 1.1;
 /// Pixel scroll delta that counts as one wheel step before clamping.
 const ZOOM_WHEEL_PIXELS: f32 = 40.;
-/// System prompt sent to generate a title for an untitled session.
-const TITLE_SYSTEM_PROMPT: &str = "You name chat sessions. Reply with a short plain-text title of at most six words. No quotes, no trailing punctuation, no explanation.";
-/// Longest title kept from a model reply.
-const TITLE_MAX_CHARS: usize = 48;
-/// Longest conversation excerpt sent with a title request.
-const TITLE_EXCERPT_CHARS: usize = 4000;
 /// Number of lines shown by a half-folded element preview.
 const PREVIEW_COUNT: u16 = 3;
 /// Lines shown by a half-folded element preview.
@@ -105,16 +87,6 @@ const PREVIEW_LINE_HEIGHT: f32 = PREVIEW_TEXT_SIZE * std::f32::consts::GOLDEN_RA
 const PREVIEW_HEIGHT: f32 = PREVIEW_LINE_HEIGHT * PREVIEW_COUNT as f32;
 /// Width of the three element row action buttons and their gaps.
 const ROW_ACTIONS_WIDTH: f32 = 52.;
-/// Automatic retries after a request ends with an error instead of a stop.
-const AUTO_RETRIES: u32 = 3;
-/// Retries granted by one click of the error bar retry button.
-const RETRY_ADD: u32 = 3;
-/// Task duration above which a Time hint is recorded.
-const TASK_TIME_HINT_MS: u64 = 30_000;
-/// Idle gap above which a Time hint precedes a new user message.
-const IDLE_TIME_HINT_MS: u64 = 300_000;
-/// Delay before an automatic retry starts.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How often the Sessions sheet probes configured MCP servers for reachability.
 const MCP_STATUS_POLL: Duration = Duration::from_secs(2);
 /// How often the open project index popover refreshes while a build runs.
@@ -377,7 +349,6 @@ impl ProviderFormKind {
 
 /// Provider creation form shown inside the model settings sheet.
 struct ProviderForm {
-    id: u32,
     kind: ProviderFormKind,
     name: Entity<TextareaState>,
     base_url: Entity<TextareaState>,
@@ -388,29 +359,13 @@ struct ProviderForm {
 }
 
 /// Values captured for one provider creation attempt.
-struct ProviderDraft {
-    id: u32,
-    name: String,
-    kind: ProviderFormKind,
-    base_url: String,
-    api_key: Option<String>,
-}
-
 /// Inline editor for one built-in provider's API key.
 struct BuiltInEditor {
-    id: u32,
     provider: &'static str,
     api_key: Entity<TextareaState>,
     fetching: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// Values captured for one built-in provider fetch attempt.
-struct BuiltInDraft {
-    id: u32,
-    provider: &'static str,
-    api_key: Option<String>,
 }
 
 /// State of a custom provider model refresh.
@@ -468,22 +423,8 @@ struct SheetSection {
     multi: bool,
 }
 
-/// Session state loaded when the view starts.
-struct StartupSession {
-    session: Session,
-    path: Option<PathBuf>,
-    tree: Vec<SessionNode>,
-    error: Option<String>,
-}
-
 /// Active backend stream bound to one context round.
 struct LiveStream {
-    id: u32,
-    round: u32,
-    round_pending: bool,
-    /// When the task behind this stream began, for the Time hint.
-    started: Instant,
-    stop_stream: TcpStream,
     thinking_index: Option<usize>,
     assistant_index: Option<usize>,
     streamed_result: Option<StreamedResult>,
@@ -494,8 +435,6 @@ struct LiveStream {
 /// Provisional tool result element filled by live terminal output.
 struct StreamedResult {
     index: usize,
-    summary: String,
-    output: String,
     /// Start instant used to show the elapsed run time in the terminal header.
     started: Instant,
 }
@@ -508,57 +447,13 @@ struct RequestRetry {
     tried: u32,
     /// Whether automatic retries still run; false once exhausted or cancelled.
     active: bool,
-    /// Bumped on each schedule so a stale timer does nothing.
-    generation: u64,
-}
-
-impl RequestRetry {
-    const fn new() -> Self {
-        Self {
-            limit: AUTO_RETRIES,
-            tried: 0,
-            active: true,
-            generation: 0,
-        }
-    }
-
-    const fn can_retry(&self) -> bool {
-        self.active && self.tried < self.limit
-    }
-
-    const fn start_attempt(&mut self) -> bool {
-        if !self.can_retry() {
-            return false;
-        }
-        self.tried = self.tried.saturating_add(1);
-        true
-    }
-
-    const fn add(&mut self, extra: u32) {
-        self.limit = self.limit.saturating_add(extra);
-        self.active = true;
-    }
-}
-
-/// Active title-generation stream for a session still named `untitled`.
-struct TitleStream {
-    id: u32,
-    session: PathBuf,
-    buffer: String,
-    stop_stream: TcpStream,
 }
 
 /// Active compaction stream producing a summary for a forked session.
-struct CompactStream {
-    id: u32,
-    stop_stream: TcpStream,
-    buffer: String,
-    continue_after: bool,
-}
+struct CompactStream;
 
 /// Blocking confirmation request waiting for a reply.
 struct PendingConfirm {
-    stream_id: u32,
     id: u32,
     title: String,
     detail: String,
@@ -569,18 +464,6 @@ struct PendingQuestion {
     element: usize,
     others: Vec<(usize, Entity<TextareaState>)>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// Background state kept while a session runs outside the active view.
-struct SessionTask {
-    session: Session,
-    live: Option<LiveStream>,
-    pending_confirm: Option<PendingConfirm>,
-    pending_question: Option<PendingQuestion>,
-    pending_compaction: Option<String>,
-    resume: bool,
-    error: Option<String>,
-    retry: Option<RequestRetry>,
 }
 
 /// One slash-command completion candidate.
@@ -761,16 +644,6 @@ impl Render for SessionDragPreview {
     }
 }
 
-/// One live tool result waiting to be written into the context document.
-struct LiveToolResult<'a> {
-    name: &'a str,
-    ok: bool,
-    summary: &'a str,
-    output: &'a str,
-    file: Option<&'a FileStamp>,
-    timing: Option<Timing>,
-}
-
 /// Permission modes listed in the permission popover, in display order.
 const PERMISSIONS: [Permission; 5] = [
     Permission::Chat,
@@ -796,155 +669,6 @@ impl Scale {
     }
 }
 
-fn usage_tail_for(session: &Session) -> sample::UsageTail {
-    let bindings = mcp::bindings_for(&session.mcp_servers());
-    sample::tail_usage(session.front.permission, &session.front.projects, &bindings)
-}
-
-fn startup_session(last_session: Option<&Path>) -> StartupSession {
-    let root = sessions_dir();
-    let mut error = None;
-    let mut tree = Vec::new();
-    if let Some(root) = &root {
-        if let Err(io_error) = fs::create_dir_all(root) {
-            error = Some(format!(
-                "Cannot create sessions directory `{}`: {io_error}",
-                root.display()
-            ));
-        }
-        match list_sessions(root) {
-            Ok(nodes) => tree = nodes,
-            Err(io_error) => {
-                error = Some(format!(
-                    "Cannot read sessions directory `{}`: {io_error}",
-                    root.display()
-                ));
-            }
-        }
-    } else {
-        error = Some("Cannot determine the sessions directory".to_string());
-    }
-    if let Some(path) = startup_session_path(root.as_deref(), &tree, last_session) {
-        return match Session::load(&path) {
-            Ok(mut session) => {
-                ensure_loaded_opening(&mut session);
-                StartupSession {
-                    session,
-                    path: Some(path),
-                    tree,
-                    error,
-                }
-            }
-            Err(load_error) => StartupSession {
-                session: Session::default(),
-                path: None,
-                tree,
-                error: Some(format!(
-                    "Cannot load session `{}`: {load_error}",
-                    path.display()
-                )),
-            },
-        };
-    }
-    let session = match new_session_document("untitled") {
-        Ok(session) => session,
-        Err(message) => {
-            error.get_or_insert(message);
-            Session::default()
-        }
-    };
-    let Some(root) = root.as_deref() else {
-        return StartupSession {
-            session,
-            path: None,
-            tree,
-            error,
-        };
-    };
-    let path = new_session_draft_path(root);
-    if let Err(save_error) = session.save(&path) {
-        error.get_or_insert_with(|| {
-            format!("Cannot save session `{}`: {save_error}", path.display())
-        });
-        return StartupSession {
-            session,
-            path: None,
-            tree,
-            error,
-        };
-    }
-    match list_sessions(root) {
-        Ok(nodes) => tree = nodes,
-        Err(io_error) => {
-            error.get_or_insert_with(|| {
-                format!(
-                    "Cannot read sessions directory `{}`: {io_error}",
-                    root.display()
-                )
-            });
-        }
-    }
-    StartupSession {
-        session,
-        path: Some(path),
-        tree,
-        error,
-    }
-}
-
-/// Picks the session to open at startup.
-///
-/// The remembered session wins while it still lives in the session library, so
-/// a stale or hand-edited path cannot pull a foreign file into the window.
-fn startup_session_path(
-    root: Option<&Path>,
-    tree: &[SessionNode],
-    last_session: Option<&Path>,
-) -> Option<PathBuf> {
-    let remembered = last_session
-        .filter(|path| root.is_some_and(|root| path.starts_with(root)) && path.is_file());
-    remembered
-        .map(Path::to_path_buf)
-        .or_else(|| first_session_path(tree))
-        .or_else(|| {
-            let root = root?;
-            let draft = new_session_draft_path(root);
-            draft.is_file().then_some(draft)
-        })
-}
-
-fn first_session_path(nodes: &[SessionNode]) -> Option<PathBuf> {
-    nodes.iter().find_map(|node| match node {
-        SessionNode::Session(file) => Some(file.path.clone()),
-        SessionNode::Folder(folder) => first_session_path(&folder.children),
-    })
-}
-
-fn new_session_document(name: &str) -> Result<Session, String> {
-    let home = home_dir();
-    let elements = build_opening(&[], home.as_deref())
-        .map_err(|error| format!("Cannot load opening context: {error}"))?;
-    let mut session = Session::new(FrontMatter {
-        desc: Some(name.to_string()),
-        permission: Permission::AskTerminal,
-        input_lock: InputLock::HalfOpen,
-        ..FrontMatter::default()
-    });
-    session.elements = elements;
-    Ok(session)
-}
-
-fn ensure_loaded_opening(session: &mut Session) {
-    if !session.elements.is_empty() {
-        return;
-    }
-    let home = home_dir();
-    match build_opening(&session.front.projects, home.as_deref()) {
-        Ok(elements) => session.elements = elements,
-        Err(error) => eprintln!("rin: cannot load opening context: {error}"),
-    }
-}
-
 /// Background polling and debounced-save state for one view.
 #[derive(Default)]
 struct ViewRuntime {
@@ -958,10 +682,12 @@ struct ViewRuntime {
 
 pub struct RinView {
     session: Session,
+    sessions_root: Option<PathBuf>,
     current_session: Option<PathBuf>,
     session_tree: Vec<SessionNode>,
     pinned_dirs: Vec<String>,
     mcp_configs: Vec<McpConfig>,
+    mcp_internal: Vec<InternalMcpSummary>,
     mcp_status: HashMap<String, McpStatus>,
     runtime: ViewRuntime,
     sheet_form: Option<SheetForm>,
@@ -978,28 +704,25 @@ pub struct RinView {
     provider_form: Option<ProviderForm>,
     provider_editor: Option<BuiltInEditor>,
     provider_refresh: Option<ProviderRefresh>,
-    next_form_id: u32,
     slash: SlashCompletion,
     editing: Option<ElementEditor>,
     context_list: ListState,
     context_rows: Vec<ContextRow>,
+    backend: client::BackendClient,
+    backend_snapshot: Option<Snapshot>,
+    backend_runtime: RuntimeView,
     /// Share of the input box kept in the viewport while following growth.
     /// `None` when the input box is out of view, so growth leaves the scroll alone.
     follow_share: Option<f32>,
     smooth_scroll: SmoothScroll,
     live: Option<LiveStream>,
-    title_stream: Option<TitleStream>,
     compact_stream: Option<CompactStream>,
     pending_confirm: Option<PendingConfirm>,
     pending_question: Option<PendingQuestion>,
     pending_compaction: Option<String>,
-    tasks: HashMap<PathBuf, SessionTask>,
     resume: bool,
-    next_stream_id: u32,
     error: Option<String>,
     retry: Option<RequestRetry>,
-    host: IpAddr,
-    port: u16,
     window_style: WindowStyle,
     zoom: f32,
     text_width_percent: f32,
@@ -1008,7 +731,7 @@ pub struct RinView {
     window: WindowState,
     window_drag: WindowDrag,
     theme: ThemePreference,
-    usage: RefCell<sample::UsageCache>,
+    usage_view: UsageView,
     index_report: Option<IndexReport>,
     index_error: Option<String>,
     overlay: Overlay,
@@ -1052,18 +775,6 @@ impl RinView {
         (bounds, appearance, activation)
     }
 
-    fn new_model_state() -> (ModelsConfig, ModelSelection, Option<String>) {
-        let (config, error) = match models::load_models_config() {
-            Ok(config) => (config, None),
-            Err(error) => {
-                eprintln!("rin: cannot load model config: {error}");
-                (ModelsConfig::default(), Some(error))
-            }
-        };
-        let selection = models::current_selection(&config);
-        (config, selection, error)
-    }
-
     fn new_input_state(
         window: &mut Window,
         initial_queue: &str,
@@ -1103,10 +814,8 @@ impl RinView {
     }
 
     fn quit_subscription(cx: &Context<'_, Self>) -> Subscription {
-        cx.on_app_quit(|this, cx| {
-            this.persist_session(cx, false);
+        cx.on_app_quit(|this, _cx| {
             this.persist_ui_state();
-            this.persist_background_tasks();
             async {}
         })
     }
@@ -1115,40 +824,42 @@ impl RinView {
         window: &mut Window,
         host: IpAddr,
         port: u16,
+        snapshot: &Snapshot,
         ui_state: &UiState,
         window_style: WindowStyle,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let startup = startup_session(ui_state.last_session.as_deref());
-        let skills = load_skills(&startup.session.front.projects);
-        let (models_config, selection, models_error) = Self::new_model_state();
+        let skills = self::sync::skills_from_summaries(snapshot.skills.iter().cloned());
         let zoom = normalized_zoom(ui_state.zoom);
         let text_width_percent = ui_state.text_width_percent;
         let metrics = window_metrics(window, cx);
         let start_minimized = ui_state.window_minimized && window_style != WindowStyle::TilingWm;
-        let initial_queue = startup.session.input.clone();
+        let initial_queue = snapshot.session.input.clone();
         let (input, subscription) = Self::new_input_state(window, &initial_queue, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = Self::quit_subscription(cx);
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
-        let (pinned_dirs, pinned_error) = pinned_directories_or_error();
-        let mcp_configs = mcp::load_configs();
         input.update(cx, |state, cx| state.focus(window, cx));
         let focus = cx.focus_handle();
-        let context_rows = context_rows_for(&startup.session, &HashMap::new(), None);
+        let context_rows = context_rows_for(&snapshot.session, &HashMap::new(), None);
         let context_list = context_list_for(context_rows.len());
-        let mut usage = sample::UsageCache::new(&startup.session);
-        usage.set_tail(usage_tail_for(&startup.session));
         Self::schedule_startup(window, cx, start_minimized);
-        let mut view = Self {
-            session: startup.session,
-            current_session: startup.path,
-            session_tree: startup.tree,
-            pinned_dirs,
-            mcp_configs,
-            mcp_status: HashMap::new(),
+        let view = Self {
+            session: snapshot.session.clone(),
+            sessions_root: snapshot.sessions_root.clone(),
+            current_session: snapshot.session_path.clone(),
+            session_tree: snapshot.tree.clone(),
+            pinned_dirs: snapshot.pinned_dirs.clone(),
+            mcp_configs: snapshot.mcp.configs.clone(),
+            mcp_internal: snapshot.mcp.internal.clone(),
+            mcp_status: snapshot
+                .mcp
+                .status
+                .iter()
+                .map(|(name, status)| (name.clone(), *status))
+                .collect(),
             runtime: ViewRuntime::default(),
             sheet_form: None,
             mcp_form: None,
@@ -1156,34 +867,31 @@ impl RinView {
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
-            pending_attachments: Vec::new(),
-            models: models_config,
-            selection,
+            pending_attachments: snapshot.pending_attachments.clone(),
+            models: snapshot.models.config.clone(),
+            selection: snapshot.models.selection.clone(),
             model_picker: MenuState::Closed,
             effort_menu: MenuState::Closed,
             provider_form: None,
             provider_editor: None,
             provider_refresh: None,
-            next_form_id: 1,
             slash: SlashCompletion::new(skills),
             editing: None,
             context_list,
             context_rows,
+            backend: client::BackendClient::new(),
+            backend_snapshot: None,
+            backend_runtime: RuntimeView::default(),
             follow_share: Some(1.0),
             smooth_scroll: SmoothScroll::default(),
             live: None,
-            title_stream: None,
             compact_stream: None,
             pending_confirm: None,
             pending_question: None,
             pending_compaction: None,
-            tasks: HashMap::new(),
             resume: false,
-            next_stream_id: 1,
-            error: startup.error.or(pinned_error).or(models_error),
+            error: snapshot.models.error.clone(),
             retry: None,
-            host,
-            port,
             window_style,
             zoom,
             text_width_percent,
@@ -1192,7 +900,7 @@ impl RinView {
             window: initial_window_state(ui_state, &metrics, window_style, start_minimized),
             window_drag: WindowDrag::default(),
             theme: ui_state.theme,
-            usage: RefCell::new(usage),
+            usage_view: snapshot.usage.clone(),
             index_report: None,
             index_error: None,
             overlay: Overlay::None,
@@ -1214,11 +922,37 @@ impl RinView {
                 slash_subscription,
             ],
         };
-        view.request_reindex();
-        if view.is_draft_session() && view.conversation_len() > 0 {
-            view.maybe_start_title_stream(window, cx);
-        }
+        view.finish_new(host, port, window, cx);
         view
+    }
+
+    fn finish_new(&self, host: IpAddr, port: u16, window: &Window, cx: &Context<'_, Self>) {
+        self.request_reindex();
+        self.start_backend_events(host, port, window, cx);
+    }
+
+    fn start_backend_events(
+        &self,
+        host: IpAddr,
+        port: u16,
+        window: &Window,
+        cx: &Context<'_, Self>,
+    ) {
+        let (sender, receiver) = async_channel::unbounded();
+        self.backend.spawn_events(host, port, sender);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                if this
+                    .update_in(cx, |view, window, cx| {
+                        view.on_connection_event(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn schedule_startup(window: &mut Window, cx: &Context<'_, Self>, start_minimized: bool) {
@@ -1231,7 +965,7 @@ impl RinView {
 
     fn finish_startup(
         &mut self,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<'_, Self>,
         start_minimized: bool,
     ) {

@@ -12,17 +12,19 @@ use rin_core::tooling::{definitions, workspace_note};
 use rin_core::{
     Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, ChatRole, CompactRequest,
     CompleteRequest, DeltaKind, FileStamp, READ_BEFORE_WRITE_HINT, Timing,
-    canonical_tool_arguments, hint_body, is_read_before_write_failure, mcp, now_ms,
-    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body,
+    canonical_tool_arguments, hint_body, is_read_before_write_failure, now_ms, split_hint_body,
+    strip_ansi, strip_dsml_markup, tool_result_body,
 };
 use serde_json::Value;
 
 use crate::budget;
 use crate::config;
 use crate::index;
+use crate::mcp;
 use crate::provider::{
     self, Outcome, ProviderImage, ProviderMessage, ProviderToolCall, StreamEvent, ToolSpec,
 };
+use crate::storage::Storage;
 use crate::tools::{self, Emitter, ToolContext};
 
 /// Maximum model rounds in one stream before the loop stops with an error.
@@ -164,10 +166,17 @@ pub enum RunOutcome {
 ///
 /// Returns an error message when the provider fails or the frame emitter fails.
 pub fn complete(
+    storage: &Storage,
     request: &CompleteRequest,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
+    let config = config::load_for(
+        storage,
+        request.provider.as_deref(),
+        request.model.as_deref(),
+        request.reasoning_effort,
+    )?;
     let messages = provider_messages(&request.messages)?;
     let outcome = {
         let mut on_event = |event: StreamEvent| -> Result<(), String> {
@@ -177,12 +186,10 @@ pub fn complete(
                 StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => Ok(()),
             }
         };
-        provider::stream_completion(
+        provider::stream_completion_with_config(
             &messages,
             &[],
-            request.provider.as_deref(),
-            request.model.as_deref(),
-            request.reasoning_effort,
+            &config,
             control.cancel_token(),
             &mut on_event,
         )?
@@ -201,6 +208,7 @@ pub fn complete(
 /// Returns an error message when there is no conversation to compact, the provider
 /// fails or the frame emitter fails.
 pub fn compact(
+    storage: &Storage,
     request: &CompactRequest,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
@@ -210,6 +218,7 @@ pub fn compact(
         return Err("Nothing to compact".to_string());
     }
     let config = config::load_for(
+        storage,
         request.provider.as_deref(),
         request.model.as_deref(),
         request.reasoning_effort,
@@ -242,13 +251,17 @@ pub fn compact(
 ///
 /// Returns an error message when the provider fails, the frame emitter fails
 /// or the tool loop exceeds its round limit.
+// The loop keeps every round state transition in one place.
+#[allow(clippy::too_many_lines)]
 pub fn run(
+    storage: &Storage,
     request: &ChatRequest,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
 ) -> Result<RunOutcome, String> {
     index::ensure_started(&request.projects);
     let config = config::load_for(
+        storage,
         request.provider.as_deref(),
         request.model.as_deref(),
         request.reasoning_effort,
@@ -259,7 +272,7 @@ pub fn run(
         .iter()
         .map(|message| message.tool_calls.len())
         .sum::<usize>();
-    let bindings = mcp::bindings_for(&request.mcps);
+    let bindings = mcp::bindings_for(storage, &request.mcps);
     let specs = definitions(request.permission, &bindings);
     let mut last_budget = budget::last_reported_percent(&request.messages);
     let mut queue = request.queue.clone();
@@ -267,6 +280,7 @@ pub fn run(
     let mut files = file_map(&request.files);
     let mut last_command_ms = request.last_command_ms;
     let mut ctx = ToolContext {
+        storage,
         projects: &request.projects,
         attachments: &attachments,
         permission: request.permission,

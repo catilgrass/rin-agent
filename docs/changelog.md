@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Move session, model, MCP, pinned-directory, attachment and UI-state storage into the backend
+- Use one persistent loopback connection with backend-owned commands and events, bumping the protocol to version 19 so mismatched frontends and backends refuse to connect
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

@@ -209,65 +209,9 @@ pub(super) fn preview_fills_area(body: &str, text: &str) -> bool {
     lines >= PREVIEW_LINES || text.chars().count() > PREVIEW_CHARS
 }
 
-pub(super) fn task_time_hint(started: Instant) -> Option<String> {
-    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    (ms > TASK_TIME_HINT_MS).then(|| {
-        hint_body(
-            "Time",
-            &format!("The task took {}.", format_duration_ms(ms)),
-        )
-    })
-}
-
-pub(super) fn time_gap_hint(timing: Timing) -> Option<String> {
-    let gap = timing.since_ms?;
-    (gap > IDLE_TIME_HINT_MS).then(|| {
-        hint_body(
-            "Time",
-            &format!(
-                "The user started a new session {} after the previous session ended.",
-                format_duration_ms(gap)
-            ),
-        )
-    })
-}
-
 pub(super) fn hint_title(body: &str) -> &str {
     let (title, _) = split_hint_body(body);
     if title.is_empty() { "Hint" } else { title }
-}
-
-pub(super) fn stamp_element_timing(elements: &[Element], element: &mut Element) {
-    if element.timing.is_some() {
-        return;
-    }
-    let at_ms = now_ms();
-    let since_ms = if matches!(element.kind, ElementKind::User | ElementKind::Answer) {
-        elements
-            .iter()
-            .rev()
-            .find_map(|element| element.timing)
-            .map(|timing| at_ms.saturating_sub(timing.at_ms))
-    } else {
-        None
-    };
-    element.timing = Some(Timing::at(at_ms, since_ms));
-}
-
-pub(super) fn last_terminal_command_ms(session: &Session) -> Option<u64> {
-    session
-        .elements
-        .iter()
-        .rev()
-        .filter(|element| element.kind == ElementKind::ToolResult)
-        .find(|element| {
-            element
-                .body
-                .lines()
-                .next()
-                .is_some_and(|line| line.split_whitespace().next() == Some("terminal"))
-        })
-        .and_then(|element| element.timing.map(|timing| timing.at_ms))
 }
 
 /// Element index of the pinned header shown for the row at the viewport top.
@@ -620,11 +564,6 @@ impl RinView {
             .into_any_element()
     }
 
-    pub(super) fn refresh_usage_tail(&self) {
-        let tail = usage_tail_for(&self.session);
-        self.usage.borrow_mut().set_tail(tail);
-    }
-
     pub(super) fn on_jump_click(
         &mut self,
         _event: &ClickEvent,
@@ -664,18 +603,18 @@ impl RinView {
         };
         match target {
             DeleteTarget::Element(index) => {
-                if self.remove_context_element(index).is_some() {
-                    self.folds.clear();
-                    if self
-                        .pending_question
-                        .as_ref()
-                        .is_some_and(|pending| index <= pending.element)
-                    {
-                        self.pending_question = None;
-                        self.selected_options.clear();
-                    }
-                    self.save_current_session(cx);
+                if index >= self.session.elements.len() {
+                    return;
                 }
+                if self
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|pending| index <= pending.element)
+                {
+                    self.pending_question = None;
+                    self.selected_options.clear();
+                }
+                self.send_command(CommandBody::DeleteElement { index }, cx);
             }
         }
         self.editing = None;
@@ -777,13 +716,9 @@ impl RinView {
 
     pub(super) fn set_session(&mut self, session: Session) {
         self.session = session;
-        self.pending_attachments.clear();
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
-        self.refresh_skills();
         self.slash.dismissed = false;
-        self.usage.borrow_mut().reset(&self.session);
-        self.refresh_usage_tail();
         let rows = self.context_rows();
         self.context_list.reset(rows.len());
         self.context_rows = rows;
@@ -813,39 +748,8 @@ impl RinView {
         let row = self.element_rows_before(index);
         let count = rows_for(&element, default_fold(&element));
         self.session.elements.insert(index, element);
-        if let Some(inserted) = self.session.elements.get(index) {
-            self.usage.borrow_mut().insert(index, inserted);
-        }
         self.context_list.splice(row..row, count);
         self.context_rows = self.context_rows();
-    }
-
-    pub(super) fn append_context_element(
-        &mut self,
-        kind: ElementKind,
-        round: Option<u32>,
-        body: impl Into<String>,
-    ) -> usize {
-        self.append_context_element_with(Element::new(kind, round, body))
-    }
-
-    pub(super) fn append_context_element_with(&mut self, mut element: Element) -> usize {
-        stamp_element_timing(&self.session.elements, &mut element);
-        let index = self.session.elements.len();
-        self.insert_context_element(index, element);
-        index
-    }
-
-    pub(super) fn next_user_timing(&self) -> Timing {
-        let at_ms = now_ms();
-        let since_ms = self
-            .session
-            .elements
-            .iter()
-            .rev()
-            .find_map(|element| element.timing)
-            .map(|timing| at_ms.saturating_sub(timing.at_ms));
-        Timing::at(at_ms, since_ms)
     }
 
     pub(super) fn remove_context_element(&mut self, index: usize) -> Option<Element> {
@@ -856,7 +760,6 @@ impl RinView {
         let count = self.element_rows_for_index(index);
         self.context_list.splice(row..row + count, 0);
         let removed = self.session.elements.remove(index);
-        self.usage.borrow_mut().remove(index);
         self.context_rows = self.context_rows();
         Some(removed)
     }
@@ -866,19 +769,6 @@ impl RinView {
             return;
         };
         element.body = body;
-        if let Some(element) = self.session.elements.get(index) {
-            self.usage.borrow_mut().replace(index, element);
-        }
-        self.sync_context_rows();
-        self.refresh_context_item(index);
-    }
-
-    pub(super) fn append_context_text(&mut self, index: usize, text: &str) {
-        let Some(element) = self.session.elements.get_mut(index) else {
-            return;
-        };
-        element.body.push_str(text);
-        self.usage.borrow_mut().append(index, text);
         self.sync_context_rows();
         self.refresh_context_item(index);
     }
@@ -887,11 +777,6 @@ impl RinView {
         if self.pending_confirm.take().is_some() {
             self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
         }
-    }
-
-    pub(super) fn set_pending_confirm(&mut self, confirm: PendingConfirm) {
-        self.pending_confirm = Some(confirm);
-        self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
     }
 
     pub(super) fn fold_state(&self, index: usize, element: &Element) -> FoldState {
@@ -1579,7 +1464,7 @@ impl RinView {
             "Dismiss",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.clear_error();
+            this.clear_error(cx);
             cx.notify();
         }));
         let add_retries = with_tooltip(

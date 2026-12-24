@@ -10,9 +10,15 @@ mod anthropic;
 mod budget;
 mod config;
 mod index;
+mod mcp;
+mod models;
 mod provider;
+mod runtime;
 mod server;
+mod state;
+mod storage;
 mod tools;
+mod usage;
 
 use std::io;
 use std::net::IpAddr;

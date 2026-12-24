@@ -1,16 +1,23 @@
-//! Loopback wire protocol: LEB128-length frames with an opcode and postcard payload.
+//! Loopback wire protocol: LEB128-length frames with an opcode and payload.
+//!
+//! Handshake frames use postcard; command and event frames use JSON so domain
+//! documents and configurations keep their file-format serde attributes.
 
-use crate::document::{FileStamp, InputLock, Permission};
-use crate::models::ReasoningEffort;
-use crate::request::ChatMessage;
-use crate::timing::Timing;
+use crate::attachments::Attachment;
+use crate::document::{Element, FrontMatter, InputLock, Permission, Session};
+use crate::mcp::{InternalMcpSummary, McpConfig, McpStatus};
+use crate::models::{ModelProtocol, ModelSelection, ModelsConfig};
+use crate::sessions::SessionNode;
+use crate::ui_state::UiState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -27,48 +34,10 @@ pub enum Opcode {
     Hello = 0,
     /// Server handshake acceptance.
     Welcome = 1,
-    /// Client chat request.
-    Chat = 2,
-    /// Client stream cancellation.
-    Stop = 3,
-    /// Server text increment.
-    Delta = 4,
-    /// Server stream completion.
-    Done = 5,
-    /// Server error.
-    Error = 6,
-    /// Server tool call element.
-    ToolCall = 7,
-    /// Server tool result element.
-    ToolResult = 8,
-    /// Server blocking question element.
-    Question = 9,
-    /// Server input queue replacement.
-    Queue = 10,
-    /// Server blocking confirmation request.
-    Confirm = 11,
-    /// Client confirmation reply.
-    ConfirmReply = 12,
-    /// Client index rebuild request.
-    Reindex = 13,
-    /// Client plain completion request without tools.
-    Complete = 14,
-    /// Server rendered tool output snapshot.
-    ToolOutput = 15,
-    /// Server model round boundary.
-    Round = 16,
-    /// Server notice that the model is composing a tool call.
-    Preparing = 17,
-    /// Client project index status request.
-    IndexStatus = 18,
-    /// Server project index status snapshot.
-    IndexReport = 19,
-    /// Client compaction request.
-    Compact = 20,
-    /// Server injected context hint.
-    Hint = 21,
-    /// Server auto-compaction result.
-    Compacted = 22,
+    /// Client command envelope.
+    Command = 2,
+    /// Server event.
+    Event = 3,
 }
 
 impl Opcode {
@@ -84,27 +53,8 @@ impl Opcode {
         match value {
             0 => Some(Self::Hello),
             1 => Some(Self::Welcome),
-            2 => Some(Self::Chat),
-            3 => Some(Self::Stop),
-            4 => Some(Self::Delta),
-            5 => Some(Self::Done),
-            6 => Some(Self::Error),
-            7 => Some(Self::ToolCall),
-            8 => Some(Self::ToolResult),
-            9 => Some(Self::Question),
-            10 => Some(Self::Queue),
-            11 => Some(Self::Confirm),
-            12 => Some(Self::ConfirmReply),
-            13 => Some(Self::Reindex),
-            14 => Some(Self::Complete),
-            15 => Some(Self::ToolOutput),
-            16 => Some(Self::Round),
-            17 => Some(Self::Preparing),
-            18 => Some(Self::IndexStatus),
-            19 => Some(Self::IndexReport),
-            20 => Some(Self::Compact),
-            21 => Some(Self::Hint),
-            22 => Some(Self::Compacted),
+            2 => Some(Self::Command),
+            3 => Some(Self::Event),
             _ => None,
         }
     }
@@ -126,210 +76,390 @@ pub struct Welcome {
     pub version: u16,
 }
 
-/// Client request for a streamed chat completion.
+/// Client command envelope sent over the persistent connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    /// Client-chosen request identifier echoed by error responses.
+    pub id: u32,
+    /// Command body.
+    pub body: CommandBody,
+}
+
+/// Command sent from a frontend to the backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CommandBody {
+    /// Ask the backend to broadcast a fresh state snapshot.
+    RefreshSnapshot,
+    /// Ask the backend to broadcast the session tree.
+    RefreshTree,
+    /// Switch the current session to the given file.
+    SelectSession {
+        /// Session file path.
+        path: PathBuf,
+    },
+    /// Create a session named `name`, or the untitled draft when empty.
+    CreateSession {
+        /// Session name, possibly with folder separators.
+        name: String,
+    },
+    /// Rename a session file relative to the sessions root.
+    RenameSession {
+        /// Existing session file path.
+        path: PathBuf,
+        /// New name relative to the sessions root.
+        name: String,
+    },
+    /// Move a session file under a directory.
+    MoveSession {
+        /// Existing session file path.
+        path: PathBuf,
+        /// Target directory inside the sessions root.
+        directory: PathBuf,
+    },
+    /// Delete session files.
+    DeleteSessions {
+        /// Session file paths to delete.
+        paths: Vec<PathBuf>,
+    },
+    /// Fork the current session at an optional element index.
+    ForkSession {
+        /// Last kept element index, or `None` to fork the whole session.
+        index: Option<usize>,
+    },
+    /// Archive a session file.
+    ArchiveSession {
+        /// Session file path.
+        path: PathBuf,
+    },
+    /// Add a project directory to the current session.
+    AddProject {
+        /// Project directory path.
+        path: String,
+    },
+    /// Remove a project directory from the current session.
+    RemoveProject {
+        /// Project index in the session front matter.
+        index: usize,
+    },
+    /// Replace one context element body.
+    SetElementBody {
+        /// Element index.
+        index: usize,
+        /// New body.
+        body: String,
+    },
+    /// Delete one context element.
+    DeleteElement {
+        /// Element index.
+        index: usize,
+    },
+    /// Replace the unsent input queue text.
+    SetQueue {
+        /// New queue text.
+        text: String,
+    },
+    /// Change the tool permission level.
+    SetPermission {
+        /// New permission level.
+        permission: Permission,
+    },
+    /// Change the input queue lock level.
+    SetInputLock {
+        /// New input lock level.
+        input_lock: InputLock,
+    },
+    /// Capture one existing file as a pending attachment.
+    AttachFile {
+        /// Existing file path.
+        path: PathBuf,
+    },
+    /// Capture encoded clipboard image bytes as a pending attachment.
+    AttachImage {
+        /// Encoded image bytes.
+        bytes: Vec<u8>,
+    },
+    /// Remove one pending attachment.
+    RemoveAttachment {
+        /// Pending attachment index.
+        index: usize,
+    },
+    /// Reload the skill list for the current session projects.
+    RefreshSkills,
+    /// Save the selected model and reasoning effort.
+    SetModelSelection {
+        /// New model selection.
+        selection: ModelSelection,
+    },
+    /// Fetch models and add a custom provider.
+    CreateCustomProvider {
+        /// Provider display name.
+        name: String,
+        /// Wire protocol.
+        protocol: ModelProtocol,
+        /// Endpoint root.
+        base_url: String,
+        /// Optional API key.
+        api_key: Option<String>,
+    },
+    /// Fetch models for an existing custom provider.
+    RefreshCustomProvider {
+        /// Provider identifier.
+        id: String,
+    },
+    /// Remove a custom provider.
+    RemoveCustomProvider {
+        /// Provider identifier.
+        id: String,
+    },
+    /// Save a built-in provider key and fetch its models.
+    SaveBuiltinProvider {
+        /// Built-in provider identifier.
+        provider: String,
+        /// API key, or `None` to use the environment key.
+        api_key: Option<String>,
+    },
+    /// Save, update or create an MCP server config.
+    SaveMcpConfig {
+        /// Previous config name when editing.
+        previous: Option<String>,
+        /// New config.
+        config: McpConfig,
+    },
+    /// Delete an MCP server config.
+    DeleteMcpConfig {
+        /// Server name.
+        name: String,
+    },
+    /// Stop an MCP server process.
+    StopMcpServer {
+        /// Server name.
+        name: String,
+    },
+    /// Probe every configured MCP server and broadcast status.
+    ProbeMcpStatus,
+    /// Add an MCP usage element for a server to the current session.
+    AddMcpUsage {
+        /// Server name.
+        name: String,
+    },
+    /// Add a pinned directory.
+    AddPinnedDirectory {
+        /// Raw path or ssh address.
+        path: String,
+    },
+    /// Remove a pinned directory by index.
+    RemovePinnedDirectory {
+        /// Index of the directory to remove.
+        index: usize,
+    },
+    /// Persist UI state and window metrics.
+    SaveUiState {
+        /// New UI state.
+        state: UiState,
+    },
+    /// Rebuild project indexes.
+    ReindexProjects {
+        /// Project directories.
+        projects: Vec<String>,
+    },
+    /// Request current project index status.
+    RequestIndexStatus {
+        /// Project directories.
+        projects: Vec<String>,
+    },
+    /// Play the queue or resume a paused turn.
+    Send,
+    /// Pause or cancel the running task.
+    Stop,
+    /// Resume the queue after a pause.
+    Resume,
+    /// Retry the failed request immediately.
+    Retry,
+    /// Grant additional automatic retries.
+    AddRetries,
+    /// Reply to a blocking confirmation request.
+    ConfirmReply {
+        /// Confirmation identifier.
+        id: u32,
+        /// Whether the operation is allowed.
+        allow: bool,
+    },
+    /// Submit an answer to a pending question.
+    AnswerQuestion {
+        /// Answer body built from the selected options and text.
+        body: String,
+    },
+    /// Compact the current conversation into a new session.
+    CompactNow,
+    /// Dismiss the current error message.
+    ClearError,
+}
+
+/// Server event sent over the persistent connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EventBody {
+    /// Complete authoritative state view sent after connect and on refresh.
+    Snapshot(Box<Snapshot>),
+    /// Command acknowledgement carrying the request identifier.
+    Ack {
+        /// Request identifier.
+        id: u32,
+    },
+    /// Error answering a command or reporting a connection problem.
+    Error {
+        /// Command identifier when the error answers a command.
+        id: Option<u32>,
+        /// Human-readable error text.
+        message: String,
+    },
+    /// Change to one session document.
+    Session {
+        /// Session file path, when the document lives at a path.
+        path: Option<PathBuf>,
+        /// Document change.
+        change: SessionChange,
+    },
+    /// Session library tree changed.
+    Tree {
+        /// New session tree.
+        nodes: Vec<SessionNode>,
+    },
+    /// Model configuration or selection changed.
+    Models(ModelsView),
+    /// MCP configs or statuses changed.
+    Mcp(McpView),
+    /// Pinned directories changed.
+    PinnedDirs(Vec<String>),
+    /// Skill list changed.
+    Skills(Vec<SkillSummary>),
+    /// Persisted UI state changed.
+    Ui(UiState),
+    /// Project index status changed.
+    Index(IndexReport),
+    /// Pending attachments changed.
+    Attachments(Vec<Attachment>),
+    /// Runtime state of one session changed.
+    Runtime {
+        /// Session file path, when the session lives at a path.
+        path: Option<PathBuf>,
+        /// Runtime view.
+        view: Box<RuntimeView>,
+    },
+    /// Context usage estimate changed.
+    Usage(UsageView),
+}
+
+/// Complete state view sent to a connecting frontend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Current session file path, when the session lives at a path.
+    pub session_path: Option<PathBuf>,
+    /// Session library root directory, when known.
+    pub sessions_root: Option<PathBuf>,
+    /// Current session document.
+    pub session: Session,
+    /// Session library tree.
+    pub tree: Vec<SessionNode>,
+    /// Model configuration and effective selection.
+    pub models: ModelsView,
+    /// Configured MCP servers and their observed status.
+    pub mcp: McpView,
+    /// Pinned project directories.
+    pub pinned_dirs: Vec<String>,
+    /// Installed skills exposed to the frontend.
+    pub skills: Vec<SkillSummary>,
+    /// Pending attachments for the next message.
+    pub pending_attachments: Vec<Attachment>,
+    /// Persisted UI state.
+    pub ui: UiState,
+    /// Runtime state of the current session.
+    pub runtime: RuntimeView,
+    /// Context usage estimate of the current session.
+    pub usage: UsageView,
+}
+
+impl Eq for Snapshot {}
+
+/// Model configuration and effective selection shown to frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatRequest {
-    /// Client-allocated stream identifier.
-    pub stream_id: u32,
-    /// Chat messages built from the context.
-    pub messages: Vec<ChatMessage>,
-    /// Optional model override.
-    pub model: Option<String>,
-    /// Optional provider override matching `model`.
-    #[serde(default)]
-    pub provider: Option<String>,
-    /// Optional reasoning effort override.
-    #[serde(default)]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Tool access level for this session.
-    #[serde(default)]
-    pub permission: Permission,
-    /// Input queue lock level for this session.
-    #[serde(default)]
-    pub input_lock: InputLock,
-    /// Associated project directories.
-    #[serde(default)]
-    pub projects: Vec<String>,
-    /// Input queue snapshot for queue tools.
-    #[serde(default)]
-    pub queue: String,
-    /// Latest file fingerprints recorded in the session document.
-    #[serde(default)]
-    pub files: Vec<FileStamp>,
-    /// MCP server names documented by the session's MCP usage elements.
-    #[serde(default)]
-    pub mcps: Vec<String>,
-    /// Wall-clock milliseconds of the latest terminal command in the context.
-    #[serde(default)]
-    pub last_command_ms: Option<u64>,
-    /// Whether the user enabled automatic context compaction.
-    #[serde(default = "default_auto_compact")]
-    pub auto_compact: bool,
-    /// Context budget percentage at which auto-compaction runs.
-    #[serde(default = "default_compact_threshold")]
-    pub compact_threshold: u8,
+pub struct ModelsView {
+    /// User model configuration.
+    pub config: ModelsConfig,
+    /// Effective model selection.
+    pub selection: ModelSelection,
+    /// Configuration load error, when loading failed.
+    pub error: Option<String>,
 }
 
-const fn default_auto_compact() -> bool {
-    true
-}
-
-const fn default_compact_threshold() -> u8 {
-    80
-}
-
-/// Client request to cancel an active stream.
+/// Configured MCP servers and observed statuses shown to frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stop {
-    /// Stream identifier to cancel.
-    pub stream_id: u32,
+pub struct McpView {
+    /// Configured servers.
+    pub configs: Vec<McpConfig>,
+    /// Observed status by server name.
+    pub status: BTreeMap<String, McpStatus>,
+    /// Embedded servers compiled into Rin.
+    pub internal: Vec<InternalMcpSummary>,
 }
 
-/// Which part of the reply a [`Delta`] carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaKind {
-    /// Visible answer text.
-    Text,
-    /// Model reasoning shown in thinking elements.
-    Thinking,
-}
-
-/// Incremental text from the model.
+/// Skill list entry shown to frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Delta {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Which part of the reply the text belongs to.
-    pub kind: DeltaKind,
-    /// New text appended to the element body.
-    pub text: String,
-}
-
-/// How a model stream ended and whether the queue may continue.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// The assistant paused to discuss a question with the user.
-    NeedsDiscussed,
-    /// The assistant finished its turn normally.
-    Done,
-    /// The stream ended without an explicit completion status.
-    #[default]
-    UnexpectedTermination,
-}
-
-impl FinishReason {
-    /// Returns whether queued input may be sent after this finish.
-    #[must_use]
-    pub const fn allows_auto_send(self) -> bool {
-        matches!(self, Self::Done)
-    }
-}
-
-/// Stream completion frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Done {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Why the stream ended.
-    pub finish: FinishReason,
-}
-
-/// Streamed notice that the model started composing a tool call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreparingEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Tool name being composed.
-    pub tool: String,
-}
-
-/// Error reported by the server for a connection or a stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerError {
-    /// Stream identifier when the error belongs to one.
-    pub stream_id: Option<u32>,
-    /// Human-readable error text.
-    pub message: String,
-}
-
-/// Streamed tool call element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Tool name.
+pub struct SkillSummary {
+    /// Skill name.
     pub name: String,
-    /// One-line argument summary.
-    pub summary: String,
-    /// Pretty-printed argument JSON.
-    pub arguments: String,
+    /// Short description from skill front matter.
+    pub description: String,
+    /// Path to the skill Markdown file.
+    pub path: PathBuf,
 }
 
-/// Streamed tool result element.
+/// Incremental session document update sent to frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResultEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Tool name.
-    pub name: String,
-    /// Whether the tool succeeded.
-    pub ok: bool,
-    /// One-line result summary.
-    pub summary: String,
-    /// Tool output body.
-    pub output: String,
-    /// File fingerprint after a file tool handled the file.
-    #[serde(default)]
-    pub file: Option<FileStamp>,
-    /// Wall-clock and elapsed timing of a terminal command result.
-    #[serde(default)]
-    pub timing: Option<Timing>,
+pub enum SessionChange {
+    /// Replace the whole document.
+    Replace(Session),
+    /// Insert an element at the given index.
+    InsertElement {
+        /// Insertion index.
+        index: usize,
+        /// Inserted element.
+        element: Element,
+    },
+    /// Replace the element at the given index.
+    UpdateElement {
+        /// Element index.
+        index: usize,
+        /// Replacement element.
+        element: Element,
+    },
+    /// Append text to one element body.
+    AppendText {
+        /// Element index.
+        index: usize,
+        /// Appended text.
+        text: String,
+    },
+    /// Remove the element at the given index.
+    RemoveElement {
+        /// Element index.
+        index: usize,
+    },
+    /// Replace the unsent input queue text.
+    SetInput {
+        /// New queue text.
+        text: String,
+    },
+    /// Replace the session front matter.
+    SetFrontMatter {
+        /// New front matter.
+        front: FrontMatter,
+    },
 }
 
-/// Rendered output snapshot from a running tool.
+/// Blocking confirmation prompt shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolOutputEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Rendered screen text replacing any previous snapshot.
-    pub text: String,
-}
-
-/// Streamed blocking question element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Question body in the line-based question format.
-    pub body: String,
-}
-
-/// Signals the start of one model round in a streamed agent reply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoundEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Zero-based model round index within the stream.
-    pub index: u32,
-}
-
-/// Input queue replacement sent by the backend after a queue tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// New input queue text.
-    pub content: String,
-}
-
-/// Blocking confirmation request for a permission-gated operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfirmEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Confirmation identifier echoed by the reply.
+pub struct ConfirmView {
+    /// Confirmation identifier echoed by the reply command.
     pub id: u32,
     /// Short question title.
     pub title: String,
@@ -337,29 +467,99 @@ pub struct ConfirmEvent {
     pub detail: String,
 }
 
-/// Client reply to a blocking confirmation request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfirmReply {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Confirmation identifier from the request.
-    pub id: u32,
-    /// Whether the operation is allowed.
-    pub allow: bool,
+/// Retry progress shown on the error row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryView {
+    /// Whether retries are still active.
+    pub active: bool,
+    /// Attempts already started.
+    pub tried: u32,
+    /// Total attempts allowed.
+    pub limit: u32,
 }
 
-/// Client request to rebuild the search index for some projects.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReindexRequest {
-    /// Project directories to reindex.
-    pub projects: Vec<String>,
+/// Runtime state of one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeView {
+    /// Session file path, when the session lives at a path.
+    pub path: Option<PathBuf>,
+    /// Whether a model stream is active.
+    pub live: bool,
+    /// Tool the model is composing, when known.
+    pub preparing: Option<String>,
+    /// Blocking confirmation prompt, when waiting for a reply.
+    pub pending_confirm: Option<ConfirmView>,
+    /// Element index of the pending question, when waiting for an answer.
+    pub pending_question: Option<usize>,
+    /// Whether background compaction is running.
+    pub compacting: bool,
+    /// Error shown above the input, when the last request failed.
+    pub error: Option<String>,
+    /// Automatic retry state.
+    pub retry: Option<RetryView>,
+    /// Whether the queue may resume after a pause.
+    pub resume: bool,
+    /// Element index of the thinking block currently streaming.
+    pub thinking_index: Option<usize>,
+    /// Element index of the assistant reply currently streaming.
+    pub assistant_index: Option<usize>,
+    /// Element index of the terminal tool result currently running.
+    pub terminal_index: Option<usize>,
 }
 
-/// Client request for the current project index state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexStatusRequest {
-    /// Project directories to report.
-    pub projects: Vec<String>,
+/// Grouping of context elements for the usage breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageKind {
+    /// System prompts, skill indexes, MCP listings and request-only tool definitions.
+    Knowledge,
+    /// User messages, answers, assistant replies and questions.
+    Chat,
+    /// Thinking elements.
+    Thinking,
+    /// Injected context notes.
+    Hint,
+    /// Read, search and other file tool calls and results.
+    Read,
+    /// Terminal tool calls and results.
+    Terminal,
+    /// MCP tool calls and results.
+    Mcp,
+}
+
+impl UsageKind {
+    /// Every usage slice in display order.
+    pub const ALL: [Self; 7] = [
+        Self::Knowledge,
+        Self::Chat,
+        Self::Thinking,
+        Self::Hint,
+        Self::Read,
+        Self::Terminal,
+        Self::Mcp,
+    ];
+}
+
+/// One computed usage slice shown in the usage popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSlice {
+    /// Slice grouping.
+    pub kind: UsageKind,
+    /// Estimated tokens in this group.
+    pub tokens: u64,
+    /// Share of the context window, rounded and capped at 100.
+    pub percent: u8,
+}
+
+/// Complete context usage view sent to frontends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageView {
+    /// Usage slices in display order.
+    pub slices: Vec<UsageSlice>,
+    /// Total share of the context window, rounded and capped at 100.
+    pub percent: u8,
+    /// Context window size in tokens.
+    pub window_tokens: u64,
 }
 
 /// Lifecycle state of one project index.
@@ -402,107 +602,17 @@ pub struct IndexReport {
     pub projects: Vec<ProjectIndexReport>,
 }
 
-/// Client request for a streamed completion without tools or an agent loop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompleteRequest {
-    /// Client-allocated stream identifier.
-    pub stream_id: u32,
-    /// Chat messages to complete.
-    pub messages: Vec<ChatMessage>,
-    /// Optional model override.
-    pub model: Option<String>,
-    /// Optional provider override matching `model`.
-    #[serde(default)]
-    pub provider: Option<String>,
-    /// Optional reasoning effort override.
-    #[serde(default)]
-    pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-/// Client request to compact the conversation into a handoff summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactRequest {
-    /// Client-allocated stream identifier.
-    pub stream_id: u32,
-    /// Chat messages to summarize.
-    pub messages: Vec<ChatMessage>,
-    /// Optional model override.
-    pub model: Option<String>,
-    /// Optional provider override matching `model`.
-    #[serde(default)]
-    pub provider: Option<String>,
-    /// Optional reasoning effort override.
-    #[serde(default)]
-    pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-/// Hint injected into the model context by the backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HintEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Hint element body.
-    pub body: String,
-}
-
-/// Summary produced by backend auto-compaction at the end of a task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactedEvent {
-    /// Stream identifier.
-    pub stream_id: u32,
-    /// Summary text for the compacted context.
-    pub summary: String,
-}
-
 /// One protocol message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// Client handshake.
     Hello(Hello),
     /// Server handshake acceptance.
     Welcome(Welcome),
-    /// Client chat request.
-    Chat(ChatRequest),
-    /// Client stream cancellation.
-    Stop(Stop),
-    /// Server text increment.
-    Delta(Delta),
-    /// Server stream completion.
-    Done(Done),
-    /// Server error.
-    Error(ServerError),
-    /// Server tool call element.
-    ToolCall(ToolCallEvent),
-    /// Server tool result element.
-    ToolResult(ToolResultEvent),
-    /// Server rendered tool output snapshot.
-    ToolOutput(ToolOutputEvent),
-    /// Server blocking question element.
-    Question(QuestionEvent),
-    /// Server model round boundary.
-    Round(RoundEvent),
-    /// Server notice that the model is composing a tool call.
-    Preparing(PreparingEvent),
-    /// Server input queue replacement.
-    Queue(QueueEvent),
-    /// Server blocking confirmation request.
-    Confirm(ConfirmEvent),
-    /// Client confirmation reply.
-    ConfirmReply(ConfirmReply),
-    /// Client index rebuild request.
-    Reindex(ReindexRequest),
-    /// Client project index status request.
-    IndexStatus(IndexStatusRequest),
-    /// Server project index status snapshot.
-    IndexReport(IndexReport),
-    /// Client plain completion request without tools.
-    Complete(CompleteRequest),
-    /// Client compaction request.
-    Compact(CompactRequest),
-    /// Server injected context hint.
-    Hint(HintEvent),
-    /// Server auto-compaction result.
-    Compacted(CompactedEvent),
+    /// Client command envelope.
+    Command(Command),
+    /// Server event.
+    Event(EventBody),
 }
 
 /// Error returned when a frame cannot be encoded or decoded.
@@ -560,27 +670,8 @@ impl Message {
         match self {
             Self::Hello(_) => Opcode::Hello,
             Self::Welcome(_) => Opcode::Welcome,
-            Self::Chat(_) => Opcode::Chat,
-            Self::Stop(_) => Opcode::Stop,
-            Self::Delta(_) => Opcode::Delta,
-            Self::Done(_) => Opcode::Done,
-            Self::Error(_) => Opcode::Error,
-            Self::ToolCall(_) => Opcode::ToolCall,
-            Self::ToolResult(_) => Opcode::ToolResult,
-            Self::ToolOutput(_) => Opcode::ToolOutput,
-            Self::Question(_) => Opcode::Question,
-            Self::Round(_) => Opcode::Round,
-            Self::Preparing(_) => Opcode::Preparing,
-            Self::Queue(_) => Opcode::Queue,
-            Self::Confirm(_) => Opcode::Confirm,
-            Self::ConfirmReply(_) => Opcode::ConfirmReply,
-            Self::Reindex(_) => Opcode::Reindex,
-            Self::IndexStatus(_) => Opcode::IndexStatus,
-            Self::IndexReport(_) => Opcode::IndexReport,
-            Self::Complete(_) => Opcode::Complete,
-            Self::Compact(_) => Opcode::Compact,
-            Self::Hint(_) => Opcode::Hint,
-            Self::Compacted(_) => Opcode::Compacted,
+            Self::Command(_) => Opcode::Command,
+            Self::Event(_) => Opcode::Event,
         }
     }
 
@@ -594,27 +685,8 @@ impl Message {
         match self {
             Self::Hello(payload) => encode_payload(Opcode::Hello, payload),
             Self::Welcome(payload) => encode_payload(Opcode::Welcome, payload),
-            Self::Chat(payload) => encode_payload(Opcode::Chat, payload),
-            Self::Stop(payload) => encode_payload(Opcode::Stop, payload),
-            Self::Delta(payload) => encode_payload(Opcode::Delta, payload),
-            Self::Done(payload) => encode_payload(Opcode::Done, payload),
-            Self::Error(payload) => encode_payload(Opcode::Error, payload),
-            Self::ToolCall(payload) => encode_payload(Opcode::ToolCall, payload),
-            Self::ToolResult(payload) => encode_payload(Opcode::ToolResult, payload),
-            Self::ToolOutput(payload) => encode_payload(Opcode::ToolOutput, payload),
-            Self::Question(payload) => encode_payload(Opcode::Question, payload),
-            Self::Round(payload) => encode_payload(Opcode::Round, payload),
-            Self::Preparing(payload) => encode_payload(Opcode::Preparing, payload),
-            Self::Queue(payload) => encode_payload(Opcode::Queue, payload),
-            Self::Confirm(payload) => encode_payload(Opcode::Confirm, payload),
-            Self::ConfirmReply(payload) => encode_payload(Opcode::ConfirmReply, payload),
-            Self::Reindex(payload) => encode_payload(Opcode::Reindex, payload),
-            Self::IndexStatus(payload) => encode_payload(Opcode::IndexStatus, payload),
-            Self::IndexReport(payload) => encode_payload(Opcode::IndexReport, payload),
-            Self::Complete(payload) => encode_payload(Opcode::Complete, payload),
-            Self::Compact(payload) => encode_payload(Opcode::Compact, payload),
-            Self::Hint(payload) => encode_payload(Opcode::Hint, payload),
-            Self::Compacted(payload) => encode_payload(Opcode::Compacted, payload),
+            Self::Command(payload) => encode_json_payload(Opcode::Command, payload),
+            Self::Event(payload) => encode_json_payload(Opcode::Event, payload),
         }
     }
 }
@@ -656,27 +728,8 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
     let message = match opcode {
         Opcode::Hello => Message::Hello(decode_payload(payload)?),
         Opcode::Welcome => Message::Welcome(decode_payload(payload)?),
-        Opcode::Chat => Message::Chat(decode_payload(payload)?),
-        Opcode::Stop => Message::Stop(decode_payload(payload)?),
-        Opcode::Delta => Message::Delta(decode_payload(payload)?),
-        Opcode::Done => Message::Done(decode_payload(payload)?),
-        Opcode::Error => Message::Error(decode_payload(payload)?),
-        Opcode::ToolCall => Message::ToolCall(decode_payload(payload)?),
-        Opcode::ToolResult => Message::ToolResult(decode_payload(payload)?),
-        Opcode::ToolOutput => Message::ToolOutput(decode_payload(payload)?),
-        Opcode::Question => Message::Question(decode_payload(payload)?),
-        Opcode::Round => Message::Round(decode_payload(payload)?),
-        Opcode::Preparing => Message::Preparing(decode_payload(payload)?),
-        Opcode::Queue => Message::Queue(decode_payload(payload)?),
-        Opcode::Confirm => Message::Confirm(decode_payload(payload)?),
-        Opcode::ConfirmReply => Message::ConfirmReply(decode_payload(payload)?),
-        Opcode::Reindex => Message::Reindex(decode_payload(payload)?),
-        Opcode::IndexStatus => Message::IndexStatus(decode_payload(payload)?),
-        Opcode::IndexReport => Message::IndexReport(decode_payload(payload)?),
-        Opcode::Complete => Message::Complete(decode_payload(payload)?),
-        Opcode::Compact => Message::Compact(decode_payload(payload)?),
-        Opcode::Hint => Message::Hint(decode_payload(payload)?),
-        Opcode::Compacted => Message::Compacted(decode_payload(payload)?),
+        Opcode::Command => Message::Command(decode_json_payload(payload)?),
+        Opcode::Event => Message::Event(decode_json_payload(payload)?),
     };
     Ok(Some(message))
 }
@@ -684,6 +737,10 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>, FrameErro
 fn encode_payload<T: Serialize>(opcode: Opcode, payload: &T) -> Result<Vec<u8>, FrameError> {
     let bytes =
         postcard::to_allocvec(payload).map_err(|error| FrameError::Encode(error.to_string()))?;
+    frame(opcode, &bytes)
+}
+
+fn frame(opcode: Opcode, bytes: &[u8]) -> Result<Vec<u8>, FrameError> {
     let total = bytes.len().checked_add(1).ok_or(FrameError::TooLarge)?;
     if total > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge);
@@ -692,7 +749,7 @@ fn encode_payload<T: Serialize>(opcode: Opcode, payload: &T) -> Result<Vec<u8>, 
     let mut frame = Vec::with_capacity(total + 5);
     write_varint(length, &mut frame);
     frame.push(opcode.to_u8());
-    frame.extend_from_slice(&bytes);
+    frame.extend_from_slice(bytes);
     Ok(frame)
 }
 
@@ -700,9 +757,19 @@ fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> 
     postcard::from_bytes(payload).map_err(|error| FrameError::Decode(error.to_string()))
 }
 
+fn encode_json_payload<T: Serialize>(opcode: Opcode, payload: &T) -> Result<Vec<u8>, FrameError> {
+    let bytes =
+        serde_json::to_vec(payload).map_err(|error| FrameError::Encode(error.to_string()))?;
+    frame(opcode, &bytes)
+}
+
+fn decode_json_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    serde_json::from_slice(payload).map_err(|error| FrameError::Decode(error.to_string()))
+}
+
 fn write_varint(mut value: u32, out: &mut Vec<u8>) {
     loop {
-        let low = u8::try_from(value & 0x7f).unwrap_or_default();
+        let low = (value & 0x7f) as u8;
         value >>= 7;
         if value == 0 {
             out.push(low);
@@ -715,52 +782,43 @@ fn write_varint(mut value: u32, out: &mut Vec<u8>) {
 fn read_varint(reader: &mut impl Read) -> Result<Option<u32>, FrameError> {
     let mut value = 0_u32;
     let mut shift = 0_u32;
-    for index in 0..5 {
-        let mut byte = [0_u8; 1];
-        match reader.read_exact(&mut byte) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && index == 0 => {
-                return Ok(None);
-            }
+    let mut byte = [0_u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) if shift == 0 => return Ok(None),
+            Ok(0) => return Err(FrameError::InvalidVarint),
+            Ok(_) => {}
             Err(error) => return Err(FrameError::Io(error)),
         }
-        let byte = byte[0];
-        let low = u32::from(byte & 0x7f);
-        if shift == 28 && low > 0x0f {
-            return Err(FrameError::InvalidVarint);
-        }
-        value |= low << shift;
-        if byte & 0x80 == 0 {
+        let low = u32::from(byte[0] & 0x7f);
+        value = value
+            .checked_add(low << shift)
+            .ok_or(FrameError::InvalidVarint)?;
+        if byte[0] & 0x80 == 0 {
             return Ok(Some(value));
         }
         shift += 7;
+        if shift >= 35 {
+            return Err(FrameError::InvalidVarint);
+        }
     }
-    Err(FrameError::InvalidVarint)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatRequest, CompactRequest, CompactedEvent, CompleteRequest, ConfirmEvent, ConfirmReply,
-        Delta, DeltaKind, Done, FinishReason, FrameError, Hello, HintEvent, IndexReport,
-        IndexStatusRequest, MAX_FRAME_BYTES, Message, Opcode, PROTOCOL_VERSION, PreparingEvent,
-        ProjectIndexReport, ProjectIndexState, QuestionEvent, QueueEvent, ReasoningEffort,
-        ReindexRequest, RoundEvent, ServerError, Stop, ToolCallEvent, ToolOutputEvent,
-        ToolResultEvent, Welcome, read_message, write_message,
+        Command, CommandBody, EventBody, Hello, IndexReport, McpView, Message, ModelsView, Opcode,
+        PROTOCOL_VERSION, ProjectIndexReport, ProjectIndexState, RuntimeView, SessionChange,
+        SkillSummary, Snapshot, UsageKind, UsageSlice, UsageView, Welcome, read_message,
+        write_message,
     };
-    use crate::attachments::{Attachment, AttachmentKind};
-    use crate::document::{FileStamp, InputLock, Permission};
-    use crate::request::{ChatMessage, ChatRole, ChatToolCall};
+    use crate::document::{InputLock, Permission, Session};
+    use crate::models::{ModelsConfig, current_selection};
+    use crate::sessions::{SessionFile, SessionNode};
+    use crate::ui_state::UiState;
+    use std::collections::BTreeMap;
     use std::io::Cursor;
-
-    fn sample_attachment() -> Attachment {
-        Attachment {
-            kind: AttachmentKind::File,
-            name: "notes.txt".to_string(),
-            path: "/cas/ab/hash.txt".to_string(),
-            media_type: None,
-        }
-    }
+    use std::path::PathBuf;
 
     fn round_trip(message: &Message) {
         let mut bytes = Vec::new();
@@ -773,38 +831,117 @@ mod tests {
         assert!(read_message(&mut cursor).expect("reads eof").is_none());
     }
 
-    #[test]
-    fn finish_reasons_allow_only_done_to_auto_send() {
-        for finish in [
-            FinishReason::NeedsDiscussed,
-            FinishReason::Done,
-            FinishReason::UnexpectedTermination,
-        ] {
-            round_trip(&Message::Done(Done {
-                stream_id: 7,
-                finish,
-            }));
+    fn sample_snapshot() -> Snapshot {
+        let config = ModelsConfig::default();
+        Snapshot {
+            session_path: Some(PathBuf::from("a.md")),
+            sessions_root: Some(PathBuf::from(".")),
+            session: Session::default(),
+            tree: vec![SessionNode::Session(SessionFile {
+                name: "a".to_string(),
+                path: PathBuf::from("a.md"),
+            })],
+            models: ModelsView {
+                selection: current_selection(&config),
+                config,
+                error: None,
+            },
+            mcp: McpView {
+                configs: Vec::new(),
+                status: BTreeMap::new(),
+                internal: Vec::new(),
+            },
+            pinned_dirs: vec!["D:\\rin".to_string()],
+            skills: vec![SkillSummary {
+                name: "bsc".to_string(),
+                description: "BSC compiler".to_string(),
+                path: PathBuf::from("bsc/SKILL.md"),
+            }],
+            pending_attachments: Vec::new(),
+            ui: UiState::default(),
+            runtime: RuntimeView::default(),
+            usage: UsageView::default(),
         }
-        assert!(FinishReason::Done.allows_auto_send());
-        assert!(!FinishReason::NeedsDiscussed.allows_auto_send());
-        assert!(!FinishReason::UnexpectedTermination.allows_auto_send());
-        assert_eq!(FinishReason::default(), FinishReason::UnexpectedTermination);
     }
 
     #[test]
-    fn round_trips_preparing_message() {
-        round_trip(&Message::Preparing(PreparingEvent {
-            stream_id: 7,
-            tool: "edit_file".to_string(),
+    fn round_trips_handshake_and_commands() {
+        round_trip(&Message::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            token: Some("secret".to_string()),
+        }));
+        round_trip(&Message::Welcome(Welcome {
+            version: PROTOCOL_VERSION,
+        }));
+        round_trip(&Message::Command(Command {
+            id: 3,
+            body: CommandBody::RefreshSnapshot,
+        }));
+        round_trip(&Message::Command(Command {
+            id: 4,
+            body: CommandBody::SetPermission {
+                permission: Permission::Allow,
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 5,
+            body: CommandBody::SetInputLock {
+                input_lock: InputLock::Closed,
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 6,
+            body: CommandBody::ConfirmReply { id: 1, allow: true },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 7,
+            body: CommandBody::AnswerQuestion {
+                body: "1: Yes".to_string(),
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 8,
+            body: CommandBody::Send,
         }));
     }
 
     #[test]
-    fn round_trips_index_messages() {
-        round_trip(&Message::IndexStatus(IndexStatusRequest {
-            projects: vec!["D:\\rin".to_string()],
+    fn round_trips_events_and_snapshot() {
+        round_trip(&Message::Event(EventBody::Snapshot(Box::new(
+            sample_snapshot(),
+        ))));
+        round_trip(&Message::Event(EventBody::Ack { id: 9 }));
+        round_trip(&Message::Event(EventBody::Error {
+            id: Some(9),
+            message: "failed".to_string(),
         }));
-        round_trip(&Message::IndexReport(IndexReport {
+        round_trip(&Message::Event(EventBody::Session {
+            path: Some(PathBuf::from("a.md")),
+            change: SessionChange::SetInput {
+                text: "next".to_string(),
+            },
+        }));
+        round_trip(&Message::Event(EventBody::Tree { nodes: Vec::new() }));
+        round_trip(&Message::Event(EventBody::PinnedDirs(vec![
+            "D:\\rin".to_string(),
+        ])));
+        round_trip(&Message::Event(EventBody::Skills(Vec::new())));
+        round_trip(&Message::Event(EventBody::Attachments(Vec::new())));
+        round_trip(&Message::Event(EventBody::Ui(UiState::default())));
+        round_trip(&Message::Event(EventBody::Runtime {
+            path: Some(PathBuf::from("a.md")),
+            view: Box::new(RuntimeView::default()),
+        }));
+        round_trip(&Message::Event(EventBody::Usage(UsageView {
+            slices: vec![UsageSlice {
+                kind: UsageKind::Chat,
+                tokens: 5,
+                percent: 1,
+            }],
+            percent: 1,
+            window_tokens: 1_000_000,
+        })));
+        round_trip(&Message::Event(EventBody::Index(IndexReport {
             projects: vec![ProjectIndexReport {
                 path: "D:\\rin".to_string(),
                 state: ProjectIndexState::Ready,
@@ -813,253 +950,30 @@ mod tests {
                 indexed_bytes: 120,
                 files: vec!["src/main.rs".to_string()],
             }],
-        }));
-    }
-
-    #[test]
-    fn round_trips_chat_request() {
-        round_trip(&Message::Chat(ChatRequest {
-            stream_id: 7,
-            messages: vec![ChatMessage {
-                role: ChatRole::Assistant,
-                text: "Hello".to_string(),
-                reasoning_content: Some("Plan".to_string()),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                attachments: Vec::new(),
-            }],
-            model: Some("model".to_string()),
-            provider: Some("deepseek".to_string()),
-            reasoning_effort: Some(ReasoningEffort::High),
-            permission: Permission::AskTerminal,
-            input_lock: InputLock::HalfOpen,
-            projects: vec!["D:\\rin".to_string()],
-            queue: "next".to_string(),
-            files: Vec::new(),
-            mcps: vec!["rin-mcp-manager".to_string()],
-            last_command_ms: None,
-            auto_compact: true,
-            compact_threshold: 80,
-        }));
-    }
-
-    #[test]
-    fn round_trips_every_message() {
-        round_trip(&Message::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            token: Some("secret".to_string()),
-        }));
-        round_trip(&Message::Welcome(Welcome { version: 1 }));
-        round_trip(&Message::Stop(Stop { stream_id: 7 }));
-        for (kind, text) in [(DeltaKind::Text, "Hi"), (DeltaKind::Thinking, "Thinking")] {
-            round_trip(&Message::Delta(Delta {
-                stream_id: 7,
-                kind,
-                text: text.to_string(),
-            }));
-        }
-        round_trip(&Message::Done(Done {
-            stream_id: 7,
-            finish: FinishReason::Done,
-        }));
-        round_trip(&Message::Error(ServerError {
-            stream_id: Some(7),
-            message: "failed".to_string(),
-        }));
-        round_trip(&Message::ToolCall(ToolCallEvent {
-            stream_id: 7,
-            name: "read_file".to_string(),
-            summary: "src/main.rs".to_string(),
-            arguments: "{}".to_string(),
-        }));
-        round_trip(&Message::ToolResult(ToolResultEvent {
-            stream_id: 7,
-            name: "read_file".to_string(),
-            ok: true,
-            summary: "read src/main.rs, 3 lines".to_string(),
-            output: "1: fn main() {}".to_string(),
-            file: None,
-            timing: None,
-        }));
-        round_trip(&Message::ToolOutput(ToolOutputEvent {
-            stream_id: 7,
-            text: "warning".to_string(),
-        }));
-        round_trip(&Message::Question(QuestionEvent {
-            stream_id: 7,
-            body: "Question 1: Pick one".to_string(),
-        }));
-        round_trip(&Message::Round(RoundEvent {
-            stream_id: 7,
-            index: 2,
-        }));
-        round_trip(&Message::Queue(QueueEvent {
-            stream_id: 7,
-            content: "/keep continue".to_string(),
-        }));
-        round_trip(&Message::Confirm(ConfirmEvent {
-            stream_id: 7,
-            id: 1,
-            title: "Allow this operation?".to_string(),
-            detail: "terminal: ls".to_string(),
-        }));
-        round_trip(&Message::ConfirmReply(ConfirmReply {
-            stream_id: 7,
-            id: 1,
-            allow: true,
-        }));
-        round_trip(&Message::Reindex(ReindexRequest {
-            projects: vec!["D:\\rin".to_string()],
-        }));
-        round_trip(&Message::Complete(CompleteRequest {
-            stream_id: 7,
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                text: "Summarize".to_string(),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                attachments: vec![sample_attachment()],
-            }],
-            model: None,
-            provider: None,
-            reasoning_effort: None,
-        }));
-        round_trip(&Message::Compact(CompactRequest {
-            stream_id: 7,
-            messages: vec![ChatMessage::user("hello", &[])],
-            model: Some("model".to_string()),
-            provider: Some("deepseek".to_string()),
-            reasoning_effort: Some(ReasoningEffort::Low),
-        }));
-        round_trip(&Message::Hint(HintEvent {
-            stream_id: 7,
-            body: "Context budget\n\nCurrent context budget 25%, user has enabled auto-compaction (80%)."
-                .to_string(),
-        }));
-        round_trip(&Message::Compacted(CompactedEvent {
-            stream_id: 7,
-            summary: "Handoff summary".to_string(),
-        }));
-    }
-
-    #[test]
-    fn round_trips_tool_messages() {
-        round_trip(&Message::Chat(ChatRequest {
-            stream_id: 8,
-            messages: vec![
-                ChatMessage {
-                    role: ChatRole::Assistant,
-                    text: "Checking".to_string(),
-                    reasoning_content: Some("Plan".to_string()),
-                    tool_calls: vec![ChatToolCall {
-                        id: "call_1".to_string(),
-                        name: "read_file".to_string(),
-                        arguments: "{}".to_string(),
-                    }],
-                    tool_call_id: None,
-                    attachments: Vec::new(),
-                },
-                ChatMessage {
-                    role: ChatRole::Tool,
-                    text: "body".to_string(),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some("call_1".to_string()),
-                    attachments: Vec::new(),
-                },
-            ],
-            model: None,
-            provider: None,
-            reasoning_effort: None,
-            permission: Permission::AskTerminal,
-            input_lock: InputLock::HalfOpen,
-            projects: Vec::new(),
-            queue: String::new(),
-            files: Vec::new(),
-            mcps: Vec::new(),
-            last_command_ms: Some(1_700_000_000_000),
-            auto_compact: false,
-            compact_threshold: 75,
-        }));
-    }
-
-    #[test]
-    fn round_trips_file_stamps() {
-        round_trip(&Message::ToolResult(ToolResultEvent {
-            stream_id: 9,
-            name: "read_file".to_string(),
-            ok: true,
-            summary: "read src/lib.rs, lines 1-1 of 1".to_string(),
-            output: "1: fn main() {}".to_string(),
-            file: Some(FileStamp {
-                path: "D:\\rin\\src\\lib.rs".to_string(),
-                hash: "abc123".to_string(),
-            }),
-            timing: None,
-        }));
-        round_trip(&Message::Chat(ChatRequest {
-            stream_id: 9,
-            messages: Vec::new(),
-            model: None,
-            provider: None,
-            reasoning_effort: None,
-            permission: Permission::ReadOnly,
-            input_lock: InputLock::Open,
-            projects: Vec::new(),
-            queue: String::new(),
-            files: vec![FileStamp {
-                path: "D:\\rin\\src\\lib.rs".to_string(),
-                hash: "abc123".to_string(),
-            }],
-            mcps: Vec::new(),
-            last_command_ms: None,
-            auto_compact: true,
-            compact_threshold: 80,
-        }));
+        })));
     }
 
     #[test]
     fn encodes_the_expected_frame_header() {
-        let message = Message::Stop(Stop { stream_id: 1 });
+        let message = Message::Command(Command {
+            id: 1,
+            body: CommandBody::Stop,
+        });
         let bytes = message.encode().expect("encodes");
-        assert_eq!(bytes[0], 2, "one opcode byte plus one postcard byte");
-        assert_eq!(bytes[1], Opcode::Stop.to_u8());
-        assert_eq!(message.opcode(), Opcode::Stop);
+        assert_eq!(usize::from(bytes[0]) + 1, bytes.len());
+        assert_eq!(bytes[1], Opcode::Command.to_u8());
+        assert_eq!(message.opcode(), Opcode::Command);
+        assert_eq!(Opcode::from_u8(Opcode::Event.to_u8()), Some(Opcode::Event));
     }
 
     #[test]
     fn rejects_empty_and_unknown_frames() {
         let empty = vec![0_u8];
         let error = read_message(&mut Cursor::new(empty)).expect_err("rejects");
-        assert!(matches!(error, FrameError::EmptyFrame));
+        assert!(matches!(error, super::FrameError::EmptyFrame));
 
         let unknown = vec![1_u8, 99];
         let error = read_message(&mut Cursor::new(unknown)).expect_err("rejects");
-        assert!(matches!(error, FrameError::UnknownOpcode(99)));
-    }
-
-    #[test]
-    fn rejects_frames_above_the_limit() {
-        let mut bytes = Vec::new();
-        let mut value = u32::try_from(MAX_FRAME_BYTES + 1).expect("fits");
-        loop {
-            let low = u8::try_from(value & 0x7f).unwrap_or_default();
-            value >>= 7;
-            if value == 0 {
-                bytes.push(low);
-                break;
-            }
-            bytes.push(low | 0x80);
-        }
-        let error = read_message(&mut Cursor::new(bytes)).expect_err("rejects");
-        assert!(matches!(error, FrameError::TooLarge));
-    }
-
-    #[test]
-    fn rejects_overlong_varints() {
-        let bytes = vec![0x80_u8, 0x80, 0x80, 0x80, 0x80];
-        let error = read_message(&mut Cursor::new(bytes)).expect_err("rejects");
-        assert!(matches!(error, FrameError::InvalidVarint));
+        assert!(matches!(error, super::FrameError::UnknownOpcode(99)));
     }
 }

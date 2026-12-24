@@ -2,7 +2,10 @@
 
 use crate::ansi::strip_ansi;
 use crate::attachments::Attachment;
-use crate::document::{Element, ElementKind, Session, truncate_tool_result};
+use crate::document::{
+    Element, ElementKind, FileStamp, InputLock, Permission, Session, truncate_tool_result,
+};
+use crate::models::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -668,4 +671,100 @@ mod tests {
             ]
         );
     }
+}
+
+/// Which part of a reply an increment carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    /// Visible answer text.
+    Text,
+    /// Model reasoning shown in thinking elements.
+    Thinking,
+}
+
+/// Client request for a streamed chat completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// Client-allocated stream identifier.
+    pub stream_id: u32,
+    /// Chat messages built from the context.
+    pub messages: Vec<ChatMessage>,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Tool access level for this session.
+    #[serde(default)]
+    pub permission: Permission,
+    /// Input queue lock level for this session.
+    #[serde(default)]
+    pub input_lock: InputLock,
+    /// Associated project directories.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Input queue snapshot for queue tools.
+    #[serde(default)]
+    pub queue: String,
+    /// Latest file fingerprints recorded in the session document.
+    #[serde(default)]
+    pub files: Vec<FileStamp>,
+    /// MCP server names documented by the session's MCP usage elements.
+    #[serde(default)]
+    pub mcps: Vec<String>,
+    /// Wall-clock milliseconds of the latest terminal command in the context.
+    #[serde(default)]
+    pub last_command_ms: Option<u64>,
+    /// Whether the user enabled automatic context compaction.
+    #[serde(default = "default_auto_compact")]
+    pub auto_compact: bool,
+    /// Context budget percentage at which auto-compaction runs.
+    #[serde(default = "default_compact_threshold")]
+    pub compact_threshold: u8,
+}
+
+const fn default_auto_compact() -> bool {
+    true
+}
+
+const fn default_compact_threshold() -> u8 {
+    80
+}
+
+/// Client request for a streamed completion without tools or an agent loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteRequest {
+    /// Client-allocated stream identifier.
+    pub stream_id: u32,
+    /// Chat messages to complete.
+    pub messages: Vec<ChatMessage>,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Client request to compact the conversation into a handoff summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRequest {
+    /// Client-allocated stream identifier.
+    pub stream_id: u32,
+    /// Chat messages to summarize.
+    pub messages: Vec<ChatMessage>,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional provider override matching `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }

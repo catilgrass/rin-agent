@@ -23,13 +23,14 @@ use rin_core::{UiState, WindowStyle};
 
 /// Opens the GUI window against the backend at `host:port` and runs until it closes.
 pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
-    let ui_state = match rin_core::load_ui_state() {
-        Ok(state) => state.normalized(),
+    let snapshot = match client::fetch_snapshot(host, port) {
+        Ok(snapshot) => snapshot,
         Err(error) => {
-            eprintln!("rin: cannot load UI state: {error}");
-            rin_core::UiState::default()
+            eprintln!("rin: cannot load initial state: {error}");
+            client::empty_snapshot()
         }
     };
+    let ui_state = snapshot.ui.normalized();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         let system_dark = theme::appearance_is_dark(cx.window_appearance());
@@ -62,8 +63,10 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
             move |window, cx| {
                 #[cfg(target_os = "macos")]
                 window.set_native_titlebar_visibility(false);
-                let view =
-                    cx.new(|cx| app::RinView::new(window, host, port, &ui_state, window_style, cx));
+                let snapshot = snapshot.clone();
+                let view = cx.new(|cx| {
+                    app::RinView::new(window, host, port, &snapshot, &ui_state, window_style, cx)
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

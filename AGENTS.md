@@ -6,8 +6,8 @@ Act as a professional Rin developer.
 - `crates/rin`: the binary entry; parses the command line and starts the backend and the selected frontend.
 - `crates/rin-frontend-gui`: GPUI frontend and the primary interface.
 - `crates/rin-frontend-tui`: TUI frontend.
-- `crates/rin-backend`: backend service. Frontend and backend communicate over loopback TCP with compact binary framing.
-- `crates/rin-core`: shared session document, queue rules, request building and wire protocol.
+- `crates/rin-backend`: backend service and owner of session, model, MCP, pinned-directory, attachment and UI-state storage. Frontend and backend communicate over loopback TCP with compact binary framing.
+- `crates/rin-core`: shared session document, queue rules, request and tool rules, model catalog and wire protocol. Holds no session, model, MCP, directory, attachment or UI-state file access.
 - No workspace concept: a session is a Markdown context tree; projects are associated directories inside a session.
 
 ## Language

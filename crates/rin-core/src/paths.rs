@@ -2,6 +2,38 @@
 
 use std::path::{Path, PathBuf};
 
+/// Resolved directories for one Rin home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryLayout {
+    /// User home directory.
+    pub home: PathBuf,
+    /// Rin configuration directory.
+    pub config: PathBuf,
+    /// Session library directory.
+    pub sessions: PathBuf,
+    /// Attachment content-addressed storage directory.
+    pub cas: PathBuf,
+}
+
+impl DirectoryLayout {
+    /// Computes all Rin directories below `home` for the current platform.
+    #[must_use]
+    pub fn from_home(home: PathBuf) -> Self {
+        Self {
+            config: config_root(&home),
+            sessions: sessions_root(&home),
+            cas: cas_root(&home),
+            home,
+        }
+    }
+
+    /// Computes all Rin directories from the environment.
+    #[must_use]
+    pub fn from_environment() -> Option<Self> {
+        home_dir().map(Self::from_home)
+    }
+}
+
 /// Returns the user's home directory from the environment.
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
@@ -15,7 +47,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Uses `<home>/.rin` on Windows and `<home>/.config/rin` elsewhere.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
-    home_dir().as_deref().map(config_root)
+    DirectoryLayout::from_environment().map(|layout| layout.config)
 }
 
 /// Returns the directory holding session folders and Markdown session files.
@@ -24,7 +56,7 @@ pub fn config_dir() -> Option<PathBuf> {
 /// `<home>/.local/share/rin/sessions` elsewhere.
 #[must_use]
 pub fn sessions_dir() -> Option<PathBuf> {
-    home_dir().as_deref().map(sessions_root)
+    DirectoryLayout::from_environment().map(|layout| layout.sessions)
 }
 
 /// Returns the directory holding content-addressed copies of small attachments.
@@ -33,7 +65,7 @@ pub fn sessions_dir() -> Option<PathBuf> {
 /// elsewhere.
 #[must_use]
 pub fn cas_dir() -> Option<PathBuf> {
-    home_dir().as_deref().map(cas_root)
+    DirectoryLayout::from_environment().map(|layout| layout.cas)
 }
 
 #[cfg(windows)]

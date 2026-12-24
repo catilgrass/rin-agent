@@ -2,8 +2,8 @@
 
 ## Introduction
 
-Shared domain model and wire types for Rin: the Markdown session document, the on-disk session tree with rename, delete and empty-folder pruning, pinned directories, input queue rules, opening context loading from a built-in prompt, `AGENTS.md` and skill indexes, configured and embedded MCP servers, MCP usage listing and calls, server status probing and stopping, request building, config paths, handshake token storage and the loopback protocol.
+Shared domain and wire types for Rin: the Markdown session document format, session tree and attachment types, queue rules, request building, built-in model catalog, model and MCP configuration validation, tool and MCP binding rules, UI state defaults, directory layout, handshake token access and the loopback protocol.
 
 ## Boundary
 
-Does not open windows, run a server, or call model providers. `rin-frontend-gui` and `rin-frontend-tui` own the interfaces and `rin-backend` owns the service and provider calls.
+Does not open windows, run a server, call model providers or read and write session, model, MCP, pinned-directory, attachment or UI-state files. `rin-backend` owns that storage and service behavior. `rin-frontend-gui` and `rin-frontend-tui` own the interfaces. Only the handshake token file is shared so local frontends can authenticate to the backend.

@@ -241,7 +241,7 @@ impl RinView {
         self.runtime.index_poll_epoch = epoch;
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(Some((host, port, projects))) = this.update(cx, |view, _cx| {
+                let Ok(Some(interval)) = this.update(cx, |view, cx| {
                     if view.runtime.index_poll_epoch != epoch {
                         return None;
                     }
@@ -249,57 +249,27 @@ impl RinView {
                         view.runtime.index_poll_active = false;
                         return None;
                     }
-                    Some((view.host, view.port, view.session.front.projects.clone()))
+                    let projects = view.session.front.projects.clone();
+                    if projects.is_empty() {
+                        return Some(INDEX_POLL_IDLE);
+                    }
+                    let building = view.index_report.as_ref().is_some_and(|report| {
+                        report
+                            .projects
+                            .iter()
+                            .any(|project| project.state == ProjectIndexState::Building)
+                    });
+                    let interval = if building || view.runtime.index_poll_burst > 0 {
+                        view.runtime.index_poll_burst =
+                            view.runtime.index_poll_burst.saturating_sub(1);
+                        INDEX_POLL_BUILDING
+                    } else {
+                        INDEX_POLL_IDLE
+                    };
+                    view.send_command(CommandBody::RequestIndexStatus { projects }, cx);
+                    Some(interval)
                 }) else {
                     break;
-                };
-                let interval = if projects.is_empty() {
-                    INDEX_POLL_IDLE
-                } else {
-                    let report = cx
-                        .background_executor()
-                        .spawn(async move { client::query_index_status(host, port, &projects) })
-                        .await;
-                    let Ok(Some(interval)) = this.update(cx, |view, cx| {
-                        if view.runtime.index_poll_epoch != epoch {
-                            return None;
-                        }
-                        if view.overlay != Overlay::Index {
-                            view.runtime.index_poll_active = false;
-                            return None;
-                        }
-                        let mut interval = INDEX_POLL_IDLE;
-                        match report {
-                            Ok(report) => {
-                                let building = report
-                                    .projects
-                                    .iter()
-                                    .any(|project| project.state == ProjectIndexState::Building);
-                                if building || view.runtime.index_poll_burst > 0 {
-                                    view.runtime.index_poll_burst =
-                                        view.runtime.index_poll_burst.saturating_sub(1);
-                                    interval = INDEX_POLL_BUILDING;
-                                }
-                                let same = view.index_report.as_ref() == Some(&report);
-                                view.index_error = None;
-                                view.index_report = Some(report);
-                                if !same {
-                                    cx.notify();
-                                }
-                            }
-                            Err(error) => {
-                                let same = view.index_error.as_deref() == Some(error.as_str());
-                                view.index_error = Some(error);
-                                if !same {
-                                    cx.notify();
-                                }
-                            }
-                        }
-                        Some(interval)
-                    }) else {
-                        break;
-                    };
-                    interval
                 };
                 cx.background_executor().timer(interval).await;
             }
@@ -339,7 +309,7 @@ impl RinView {
         }
         if self.overlay == Overlay::Sessions {
             self.refresh_sessions(cx);
-            self.refresh_mcps();
+            self.refresh_mcps(cx);
             self.start_mcp_status_poll(cx);
             self.focus.focus(window, cx);
         } else if self.overlay == Overlay::Index {
@@ -376,8 +346,7 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         self.session.front.permission = permission;
-        self.refresh_usage_tail();
-        self.save_current_session(cx);
+        self.send_command(CommandBody::SetPermission { permission }, cx);
         self.overlay = Overlay::None;
         cx.notify();
     }
@@ -387,37 +356,17 @@ impl RinView {
         if projects.is_empty() {
             return;
         }
-        let host = self.host;
-        let port = self.port;
-        std::thread::spawn(move || {
-            let mut last_error = None;
-            for _ in 0..10 {
-                match client::connect(host, port) {
-                    Ok(mut stream) => {
-                        let request = Message::Reindex(ReindexRequest { projects });
-                        if let Err(error) = write_message(&mut stream, &request) {
-                            eprintln!("rin: cannot send reindex request: {error}");
-                        }
-                        return;
-                    }
-                    Err(error) => {
-                        last_error = Some(error);
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                }
-            }
-            if let Some(error) = last_error {
-                eprintln!("rin: cannot reach backend to reindex: {error}");
-            }
-        });
+        if let Err(error) = self.backend.send(CommandBody::ReindexProjects { projects }) {
+            eprintln!("rin: cannot request reindex: {error}");
+        }
     }
 
     pub(super) fn usage_slices(&self) -> [sample::UsageSlice; 7] {
-        self.usage.borrow().slices(self.context_window_tokens())
+        sample::display_slices(&self.usage_view)
     }
 
-    pub(super) fn usage_percent(&self) -> u8 {
-        sample::usage_percent(&self.usage_slices(), self.context_window_tokens())
+    pub(super) const fn usage_percent(&self) -> u8 {
+        self.usage_view.percent
     }
 
     pub(super) fn render_overlay(

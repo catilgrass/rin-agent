@@ -21,15 +21,15 @@ use alacritty_terminal::vte::ansi::{Color, Processor};
 use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
 use rin_core::queue::{is_keep_segment, segments};
 use rin_core::tooling::{Shell, shell};
-use rin_core::{
-    DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, home_dir, is_ssh_directory,
-    mcp, write_atomic,
-};
+use rin_core::{DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, is_ssh_directory};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::agent::StreamControl;
 use crate::index;
+use crate::mcp;
+use crate::storage::Storage;
+use crate::storage::atomic::write_atomic;
 
 /// Longest file slice returned by one read.
 const MAX_READ_LINES: usize = 200;
@@ -118,6 +118,8 @@ pub struct ToolOutcome {
 
 /// Data tools need from the active request and session.
 pub struct ToolContext<'a> {
+    /// Backend storage used for skill and configuration lookups.
+    pub storage: &'a Storage,
     /// Associated project directories.
     pub projects: &'a [String],
     /// Attachment paths the file tools may read and write even outside project directories.
@@ -338,7 +340,7 @@ pub fn execute(
         });
     }
     if let Some(binding) = ctx.mcp.iter().find(|binding| binding.name == name) {
-        return Ok(call_mcp(binding, args, &display));
+        return Ok(call_mcp(ctx.storage, binding, args, &display));
     }
     match name {
         "read_file" => Ok(read_file(args, ctx)),
@@ -355,8 +357,8 @@ pub fn execute(
     }
 }
 
-fn call_mcp(binding: &McpBinding, args: &Value, display: &str) -> ToolOutcome {
-    match mcp::call_tool(&binding.server, &binding.tool.name, args) {
+fn call_mcp(storage: &Storage, binding: &McpBinding, args: &Value, display: &str) -> ToolOutcome {
+    match mcp::call_tool(storage, &binding.server, &binding.tool.name, args) {
         Ok((is_error, output)) => {
             let output = if output.is_empty() {
                 "(no output)".to_string()
@@ -449,7 +451,7 @@ fn read_file(args: &Value, ctx: &mut ToolContext<'_>) -> ToolOutcome {
     let Some(raw) = string_arg(args, "path") else {
         return fail_read("", "read_file requires `path`.".to_string());
     };
-    let path = match resolve_read_path(ctx.projects, ctx.attachments, &raw) {
+    let path = match resolve_read_path(ctx.storage, ctx.projects, ctx.attachments, &raw) {
         Ok(path) => path,
         Err(error) => return fail_read(&raw, error),
     };
@@ -1076,11 +1078,17 @@ fn resolve_path(projects: &[String], attachments: &[String], raw: &str) -> Resul
 }
 
 fn resolve_read_path(
+    storage: &Storage,
     projects: &[String],
     attachments: &[String],
     raw: &str,
 ) -> Result<PathBuf, String> {
-    resolve_read_path_with(projects, global_skills_root().as_deref(), attachments, raw)
+    resolve_read_path_with(
+        projects,
+        global_skills_root(storage).as_deref(),
+        attachments,
+        raw,
+    )
 }
 
 fn resolve_read_path_with(
@@ -1130,8 +1138,8 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn global_skills_root() -> Option<PathBuf> {
-    let path = home_dir()?.join(".agents").join("skills");
+fn global_skills_root(storage: &Storage) -> Option<PathBuf> {
+    let path = storage.home()?.join(".agents").join("skills");
     let canonical = fs::canonicalize(path).ok()?;
     canonical.is_dir().then_some(canonical)
 }
@@ -1761,6 +1769,7 @@ mod tests {
         terminal_config, terminal_dirs, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
+    use crate::storage::Storage;
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Term;
     use alacritty_terminal::vte::ansi::Processor;
@@ -1771,9 +1780,14 @@ mod tests {
     use std::fmt::Write as _;
     use std::fs;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
     use tempfile::tempdir;
+
+    fn no_storage() -> &'static Storage {
+        static STORAGE: OnceLock<Storage> = OnceLock::new();
+        STORAGE.get_or_init(Storage::default)
+    }
 
     #[derive(Default)]
     struct RecordingEmitter {
@@ -2034,6 +2048,7 @@ mod tests {
         let mut queue = String::new();
         let mut files = HashMap::new();
         let mut ctx = ToolContext {
+            storage: no_storage(),
             projects: &projects,
             attachments: &attachments,
             permission: Permission::Allow,
@@ -2066,6 +2081,7 @@ mod tests {
         let mut queue = String::new();
         let mut files = HashMap::new();
         let mut ctx = ToolContext {
+            storage: no_storage(),
             projects: &[],
             attachments: &attachments,
             permission: Permission::Allow,
@@ -2090,6 +2106,7 @@ mod tests {
         let mut queue = String::new();
         let mut files = HashMap::new();
         let mut ctx = ToolContext {
+            storage: no_storage(),
             projects: &projects,
             attachments: &[],
             permission: Permission::Allow,
@@ -2175,6 +2192,7 @@ mod tests {
         let mut queue = String::new();
         let mut files = HashMap::new();
         let mut ctx = ToolContext {
+            storage: no_storage(),
             projects: &projects,
             attachments: &[],
             permission: Permission::Allow,
@@ -2308,6 +2326,7 @@ mod tests {
         let mut queue = String::new();
         let mut files = HashMap::new();
         let mut ctx = ToolContext {
+            storage: no_storage(),
             projects: &projects,
             attachments: &[],
             permission: Permission::Allow,

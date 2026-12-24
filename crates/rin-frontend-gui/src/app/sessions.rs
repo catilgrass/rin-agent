@@ -1,20 +1,10 @@
 //! Session management, pinned directories and the sessions sheet.
 
+use std::process::Command;
+
 use super::compact::collect_session_paths;
-use super::input::queue_content;
 use super::mcp_config::{mcp_status_icon, mcp_status_tip};
 use super::*;
-
-/// Loads the pinned directories, turning a load failure into a header message.
-pub(super) fn pinned_directories_or_error() -> (Vec<String>, Option<String>) {
-    match load_pinned_directories() {
-        Ok(entries) => (entries, None),
-        Err(error) => (
-            Vec::new(),
-            Some(format!("Cannot load pinned directories: {error}")),
-        ),
-    }
-}
 
 /// Opens a directory in the platform file manager.
 pub(super) fn open_directory(path: &Path) -> std::io::Result<()> {
@@ -31,49 +21,14 @@ pub(super) fn open_directory(path: &Path) -> std::io::Result<()> {
 }
 
 impl RinView {
-    pub(super) fn persist_session(&mut self, cx: &mut Context<'_, Self>, report: bool) {
-        let Some(path) = self.current_session.clone() else {
-            return;
-        };
-        let queue = self.input.read(cx).value();
-        self.session.input = queue.to_string();
-        if let Err(error) = self.session.save(&path) {
-            if report {
-                self.show_error(
-                    format!("Cannot save session `{}`: {error}", path.display()),
-                    cx,
-                );
-            } else {
-                eprintln!("rin: cannot save session `{}`: {error}", path.display());
-            }
-        }
-    }
-
-    pub(super) fn save_current_session(&mut self, cx: &mut Context<'_, Self>) {
-        self.persist_session(cx, true);
-    }
-
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(root) = sessions_dir() else {
-            self.show_error("Cannot determine the sessions directory".to_string(), cx);
-            return;
-        };
-        match list_sessions(&root) {
-            Ok(nodes) => self.session_tree = nodes,
-            Err(error) => self.show_error(
-                format!(
-                    "Cannot read sessions directory `{}`: {error}",
-                    root.display()
-                ),
-                cx,
-            ),
-        }
+        self.send_command(CommandBody::RefreshTree, cx);
     }
 
     pub(super) fn open_session(
         &mut self,
         path: PathBuf,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.current_session.as_deref() == Some(path.as_path()) {
@@ -84,53 +39,7 @@ impl RinView {
             return;
         }
         self.commit_edit(cx);
-        if self.is_draft_session() && self.conversation_len() > 0 {
-            self.reveal_draft_session(cx);
-        }
-        self.cancel_compact_stream();
-        self.persist_session(cx, true);
-        let restored = self.tasks.remove(&path);
-        let loaded = if restored.is_some() {
-            None
-        } else {
-            let mut session = match Session::load(&path) {
-                Ok(session) => session,
-                Err(error) => {
-                    self.show_error(
-                        format!("Cannot load session `{}`: {error}", path.display()),
-                        cx,
-                    );
-                    return;
-                }
-            };
-            ensure_loaded_opening(&mut session);
-            Some(session)
-        };
-        self.stash_current_task();
-        let task = if let Some(task) = restored {
-            task
-        } else {
-            let Some(session) = loaded else {
-                return;
-            };
-            SessionTask {
-                session,
-                live: None,
-                pending_confirm: None,
-                pending_question: None,
-                pending_compaction: None,
-                resume: false,
-                error: None,
-                retry: None,
-            }
-        };
-        let queue = task.session.input.clone();
-        self.input.update(cx, |state, cx| {
-            state.set_value(queue_content(&queue), window, cx);
-            state.focus(window, cx);
-        });
-        self.set_session(task.session);
-        self.current_session = Some(path);
+        self.current_session = Some(path.clone());
         self.persist_ui_state();
         self.editing = None;
         self.folds.clear();
@@ -142,36 +51,7 @@ impl RinView {
         self.checked_sessions.clear();
         self.overlay = Overlay::None;
         self.follow_share = Some(1.0);
-        self.live = task.live;
-        self.pending_confirm = task.pending_confirm;
-        self.pending_question = task.pending_question;
-        self.pending_compaction = task.pending_compaction;
-        if let Some(pending) = self.pending_question.as_ref() {
-            self.folds.insert(pending.element, FoldState::Expanded);
-        }
-        self.resume = task.resume;
-        self.error = task.error;
-        self.retry = task.retry;
-        if self.pending_confirm.is_some() {
-            self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);
-        }
-        if self.error.is_some() {
-            self.refresh_tail_item(CONTEXT_ERROR_ITEM);
-        }
-        if let Some(live) = self.live.as_ref()
-            && let Some(result) = live.streamed_result.as_ref()
-        {
-            let index = result.index;
-            self.start_terminal_clock(index, cx);
-        }
-        self.context_list.scroll_to_end();
-        self.request_reindex();
-        cx.on_next_frame(window, |this, _window, cx| {
-            if this.context_list.is_following_tail() {
-                this.context_list.scroll_to_end();
-                cx.notify();
-            }
-        });
+        self.send_command(CommandBody::SelectSession { path }, cx);
         cx.notify();
     }
 
@@ -183,20 +63,12 @@ impl RinView {
     }
 
     pub(super) fn on_add_project(&mut self, path: &str, cx: &mut Context<'_, Self>) {
-        if !self
-            .session
-            .front
-            .projects
-            .iter()
-            .any(|project| project == path)
-        {
-            self.session.front.projects.push(path.to_string());
-            self.refresh_skills();
-            self.insert_project_opening(path, cx);
-            self.refresh_usage_tail();
-            self.save_current_session(cx);
-            self.request_reindex();
-        }
+        self.send_command(
+            CommandBody::AddProject {
+                path: path.to_string(),
+            },
+            cx,
+        );
         self.overlay = Overlay::None;
         self.sheet_form = None;
         self.mcp_form = None;
@@ -205,79 +77,11 @@ impl RinView {
         cx.notify();
     }
 
-    pub(super) fn insert_project_opening(&mut self, path: &str, cx: &mut Context<'_, Self>) {
-        if is_ssh_directory(path) {
-            return;
-        }
-        let elements = match build_project_opening(Path::new(path)) {
-            Ok(elements) => elements,
-            Err(error) => {
-                self.show_error(format!("Cannot load opening for `{path}`: {error}"), cx);
-                return;
-            }
-        };
-        if elements.is_empty() {
-            return;
-        }
-        self.commit_edit(cx);
-        let mut system_index = self
-            .session
-            .elements
-            .iter()
-            .take_while(|element| element.kind == ElementKind::System)
-            .count();
-        let mut skill_index = self
-            .session
-            .elements
-            .iter()
-            .position(|element| !matches!(element.kind, ElementKind::System | ElementKind::Skills))
-            .unwrap_or(self.session.elements.len());
-        for element in elements {
-            match element.kind {
-                ElementKind::System => {
-                    self.insert_context_element(system_index, element);
-                    system_index += 1;
-                    skill_index += 1;
-                }
-                ElementKind::Skills => {
-                    self.insert_context_element(skill_index, element);
-                    skill_index += 1;
-                }
-                _ => {}
-            }
-        }
-        self.folds.clear();
-        self.selected_options.clear();
-    }
-
     pub(super) fn on_remove_project(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if index >= self.session.front.projects.len() {
-            return;
-        }
         self.commit_edit(cx);
-        let path = self.session.front.projects.remove(index);
-        self.refresh_skills();
-        if !is_ssh_directory(&path) {
-            match build_project_opening(Path::new(&path)) {
-                Ok(elements) => {
-                    for element in elements {
-                        if let Some(position) = self.session.elements.iter().position(|candidate| {
-                            candidate.kind == element.kind && candidate.body == element.body
-                        }) {
-                            let _removed = self.remove_context_element(position);
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!("rin: cannot read opening of `{path}`: {error}");
-                }
-            }
-        }
+        self.send_command(CommandBody::RemoveProject { index }, cx);
         self.folds.clear();
         self.selected_options.clear();
-        self.refresh_usage_tail();
-        self.save_current_session(cx);
-        self.request_reindex();
         cx.notify();
     }
 
@@ -370,125 +174,35 @@ impl RinView {
     pub(super) fn create_named_session(
         &mut self,
         name: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let name = name.trim();
-        let Some(root) = sessions_dir() else {
-            self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
-            return;
-        };
-        if let Err(error) = fs::create_dir_all(&root) {
-            self.set_form_error(
-                format!(
-                    "Cannot create sessions directory `{}`: {error}",
-                    root.display()
-                ),
-                cx,
-            );
-            return;
-        }
-        let (path, leaf) = if name.is_empty() {
-            (new_session_draft_path(&root), "untitled".to_string())
-        } else {
-            let path = match new_session_path(&root, name) {
-                Ok(path) => path,
-                Err(message) => {
-                    self.set_form_error(message, cx);
-                    return;
-                }
-            };
-            if let Some(parent) = path.parent()
-                && let Err(error) = fs::create_dir_all(parent)
-            {
-                self.set_form_error(
-                    format!(
-                        "Cannot create session folder `{}`: {error}",
-                        parent.display()
-                    ),
-                    cx,
-                );
-                return;
-            }
-            let leaf = path.file_stem().map_or_else(
-                || name.to_string(),
-                |stem| stem.to_string_lossy().into_owned(),
-            );
-            (path, leaf)
-        };
-        let session = match new_session_document(&leaf) {
-            Ok(session) => session,
-            Err(message) => {
-                self.set_form_error(message, cx);
-                return;
-            }
-        };
-        self.commit_edit(cx);
-        if self.is_draft_session() && self.conversation_len() > 0 {
-            self.reveal_draft_session(cx);
-        }
-        self.cancel_compact_stream();
-        if self.current_session.as_deref() != Some(path.as_path()) {
-            self.persist_session(cx, true);
-        }
-        if let Err(error) = session.save(&path) {
-            self.set_form_error(
-                format!("Cannot save session `{}`: {error}", path.display()),
-                cx,
-            );
-            return;
-        }
-        self.stash_current_task();
-        let queue = session.input.clone();
-        self.input.update(cx, |state, cx| {
-            state.set_value(queue_content(&queue), window, cx);
-            state.focus(window, cx);
-        });
-        self.set_session(session);
-        self.current_session = Some(path);
-        self.persist_ui_state();
-        self.editing = None;
-        self.folds.clear();
-        self.selected_options.clear();
+        self.send_command(
+            CommandBody::CreateSession {
+                name: name.trim().to_string(),
+            },
+            cx,
+        );
         self.sheet_form = None;
-        self.delete_confirm = None;
+        self.mcp_form = None;
         self.overlay = Overlay::None;
-        self.multi_select = false;
-        self.checked_sessions.clear();
-        self.refresh_sessions(cx);
-        self.request_reindex();
-        self.follow_share = Some(1.0);
-        self.context_list.scroll_to_end();
         cx.notify();
     }
 
     pub(super) fn create_pinned_directory(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
-        let mut entries = self.pinned_dirs.clone();
-        if let Err(message) = add_pinned_directory(&mut entries, raw) {
-            self.set_form_error(message, cx);
-            return;
-        }
-        if let Err(error) = save_pinned_directories(&entries) {
-            self.set_form_error(format!("Cannot save pinned directories: {error}"), cx);
-            return;
-        }
-        self.pinned_dirs = entries;
+        self.send_command(
+            CommandBody::AddPinnedDirectory {
+                path: raw.to_string(),
+            },
+            cx,
+        );
         self.sheet_form = None;
         self.mcp_form = None;
         cx.notify();
     }
 
     pub(super) fn on_remove_pinned(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if index >= self.pinned_dirs.len() {
-            return;
-        }
-        let mut entries = self.pinned_dirs.clone();
-        entries.remove(index);
-        if let Err(error) = save_pinned_directories(&entries) {
-            self.show_error(format!("Cannot save pinned directories: {error}"), cx);
-            return;
-        }
-        self.pinned_dirs = entries;
+        self.send_command(CommandBody::RemovePinnedDirectory { index }, cx);
         cx.notify();
     }
 
@@ -539,7 +253,8 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let name = sessions_dir()
+        let name = self
+            .sessions_root
             .as_deref()
             .and_then(|root| session_relative_path(root, &path))
             .or_else(|| {
@@ -585,90 +300,27 @@ impl RinView {
         else {
             return;
         };
-        let Some(root) = sessions_dir() else {
-            self.set_form_error("Cannot determine the sessions directory".to_string(), cx);
-            return;
-        };
-        let renamed = match rename_session(&root, &path, name) {
-            Ok(renamed) => renamed,
-            Err(message) => {
-                self.set_form_error(message, cx);
-                return;
-            }
-        };
-        let stem = renamed.file_stem().map_or_else(
-            || name.trim().to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
+        self.send_command(
+            CommandBody::RenameSession {
+                path,
+                name: name.trim().to_string(),
+            },
+            cx,
         );
-        self.rekey_title_stream(&path, &renamed);
-        if self.current_session.as_deref() == Some(path.as_path()) {
-            self.current_session = Some(renamed);
-            self.persist_ui_state();
-            self.session.front.desc = Some(stem);
-            self.save_current_session(cx);
-        } else if let Some(mut task) = self.tasks.remove(&path) {
-            task.session.front.desc = Some(stem);
-            if let Err(error) = task.session.save(&renamed) {
-                eprintln!(
-                    "rin: cannot save renamed background session `{}`: {error}",
-                    renamed.display()
-                );
-            }
-            self.tasks.insert(renamed, task);
-        } else {
-            match Session::load(&renamed) {
-                Ok(mut session) => {
-                    session.front.desc = Some(stem);
-                    if let Err(error) = session.save(&renamed) {
-                        self.show_error(
-                            format!("Cannot save session `{}`: {error}", renamed.display()),
-                            cx,
-                        );
-                    }
-                }
-                Err(error) => self.show_error(
-                    format!("Cannot load session `{}`: {error}", renamed.display()),
-                    cx,
-                ),
-            }
-        }
         self.sheet_form = None;
-        self.refresh_sessions(cx);
         self.focus.focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn on_move_session(&mut self, path: &Path, dir: &Path, cx: &mut Context<'_, Self>) {
-        let Some(root) = sessions_dir() else {
-            self.show_error("Cannot determine the sessions directory".to_string(), cx);
-            return;
-        };
-        let moved = match move_session(&root, path, dir) {
-            Ok(moved) => moved,
-            Err(message) => {
-                self.show_error(message, cx);
-                return;
-            }
-        };
-        if moved.as_path() == path {
-            return;
-        }
-        self.rekey_title_stream(path, &moved);
-        if self.current_session.as_deref() == Some(path) {
-            self.current_session = Some(moved.clone());
-            self.persist_ui_state();
-        }
-        if let Some(task) = self.tasks.remove(path) {
-            if let Err(error) = task.session.save(&moved) {
-                eprintln!(
-                    "rin: cannot save moved background session `{}`: {error}",
-                    moved.display()
-                );
-            }
-            self.tasks.insert(moved, task);
-        }
+        self.send_command(
+            CommandBody::MoveSession {
+                path: path.to_path_buf(),
+                directory: dir.to_path_buf(),
+            },
+            cx,
+        );
         self.checked_sessions.clear();
-        self.refresh_sessions(cx);
         cx.notify();
     }
 
@@ -680,7 +332,7 @@ impl RinView {
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf)
-            .or_else(sessions_dir);
+            .or_else(|| self.sessions_root.clone());
         let Some(dir) = dir else {
             self.show_error("Cannot determine the sessions directory".to_string(), cx);
             return;
@@ -693,16 +345,12 @@ impl RinView {
     pub(super) fn delete_sessions(
         &mut self,
         paths: &[PathBuf],
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if paths.is_empty() {
             return;
         }
-        let Some(root) = sessions_dir() else {
-            self.show_error("Cannot determine the sessions directory".to_string(), cx);
-            return;
-        };
         let current = self.current_session.clone();
         let deleting_current = current
             .as_ref()
@@ -712,61 +360,18 @@ impl RinView {
             if self.live.is_some() {
                 self.stop_stream(cx);
             }
-            self.cancel_title_stream();
-            self.cancel_compact_stream();
-        } else if self
-            .title_stream
-            .as_ref()
-            .is_some_and(|title| paths.iter().any(|path| path == &title.session))
-        {
-            self.cancel_title_stream();
+            self.cancel_compact_stream(cx);
         }
         for path in paths {
-            if current.as_deref() == Some(path.as_path()) {
-                self.tasks.remove(path);
-            } else {
-                self.stop_background_task(path);
-            }
+            self.checked_sessions.remove(path);
         }
-        let mut error_message = None;
-        let mut removed_current = false;
-        for path in paths {
-            match delete_session(&root, path) {
-                Ok(()) => {
-                    if current.as_deref() == Some(path.as_path()) {
-                        removed_current = true;
-                    }
-                    self.checked_sessions.remove(path);
-                }
-                Err(message) => {
-                    error_message.get_or_insert(message);
-                }
-            }
-        }
-        if let Some(message) = error_message {
-            self.show_error(message, cx);
-        }
-        if removed_current {
-            self.current_session = None;
-            self.set_session(Session::default());
-            self.editing = None;
-            self.folds.clear();
-            self.selected_options.clear();
-            self.pending_question = None;
-            self.pending_confirm = None;
-            self.resume = false;
-            self.live = None;
-            self.error = None;
-            self.retry = None;
-            self.refresh_sessions(cx);
-            if let Some(next) = first_session_path(&self.session_tree) {
-                self.open_session(next, window, cx);
-            } else {
-                self.create_named_session("", window, cx);
-            }
-            return;
-        }
-        self.refresh_sessions(cx);
+        self.send_command(
+            CommandBody::DeleteSessions {
+                paths: paths.to_vec(),
+            },
+            cx,
+        );
+        self.checked_sessions.clear();
         cx.notify();
     }
 
@@ -796,13 +401,6 @@ impl RinView {
 
     pub(super) fn on_deselect_all_sessions(&mut self, cx: &mut Context<'_, Self>) {
         self.checked_sessions.clear();
-        cx.notify();
-    }
-
-    pub(super) fn set_form_error(&mut self, message: String, cx: &mut Context<'_, Self>) {
-        if let Some(form) = self.sheet_form.as_mut() {
-            form.error = Some(message);
-        }
         cx.notify();
     }
 
@@ -1142,7 +740,8 @@ impl RinView {
     }
 
     pub(super) fn render_mcp_servers(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        let mut rows: Vec<AnyElement> = internal_mcps()
+        let mut rows: Vec<AnyElement> = self
+            .mcp_internal
             .iter()
             .enumerate()
             .map(|(index, server)| Self::render_internal_mcp_row(s, index, server, cx))
@@ -1161,7 +760,7 @@ impl RinView {
     pub(super) fn render_internal_mcp_row(
         s: Scale,
         index: usize,
-        server: &rin_core::InternalMcp,
+        server: &InternalMcpSummary,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let mono = theme::mono(cx);
@@ -1204,7 +803,7 @@ impl RinView {
                             .font_family(mono.clone())
                             .text_size(s.px(10.5))
                             .text_color(rgb(theme::fg_dim()))
-                            .child(server.name),
+                            .child(server.name.clone()),
                     )
                     .child(
                         div()
@@ -1221,7 +820,7 @@ impl RinView {
                             .child("INTERNAL"),
                     ),
             );
-        let name = server.name.to_string();
+        let name = server.name.clone();
         let row = row.on_drag(McpDrag { name }, |drag, _offset, _window, cx| {
             let name = drag.name.clone();
             cx.new(move |_| McpDragPreview { name })
@@ -1281,8 +880,8 @@ impl RinView {
                 .opacity(0.)
                 .group_hover(group.clone(), |style| style.opacity(1.))
                 .on_click(cx.listener(
-                    move |_this, _event: &ClickEvent, _window, cx| {
-                        Self::on_stop_mcp(&stop_name, cx);
+                    move |this, _event: &ClickEvent, _window, cx| {
+                        this.on_stop_mcp(&stop_name, cx);
                     },
                 ));
                 with_tooltip(button, "Stop process")
@@ -1426,7 +1025,7 @@ impl RinView {
                 .child("No sessions")
                 .into_any_element();
         }
-        let Some(root) = sessions_dir() else {
+        let Some(root) = self.sessions_root.clone() else {
             return self.render_session_nodes(s, &self.session_tree, cx);
         };
         div()
@@ -1703,7 +1302,7 @@ impl RinView {
         file: &SessionFile,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        if self.session_is_running(&file.path) {
+        if self.live.is_some() && self.current_session.as_deref() == Some(file.path.as_path()) {
             let pause_path = file.path.clone();
             return with_tooltip(
                 div()
@@ -1718,7 +1317,9 @@ impl RinView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
-                        this.pause_session(&pause_path, cx);
+                        if this.current_session.as_deref() == Some(pause_path.as_path()) {
+                            this.send_command(CommandBody::Stop, cx);
+                        }
                     }))
                     .child(
                         icons::pause_fill()

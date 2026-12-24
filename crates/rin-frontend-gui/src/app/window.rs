@@ -1,5 +1,8 @@
 //! Window lifecycle, theme, debug reload, zoom and column resizing.
 
+#[cfg(debug_assertions)]
+use std::fs;
+
 use super::*;
 
 pub(super) fn text_column_inset(width: f32, percent: f32) -> Pixels {
@@ -85,7 +88,7 @@ pub(super) fn debug_reload_path() -> Option<PathBuf> {
     std::env::var_os("RIN_DEBUG_RELOAD_FILE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| rin_core::config_dir().map(|dir| dir.join("debug-reload")))
+        .or_else(|| Some(std::env::temp_dir().join("rin-debug-reload")))
 }
 
 #[cfg(debug_assertions)]
@@ -95,15 +98,13 @@ pub(super) fn debug_reload_ack_path(trigger: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(debug_assertions)]
-pub(super) fn debug_resume_path() -> Option<PathBuf> {
-    rin_core::config_dir().map(|dir| dir.join("debug-resume"))
+pub(super) fn debug_resume_path() -> PathBuf {
+    std::env::temp_dir().join("rin-debug-resume")
 }
 
 #[cfg(debug_assertions)]
 pub(super) fn take_debug_resume() -> bool {
-    let Some(path) = debug_resume_path() else {
-        return false;
-    };
+    let path = debug_resume_path();
     let resume = path.exists();
     if resume {
         let _ = fs::remove_file(path);
@@ -257,21 +258,18 @@ impl RinView {
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn prepare_debug_reload(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn prepare_debug_reload(&self, _cx: &Context<'_, Self>) {
         let playing = self.live.is_some() || self.is_retrying();
-        if let Some(path) = debug_resume_path() {
-            if playing {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(&path, b"resume");
-            } else {
-                let _ = fs::remove_file(&path);
+        let path = debug_resume_path();
+        if playing {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
             }
+            let _ = fs::write(&path, b"resume");
+        } else {
+            let _ = fs::remove_file(&path);
         }
-        if self.current_session.is_some() {
-            self.append_context_element(ElementKind::Hint, None, "Reloaded");
-            self.persist_session(cx, false);
+        if self.current_session.is_some() && self.session.elements.is_empty() {
             self.follow_tail();
         }
         self.persist_ui_state();
@@ -291,7 +289,7 @@ impl RinView {
             theme: self.theme,
             last_session: self.current_session.clone(),
         };
-        if let Err(error) = save_ui_state(&state) {
+        if let Err(error) = self.backend.send(CommandBody::SaveUiState { state }) {
             eprintln!("rin: cannot save UI state: {error}");
         }
     }

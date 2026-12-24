@@ -5,11 +5,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rin_core::config_dir;
 use rin_core::models::{
     self, ModelProtocol, ReasoningEffort, ResolvedModel, chat_completions_url, messages_url,
 };
 use serde::Deserialize;
+
+use crate::models as model_store;
+use crate::storage::Storage;
 
 const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 const DEEPSEEK_MODEL: &str = "deepseek-flash";
@@ -70,33 +72,35 @@ pub struct ProviderConfig {
 /// Returns an error message when the model or legacy config cannot be read or
 /// parsed, the selection is unknown or a required API key is missing.
 pub fn load_for(
+    storage: &Storage,
     provider: Option<&str>,
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
 ) -> Result<ProviderConfig, String> {
-    let config = models::load_models_config()?;
+    let config = model_store::load_config(storage)?;
+    let legacy_path = config_path(storage);
     let explicit = provider.is_some() || model.is_some();
     if explicit || config.selected.is_some() {
         let resolved = models::resolve_request(&config, provider, model, effort)?;
         let legacy_key = (resolved.provider == "deepseek")
-            .then(legacy_api_key)
+            .then(|| legacy_api_key(storage))
             .flatten();
-        return from_resolved(resolved, legacy_key);
+        return from_resolved(&resolved, legacy_key, legacy_path.as_deref());
     }
-    if let Some(file) = read_legacy_file()? {
-        resolve_legacy(file, effort)
+    if let Some(file) = read_legacy_file(storage)? {
+        resolve_legacy(file, effort, legacy_path.as_deref())
     } else {
         let resolved = models::resolve_request(&config, None, None, effort)?;
-        from_resolved(resolved, legacy_api_key())
+        from_resolved(&resolved, legacy_api_key(storage), legacy_path.as_deref())
     }
 }
 
-fn config_path() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("config.yaml"))
+fn config_path(storage: &Storage) -> Option<PathBuf> {
+    storage.config_dir().map(|dir| dir.join("config.yaml"))
 }
 
-fn read_legacy_file() -> Result<Option<FileConfig>, String> {
-    let Some(path) = config_path() else {
+fn read_legacy_file(storage: &Storage) -> Result<Option<FileConfig>, String> {
+    let Some(path) = config_path(storage) else {
         return Ok(None);
     };
     match fs::read_to_string(&path) {
@@ -109,24 +113,25 @@ fn read_legacy_file() -> Result<Option<FileConfig>, String> {
     }
 }
 
-fn legacy_api_key() -> Option<String> {
-    read_legacy_file()
+fn legacy_api_key(storage: &Storage) -> Option<String> {
+    read_legacy_file(storage)
         .ok()
         .flatten()
         .and_then(|file| non_empty(file.api_key))
 }
 
 fn from_resolved(
-    resolved: ResolvedModel,
+    resolved: &ResolvedModel,
     legacy_key: Option<String>,
+    config_path: Option<&Path>,
 ) -> Result<ProviderConfig, String> {
-    let api_key = resolved.api_key.or(legacy_key);
+    let api_key = resolved.api_key.clone().or(legacy_key);
     if resolved.builtin && api_key.is_none() {
         let env_name = resolved.api_key_env.unwrap_or("");
         let hint = if resolved.provider == "deepseek" {
             format!(
                 "set the API key in the Models page, `api_key` in {}, or `{env_name}`",
-                path_label(config_path().as_deref())
+                path_label(config_path)
             )
         } else {
             format!("set the API key in the Models page or the `{env_name}` environment variable")
@@ -142,8 +147,8 @@ fn from_resolved(
     };
     Ok(ProviderConfig {
         protocol: resolved.protocol,
-        provider_id: resolved.provider,
-        model: resolved.model,
+        provider_id: resolved.provider.clone(),
+        model: resolved.model.clone(),
         url,
         api_key,
         reasoning_effort: resolved.effort,
@@ -154,6 +159,7 @@ fn from_resolved(
 fn resolve_legacy(
     file: FileConfig,
     effort: Option<ReasoningEffort>,
+    config_path: Option<&Path>,
 ) -> Result<ProviderConfig, String> {
     let provider = file.provider.unwrap_or_default();
     let model = match non_empty(file.model) {
@@ -163,7 +169,7 @@ fn resolve_legacy(
             Provider::OpenAiCompatible => {
                 return Err(format!(
                     "missing `model` for `openai-compatible` in {}",
-                    path_label(config_path().as_deref())
+                    path_label(config_path)
                 ));
             }
         },
@@ -177,7 +183,7 @@ fn resolve_legacy(
     if provider == Provider::DeepSeek && api_key.is_none() {
         return Err(format!(
             "missing DeepSeek API key: set `api_key` in {} or `{DEEPSEEK_KEY_ENV}`",
-            path_label(config_path().as_deref())
+            path_label(config_path)
         ));
     }
     let provider_id = match provider {
@@ -237,7 +243,7 @@ mod tests {
 
     #[test]
     fn resolves_deepseek_defaults() {
-        let config = resolve_legacy(deepseek_file("key"), None).expect("resolves");
+        let config = resolve_legacy(deepseek_file("key"), None, None).expect("resolves");
         assert_eq!(config.protocol, ModelProtocol::OpenAiCompatible);
         assert_eq!(config.provider_id, "deepseek");
         assert_eq!(config.model, "deepseek-flash");
@@ -254,7 +260,7 @@ mod tests {
             base_url: Some("http://localhost:8000/v1/".to_string()),
             api_key: None,
         };
-        let config = resolve_legacy(file, Some(ReasoningEffort::Low)).expect("resolves");
+        let config = resolve_legacy(file, Some(ReasoningEffort::Low), None).expect("resolves");
         assert_eq!(config.protocol, ModelProtocol::OpenAiCompatible);
         assert_eq!(config.provider_id, "openai-compatible");
         assert_eq!(config.model, "local-model");
@@ -270,7 +276,7 @@ mod tests {
             base_url: None,
             api_key: None,
         };
-        let error = resolve_legacy(file, None).expect_err("rejects");
+        let error = resolve_legacy(file, None, None).expect_err("rejects");
         assert!(error.contains("missing `model` for `openai-compatible`"));
         assert!(error.contains("config.yaml"));
     }

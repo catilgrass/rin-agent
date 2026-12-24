@@ -43,14 +43,8 @@ pub(super) const fn mcp_status_tip(status: McpStatus) -> &'static str {
 }
 
 impl RinView {
-    pub(super) fn refresh_mcps(&mut self) {
-        self.mcp_configs = mcp::load_configs();
-        let names: BTreeSet<String> = self
-            .mcp_configs
-            .iter()
-            .map(|config| config.name.clone())
-            .collect();
-        self.mcp_status.retain(|name, _| names.contains(name));
+    pub(super) fn refresh_mcps(&mut self, cx: &mut Context<'_, Self>) {
+        self.send_command(CommandBody::ProbeMcpStatus, cx);
     }
 
     pub(super) fn start_mcp_status_poll(&mut self, cx: &Context<'_, Self>) {
@@ -60,49 +54,12 @@ impl RinView {
         self.runtime.mcp_poll_active = true;
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(Some(configs)) = this.update(cx, |view, _cx| {
-                    if view.overlay != Overlay::Sessions {
-                        view.runtime.mcp_poll_active = false;
-                        return None;
-                    }
-                    Some(view.mcp_configs.clone())
-                }) else {
-                    break;
-                };
-                let statuses = if configs.is_empty() {
-                    Vec::new()
-                } else {
-                    cx.background_executor()
-                        .spawn(async move {
-                            configs
-                                .into_iter()
-                                .map(|config| {
-                                    let status = mcp::probe_status(&config);
-                                    (config.name, status)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await
-                };
                 let Ok(true) = this.update(cx, |view, cx| {
                     if view.overlay != Overlay::Sessions {
                         view.runtime.mcp_poll_active = false;
                         return false;
                     }
-                    let statuses: Vec<(String, McpStatus)> = statuses
-                        .into_iter()
-                        .filter(|(name, _)| {
-                            view.mcp_configs.iter().any(|config| &config.name == name)
-                        })
-                        .collect();
-                    let same = view.mcp_status.len() == statuses.len()
-                        && statuses
-                            .iter()
-                            .all(|(name, status)| view.mcp_status.get(name) == Some(status));
-                    if !same {
-                        view.mcp_status = statuses.into_iter().collect();
-                        cx.notify();
-                    }
+                    view.send_command(CommandBody::ProbeMcpStatus, cx);
                     true
                 }) else {
                     break;
@@ -245,44 +202,29 @@ impl RinView {
             process: non_empty(text(&form.process)),
             cwd,
         };
-        if let Err(errors) = mcp::validate_config(&config) {
+        if let Err(errors) = validate_config(&config) {
             self.set_mcp_form_error(errors.join("; "), cx);
             return;
         }
-        let result = editing.map_or_else(
-            || create_config(&config),
-            |previous| update_config(&previous, &config),
+        self.send_command(
+            CommandBody::SaveMcpConfig {
+                previous: editing,
+                config,
+            },
+            cx,
         );
-        if let Err(error) = result {
-            self.set_mcp_form_error(error, cx);
-            return;
-        }
-        self.refresh_mcps();
-        self.mcp_status.insert(config.name, McpStatus::Starting);
         self.mcp_form = None;
         cx.notify();
     }
 
-    pub(super) fn on_stop_mcp(name: &str, cx: &Context<'_, Self>) {
-        let name = name.to_string();
-        let task_name = name.clone();
-        let task = cx.background_spawn(async move { mcp::stop_server(&task_name) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let updated = this.update(cx, |view, cx| match result {
-                Ok(()) => {
-                    view.mcp_status.insert(name, McpStatus::Stopped);
-                    cx.notify();
-                }
-                Err(error) => {
-                    view.show_error(format!("Cannot stop MCP server `{name}`: {error}"), cx);
-                }
-            });
-            if let Err(error) = updated {
-                eprintln!("rin: MCP stop update dropped: {error}");
-            }
-        })
-        .detach();
+    pub(super) fn on_stop_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
+        self.send_command(
+            CommandBody::StopMcpServer {
+                name: name.to_string(),
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     pub(super) fn on_edit_mcp(
@@ -304,10 +246,12 @@ impl RinView {
     }
 
     pub(super) fn on_delete_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
-        if let Err(error) = delete_config(name) {
-            self.show_error(error, cx);
-            return;
-        }
+        self.send_command(
+            CommandBody::DeleteMcpConfig {
+                name: name.to_string(),
+            },
+            cx,
+        );
         if self
             .mcp_form
             .as_ref()
@@ -315,78 +259,21 @@ impl RinView {
         {
             self.mcp_form = None;
         }
-        self.refresh_mcps();
         cx.notify();
     }
 
     pub(super) fn on_add_mcp(&mut self, name: &str, cx: &mut Context<'_, Self>) {
-        let name = name.to_string();
-        if self.mcp_configs.iter().any(|config| config.name == name) {
-            self.mcp_status.insert(name.clone(), McpStatus::Starting);
-            cx.notify();
-        }
-        let projects = self.session.front.projects.clone();
-        let session_path = self.current_session.clone();
-        let task_name = name.clone();
-        let task = cx.background_spawn(async move { mcp::usage_for_server(&task_name, &projects) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if let Err(error) = this.update(cx, |view, cx| {
-                view.finish_add_mcp(&name, session_path.as_deref(), result, cx);
-            }) {
-                eprintln!("rin: MCP usage update dropped: {error}");
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn finish_add_mcp(
-        &mut self,
-        name: &str,
-        session_path: Option<&Path>,
-        result: Result<String, String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.current_session.as_deref() != session_path {
-            return;
-        }
-        let body = match result {
-            Ok(body) => body,
-            Err(error) => {
-                self.show_error(format!("Cannot add MCP usage for `{name}`: {error}"), cx);
-                return;
-            }
-        };
-        if self.mcp_configs.iter().any(|config| config.name == name) {
-            self.mcp_status
-                .insert(name.to_string(), McpStatus::Connected);
-        }
-        self.commit_edit(cx);
-        let element = Element::new(ElementKind::Mcp, None, body).with_mcp(McpRef {
-            server: name.to_string(),
-        });
-        let index = self
-            .session
-            .elements
-            .iter()
-            .take_while(|element| {
-                matches!(
-                    element.kind,
-                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
-                )
-            })
-            .count();
-        self.insert_context_element(index, element);
-        self.folds.clear();
-        self.selected_options.clear();
-        self.refresh_usage_tail();
-        self.save_current_session(cx);
+        self.send_command(
+            CommandBody::AddMcpUsage {
+                name: name.to_string(),
+            },
+            cx,
+        );
         self.overlay = Overlay::None;
         self.sheet_form = None;
         self.mcp_form = None;
         self.multi_select = false;
         self.checked_sessions.clear();
-        self.follow_tail();
         cx.notify();
     }
 }

@@ -1,23 +1,6 @@
 //! Queue input, editor, slash completion and attachment submission.
 
-use super::context::time_gap_hint;
 use super::*;
-
-pub(super) fn load_skills(projects: &[String]) -> Vec<Skill> {
-    let home = home_dir();
-    let skills = match list_skills(projects, home.as_deref()) {
-        Ok(skills) => skills,
-        Err(error) => {
-            eprintln!("rin: cannot list skills: {error}");
-            return Vec::new();
-        }
-    };
-    let mut by_name = BTreeMap::new();
-    for skill in skills {
-        by_name.insert(skill.name.to_lowercase(), skill);
-    }
-    by_name.into_values().collect()
-}
 
 pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandidate> {
     let query = query.to_lowercase();
@@ -59,17 +42,6 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
 
 /// First line prefix of an element body that injected one loaded skill.
 pub(super) const SKILL_DETAILS_PREFIX: &str = "Skill: `";
-
-pub(super) fn skill_context_body(skill: &Skill, content: &str) -> String {
-    format!(
-        "{SKILL_DETAILS_PREFIX}{}`\nPath: `{}`\n\n{}",
-        skill.name,
-        skill.path.display(),
-        content.trim()
-    )
-    .trim()
-    .to_string()
-}
 
 pub(super) fn queue_content(text: &str) -> InputContent {
     match build_queue_content(text) {
@@ -215,7 +187,7 @@ impl RinView {
     pub(super) fn on_input_event(
         &mut self,
         input: &Entity<TextareaState>,
-        window: &mut Window,
+        window: &Window,
         event: &InputEvent,
         cx: &mut Context<'_, Self>,
     ) {
@@ -223,8 +195,9 @@ impl RinView {
             InputEvent::Change => {
                 self.slash.selected = 0;
                 self.slash.dismissed = false;
-                let text = input.read(cx).value();
-                self.session.input = text.to_string();
+                let text = input.read(cx).value().to_string();
+                self.session.input.clone_from(&text);
+                self.send_command(CommandBody::SetQueue { text: text.clone() }, cx);
                 let content = queue_content(&text);
                 if let Err(error) = input.update(cx, |state, cx| state.set_tokens(content, cx)) {
                     eprintln!("rin: queue token sync skipped: {error}");
@@ -242,7 +215,6 @@ impl RinView {
             }
             InputEvent::Blur => {
                 self.slash.dismissed = true;
-                self.save_current_session(cx);
                 cx.notify();
             }
             InputEvent::Focus => {
@@ -378,27 +350,6 @@ impl RinView {
         cx.notify();
     }
 
-    pub(super) fn replace_queue_input(
-        &mut self,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.session.input = text.to_string();
-        let content = queue_content(text);
-        self.input.update(cx, |state, cx| {
-            state.set_value(content, window, cx);
-        });
-        self.slash.selected = 0;
-        self.slash.dismissed = true;
-        self.refresh_tail_item(CONTEXT_INPUT_ITEM);
-    }
-
-    pub(super) fn refresh_skills(&mut self) {
-        self.slash.skills = load_skills(&self.session.front.projects);
-        self.slash.selected = 0;
-    }
-
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -460,12 +411,13 @@ impl RinView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.session.front.input_lock = match self.session.front.input_lock {
+        let input_lock = match self.session.front.input_lock {
             InputLock::Open => InputLock::HalfOpen,
             InputLock::HalfOpen => InputLock::Closed,
             InputLock::Closed => InputLock::Open,
         };
-        self.save_current_session(cx);
+        self.session.front.input_lock = input_lock;
+        self.send_command(CommandBody::SetInputLock { input_lock }, cx);
         cx.notify();
     }
 
@@ -475,39 +427,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.compact_stream.is_some() {
-            self.cancel_compact_stream();
-            self.input.update(cx, |state, cx| state.focus(window, cx));
-            return;
-        }
-        if self.live.is_some() {
-            self.stop_stream(cx);
-            self.input.update(cx, |state, cx| state.focus(window, cx));
-            return;
-        }
-        if self.is_retrying() {
-            self.cancel_retry(cx);
-            self.input.update(cx, |state, cx| state.focus(window, cx));
-            return;
-        }
-        if self.pending_question.is_some() || self.conversation_len() == 0 {
-            return;
-        }
-        self.commit_edit(cx);
-        self.clear_error();
-        self.retry = None;
-        let queue = self.input.read(cx).value().to_string();
-        let round = self
-            .session
-            .elements
-            .iter()
-            .filter_map(|element| element.round)
-            .max()
-            .unwrap_or(1);
-        let messages = build_chat_messages(&self.session);
-        if self.send_chat(messages, round, queue, window, cx) {
-            self.save_current_session(cx);
-        }
+        self.toggle_play(window, cx);
         self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -597,18 +517,14 @@ impl RinView {
             return true;
         }
         if !images.is_empty() {
-            let mut changed = false;
             for image in images {
-                match attach_image_bytes(image.bytes()) {
-                    Ok(attachment) => {
-                        if self.push_pending_attachment(attachment) {
-                            changed = true;
-                        }
-                    }
-                    Err(error) => self.show_error(error, cx),
-                }
+                self.send_command(
+                    CommandBody::AttachImage {
+                        bytes: image.bytes().to_vec(),
+                    },
+                    cx,
+                );
             }
-            self.finish_pending_attachment_change(changed, cx);
             return true;
         }
         for text in texts {
@@ -621,50 +537,14 @@ impl RinView {
     }
 
     pub(super) fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<'_, Self>) {
-        let mut changed = false;
         for path in paths {
-            match attach_file(path) {
-                Ok(attachment) => {
-                    if self.push_pending_attachment(attachment) {
-                        changed = true;
-                    }
-                }
-                Err(error) => self.show_error(error, cx),
-            }
-        }
-        self.finish_pending_attachment_change(changed, cx);
-    }
-
-    pub(super) fn push_pending_attachment(&mut self, attachment: Attachment) -> bool {
-        if self
-            .pending_attachments
-            .iter()
-            .any(|existing| existing.path == attachment.path)
-        {
-            return false;
-        }
-        self.pending_attachments.push(attachment);
-        true
-    }
-
-    pub(super) fn finish_pending_attachment_change(
-        &self,
-        changed: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if changed {
-            self.refresh_tail_item(CONTEXT_INPUT_ITEM);
-            self.follow_tail();
-            cx.notify();
+            self.send_command(CommandBody::AttachFile { path: path.clone() }, cx);
         }
     }
 
     pub(super) fn remove_pending_attachment(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        if index < self.pending_attachments.len() {
-            self.pending_attachments.remove(index);
-            self.refresh_tail_item(CONTEXT_INPUT_ITEM);
-            cx.notify();
-        }
+        self.send_command(CommandBody::RemoveAttachment { index }, cx);
+        cx.notify();
     }
 
     pub(super) fn on_begin_edit(
@@ -735,8 +615,8 @@ impl RinView {
         let text = editor.input.read(cx).value().to_string();
         match editor.target {
             EditTarget::Element(index) => {
-                self.replace_context_body(index, text);
-                self.save_current_session(cx);
+                self.replace_context_body(index, text.clone());
+                self.send_command(CommandBody::SetElementBody { index, body: text }, cx);
             }
         }
         self.follow_tail();
@@ -753,40 +633,15 @@ impl RinView {
         }
     }
 
-    pub(super) fn submit_pending_answer(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn submit_pending_answer(&mut self, _window: &Window, cx: &mut Context<'_, Self>) {
         let Some(answer) = self.answer_text(cx) else {
             return;
         };
         self.commit_edit(cx);
-        self.clear_error();
-        self.retry = None;
-        let round = self
-            .pending_question
-            .as_ref()
-            .and_then(|pending| self.session.elements.get(pending.element))
-            .and_then(|element| element.round)
-            .unwrap_or_else(|| self.session.next_round());
-        let timing = self.next_user_timing();
-        let gap_hint = time_gap_hint(timing);
-        let answer_body = answer;
-        let mut messages = build_chat_messages(&self.session);
-        if let Some(hint) = &gap_hint {
-            messages.push(ChatMessage::system(hint));
-        }
-        messages.push(ChatMessage::user(&answer_body, &[]));
-        let queue = self.input.read(cx).value().to_string();
-        if self.send_chat(messages, round, queue, window, cx) {
-            if let Some(hint) = gap_hint {
-                self.append_context_element(ElementKind::Hint, None, hint);
-            }
-            self.append_context_element_with(
-                Element::new(ElementKind::Answer, Some(round), answer_body).with_timing(timing),
-            );
-            self.pending_question = None;
-            self.selected_options.clear();
-            self.save_current_session(cx);
-            self.maybe_start_title_stream(window, cx);
-        }
+        self.clear_error(cx);
+        self.send_command(CommandBody::AnswerQuestion { body: answer }, cx);
+        self.selected_options.clear();
+        cx.notify();
     }
 
     pub(super) fn render_slash_menu(

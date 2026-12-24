@@ -1,41 +1,23 @@
-//! Opening context loading from a built-in prompt, global and project `AGENTS.md` files and skill indexes.
+//! Opening context loading from the built-in prompt, `AGENTS.md` files and skill indexes.
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use rin_core::directories::is_ssh_directory;
+use rin_core::{Element, ElementKind, Skill};
 use serde::Deserialize;
-
-use crate::directories::is_ssh_directory;
-use crate::document::{Element, ElementKind};
 
 /// File name of a skill entry inside a skill folder.
 const SKILL_FILE: &str = "SKILL.md";
 
-/// One skill discovered in a skills directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skill {
-    /// Skill name from front matter, or its folder or file name.
-    pub name: String,
-    /// Short description from the skill front matter.
-    pub description: String,
-    /// Path to the skill Markdown file.
-    pub path: PathBuf,
-}
-
-impl Skill {
-    /// Reads the skill Markdown file.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error when the skill file cannot be read.
-    pub fn content(&self) -> io::Result<String> {
-        fs::read_to_string(&self.path)
-    }
+/// Reads the skill Markdown file.
+pub fn skill_content(skill: &Skill) -> io::Result<String> {
+    fs::read_to_string(&skill.path)
 }
 
 /// Built-in system prompt added before loaded project instructions.
-const DEFAULT_PROMPT: &str = include_str!("../../../DEFAULT_PROMPT.md");
+const DEFAULT_PROMPT: &str = include_str!("../../../../DEFAULT_PROMPT.md");
 
 /// Front matter keys read from a skill file.
 #[derive(Default, Deserialize)]
@@ -284,8 +266,8 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_PROMPT, build_opening, build_project_opening, list_skills};
-    use crate::document::ElementKind;
+    use super::{DEFAULT_PROMPT, build_opening, build_project_opening, list_skills, skill_content};
+    use rin_core::ElementKind;
     use std::fs;
     use std::path::Path;
     use tempfile::tempdir;
@@ -404,7 +386,11 @@ mod tests {
         assert_eq!(skills[0].description, "Global beta skill");
         assert_eq!(skills[1].description, "Project alpha skill");
         assert!(skills[0].path.ends_with("beta/SKILL.md"));
-        assert!(skills[1].content().expect("content").contains("# alpha"));
+        assert!(
+            skill_content(&skills[1])
+                .expect("content")
+                .contains("# alpha")
+        );
 
         let empty = list_skills(&[], None).expect("no skills");
         assert_eq!(empty, Vec::new());
