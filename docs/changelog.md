@@ -20,6 +20,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Show `--help` and command-line errors on Windows when started from a terminal
+- Align the preparing status row with the context rows above the Tail additions line
 
 ## [0.2.0] - 2026-12-23
 

@@ -7574,7 +7574,7 @@ impl RinView {
             .w_full()
             .pt(s.px(10.))
             .pb(s.px(6.))
-            .pl(s.px(8.))
+            .pl(s.px(6.))
             .pr(s.px(16.))
             .when_some(status, |tail, text| {
                 tail.child(div().mb(s.px(6.)).child(Self::preparing_row(s, &text)))
@@ -7586,7 +7586,7 @@ impl RinView {
     /// Builds the collapsed-row preparing hint shown above the tail divider.
     fn preparing_row(s: Scale, text: &str) -> AnyElement {
         let spinner = icons::circle_notch()
-            .size(s.px(11.))
+            .size(s.px(14.))
             .text_color(rgb(theme::accent()))
             .with_timed_transformation(
                 TimedTransformation::rotation(PREPARING_SPIN, Transformation::default())
@@ -7599,21 +7599,39 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(4.))
             .w_full()
             .min_w_0()
             .h(s.px(18.))
-            .child(spinner)
-            .child(chevron)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(s.px(28.))
+                    .child(spinner),
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
+                    .gap(s.px(5.))
+                    .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(Self::preparing_text(s, text))
-                    .child(Self::preparing_dots(s)),
+                    .child(chevron)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Self::preparing_text(s, text))
+                            .child(Self::preparing_dots(s)),
+                    ),
             )
             .into_any_element()
     }
