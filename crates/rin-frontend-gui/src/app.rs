@@ -76,7 +76,9 @@ mod window;
 use self::context::context_list_for;
 use self::input::{load_skills, queue_content};
 use self::sessions::pinned_directories_or_error;
-use self::window::{initial_window_state, normalized_zoom, take_debug_resume, window_metrics};
+#[cfg(debug_assertions)]
+use self::window::take_debug_resume;
+use self::window::{initial_window_state, normalized_zoom, window_metrics};
 
 /// Scale multiplier applied per whole wheel step.
 const ZOOM_STEP: f32 = 1.1;
