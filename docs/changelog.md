@@ -20,6 +20,7 @@ All notable changes to this project will be documented in this file.
 - Move compaction triggering, transcript building and summary generation into the backend
 - Rename the DeepSeek Flash model id to `deepseek-flash`
 - Set the Kimi context windows to 1M for K3 and K3.1 Pro and 256K for K2.6 and K2.7 Code
+- Tell the model to end the input queue with `;;` so the last message sends automatically
 
 ### Fixed
 

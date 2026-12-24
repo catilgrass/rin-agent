@@ -207,11 +207,11 @@ fn queue_read_spec() -> ToolSpec {
 fn queue_write_spec() -> ToolSpec {
     ToolSpec {
         name: "queue_write".to_string(),
-        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to /keep segments, or requires confirmation. A backslash before ;; or /keep escapes the token so it is sent as literal text.".to_string(),
+        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to `/keep` segments, or requires confirmation. A backslash before `;;` or `/keep` escapes the token so it is sent as literal text. An unescaped `;;` separates queued messages. After a round finishes, the next segment is sent automatically only while another non-empty segment follows or when the queue ends with `;;`, so end the queue with `;;` to ensure the last message is sent automatically.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "content": {"type": "string", "description": "Complete replacement queue text."}
+                "content": {"type": "string", "description": "Complete replacement queue text. End it with `;;` so the last queued message is sent automatically."}
             },
             "required": ["content"]
         }),
@@ -378,6 +378,25 @@ mod tests {
         let note = workspace_note_for(&projects, &modern).expect("note");
         assert!(note.contains("PowerShell 7+"));
         assert!(!note.contains("heredoc"));
+    }
+
+    #[test]
+    fn tells_the_model_to_end_the_queue_with_a_breakpoint() {
+        let specs = definitions(Permission::ReadOnly, &[]);
+        let queue_write = specs
+            .iter()
+            .find(|spec| spec.name == "queue_write")
+            .expect("queue write tool");
+        assert!(queue_write.description.contains("end the queue with `;;`"));
+        assert!(queue_write.description.contains("last message"));
+        let content = queue_write
+            .parameters
+            .get("properties")
+            .and_then(|properties| properties.get("content"))
+            .and_then(|content| content.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .expect("content description");
+        assert!(content.contains("`;;`"));
     }
 
     #[test]
