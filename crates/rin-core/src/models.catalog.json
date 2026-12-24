@@ -82,21 +82,6 @@
           "id": "kimi-k3",
           "name": "Kimi K3",
           "context_window": 1048576
-        },
-        {
-          "id": "kimi-k2.7-code",
-          "name": "Kimi K2.7 Code",
-          "context_window": 262144
-        },
-        {
-          "id": "kimi-k2.7-code-highspeed",
-          "name": "Kimi K2.7 Code Highspeed",
-          "context_window": 262144
-        },
-        {
-          "id": "kimi-k2.6",
-          "name": "Kimi K2.6",
-          "context_window": 262144
         }
       ]
     },
@@ -122,21 +107,6 @@
           "id": "kimi-k3",
           "name": "Kimi K3",
           "context_window": 1048576
-        },
-        {
-          "id": "kimi-k2.7-code",
-          "name": "Kimi K2.7 Code",
-          "context_window": 262144
-        },
-        {
-          "id": "kimi-k2.7-code-highspeed",
-          "name": "Kimi K2.7 Code Highspeed",
-          "context_window": 262144
-        },
-        {
-          "id": "kimi-k2.6",
-          "name": "Kimi K2.6",
-          "context_window": 262144
         }
       ]
     },

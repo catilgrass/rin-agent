@@ -9,6 +9,10 @@ All notable changes to this project will be documented in this file.
 - Move session, model, MCP, pinned-directory, attachment and UI-state storage into the backend
 - Use one persistent loopback connection with backend-owned commands and events, bumping the protocol to version 19 so mismatched frontends and backends refuse to connect
 
+### Removed
+
+- Remove the deprecated Kimi K2.6, K2.7 Code and K2.7 Code Highspeed seed models
+
 ### Fixed
 
 - Keep the message input cursor and selection stable while typing and applying backend queue updates
