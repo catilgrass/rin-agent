@@ -76,7 +76,11 @@ fn dispatch(cli: &Cli) -> ExitCode {
 fn run_frontend(frontend: Frontend, host: IpAddr, port: u16, window_style: WindowStyle) {
     match frontend {
         Frontend::Gui => rin_frontend_gui::run(host, port, window_style),
-        Frontend::Tui => rin_frontend_tui::run(host, port),
+        Frontend::Tui => {
+            #[cfg(windows)]
+            console::attach_terminal_console();
+            rin_frontend_tui::run(host, port);
+        }
         // The backend-only path returns before this, and `Cli::parse` rejects `disable` with no
         // backend.
         Frontend::Disable => {}

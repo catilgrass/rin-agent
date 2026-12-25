@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - Pick directories from the backend in a dedicated window when the backend is remote, with main-window controls, breadcrumb jumps, a parent entry and confirm or cancel buttons
 - Upload pasted and attached files to remote backends and fetch image previews from the backend
+- Add the full-screen terminal frontend with the context transcript, input queue, sessions, models, MCP servers, permissions, usage, project indexes, help and remote attachment previews
 
 ### Changed
 
