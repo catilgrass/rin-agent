@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - Use one persistent loopback connection with backend-owned commands and events, bumping the protocol to version 19 so mismatched frontends and backends refuse to connect
 - Remove the SSH address hint from the pinned directory form
 - Store window bounds, zoom, theme and column width on the frontend and keep only the last session on the backend
+- Shorten Linux home directory prefixes to `~` and show the end of long directory paths in the GUI top bar and pinned-directory list
 
 ### Removed
 

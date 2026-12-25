@@ -525,3 +525,27 @@ fn scrolls_to_keep_the_input_box_share() {
     assert_eq!(share_scroll(viewport, cut, 1.0), px(40.));
     assert_eq!(share_scroll(viewport, full, 0.5), px(-70.));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shortens_home_prefix_in_directory_labels() {
+    use super::shorten_home;
+    use std::path::Path;
+
+    let home = Path::new("/home/user");
+    assert_eq!(
+        shorten_home("/home/user/Projects/rin", Some(home)),
+        "~/Projects/rin"
+    );
+    assert_eq!(shorten_home("/home/user", Some(home)), "~");
+    assert_eq!(
+        shorten_home("/home/user2/rin", Some(home)),
+        "/home/user2/rin"
+    );
+    assert_eq!(shorten_home("/tmp/rin", Some(home)), "/tmp/rin");
+    assert_eq!(shorten_home("/home/user/rin", None), "/home/user/rin");
+    assert_eq!(
+        shorten_home("/home/user/rin", Some(Path::new(""))),
+        "/home/user/rin"
+    );
+}

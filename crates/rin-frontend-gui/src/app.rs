@@ -1113,6 +1113,33 @@ impl Render for RinView {
     }
 }
 
+/// Formats a directory path for display, shortening the Linux home prefix to `~`.
+fn display_path_label(path: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        shorten_home(path, rin_core::home_dir().as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        path.to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shorten_home(path: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return path.to_string();
+    };
+    let Ok(rest) = Path::new(path).strip_prefix(home) else {
+        return path.to_string();
+    };
+    if rest.as_os_str().is_empty() {
+        "~".to_string()
+    } else {
+        format!("~/{}", rest.display())
+    }
+}
+
 /// Formats an elapsed duration as `M:SS`, or `H:MM:SS` from one hour.
 fn format_elapsed(elapsed: Duration) -> String {
     let total = elapsed.as_secs();

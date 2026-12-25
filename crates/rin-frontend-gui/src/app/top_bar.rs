@@ -442,7 +442,14 @@ impl RinView {
                             .build(window, cx)
                     })
                     .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
-                    .child(div().min_w_0().truncate().child(project.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(SharedString::from(display_path_label(project))),
+                    )
                     .child(remove)
             });
         div()

@@ -1018,11 +1018,13 @@ impl RinView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
                         .font_family(mono.clone())
                         .text_size(s.px(10.5))
                         .text_color(rgb(theme::fg_dim()))
-                        .child(path.clone()),
+                        .child(SharedString::from(display_path_label(path))),
                 );
             let remove = Self::small_icon_button(
                 s,
