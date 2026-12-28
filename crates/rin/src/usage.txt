@@ -8,6 +8,14 @@ Options:
         Interface to open. `gui` is the window interface, `tui` is the
         terminal interface and `disable` runs no frontend. Default: `gui`.
 
+  --gui
+        Shorthand for `--frontend=gui`. Cannot be combined with `--tui` or
+        `--frontend`.
+
+  --tui
+        Shorthand for `--frontend=tui`. Cannot be combined with `--gui` or
+        `--frontend`.
+
   --backend[=<true|false|ip>]
         Control the backend. A bare `--backend` with no `--frontend` runs only
         the backend. `true` and `false` choose whether this process runs the

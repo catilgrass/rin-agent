@@ -181,16 +181,18 @@ impl Command {
     pub fn parse(args: &[String]) -> Result<Self, CliError> {
         // UNWRAP: every option returns `Parsed`, whether given or absent, and none is required,
         // so the picker can only produce a value for each slot.
-        let (help, frontend, backend, host, port, no_token_auth, window_style, unmatched) = args
-            .pick(arg![help: Flag, 'h'])
-            .pick(arg![frontend: RawValue])
-            .pick(arg![backend: RawValue])
-            .pick(arg![host: RawValue])
-            .pick(arg![port: RawValue])
-            .pick(arg![no_token_auth: Flag])
-            .pick(arg![window_style: RawValue])
-            .pick(&UNMATCHED)
-            .unwrap();
+        let (help, frontend, gui, tui, backend, host, port, no_token_auth, window_style, unmatched) =
+            args.pick(arg![help: Flag, 'h'])
+                .pick(arg![frontend: RawValue])
+                .pick(arg![gui: Flag])
+                .pick(arg![tui: Flag])
+                .pick(arg![backend: RawValue])
+                .pick(arg![host: RawValue])
+                .pick(arg![port: RawValue])
+                .pick(arg![no_token_auth: Flag])
+                .pick(arg![window_style: RawValue])
+                .pick(&UNMATCHED)
+                .unwrap();
 
         // Asking for help must not fail on the rest of the command line.
         if help.bool() {
@@ -241,6 +243,7 @@ impl Command {
             })?),
         };
 
+        let frontend = select_frontend(frontend, gui.bool(), tui.bool())?;
         let (frontend, backend, external) = resolve(frontend, backend)?;
         let host = external.unwrap_or(host);
 
@@ -252,6 +255,25 @@ impl Command {
             token_auth: !no_token_auth.bool(),
             window_style,
         }))
+    }
+}
+
+fn select_frontend(
+    frontend: Option<Frontend>,
+    gui: bool,
+    tui: bool,
+) -> Result<Option<Frontend>, CliError> {
+    match (frontend, gui, tui) {
+        (_, true, true) => Err(CliError::new("`--gui` and `--tui` are mutually exclusive")),
+        (Some(_), true, false) => Err(CliError::new(
+            "`--gui` and `--frontend` are mutually exclusive",
+        )),
+        (Some(_), false, true) => Err(CliError::new(
+            "`--tui` and `--frontend` are mutually exclusive",
+        )),
+        (None, true, false) => Ok(Some(Frontend::Gui)),
+        (None, false, true) => Ok(Some(Frontend::Tui)),
+        (frontend, false, false) => Ok(frontend),
     }
 }
 
@@ -328,6 +350,10 @@ mod tests {
             parse_command(&["--help", "--frontend=web"]),
             Ok(Command::Help)
         );
+        assert_eq!(
+            parse_command(&["--help", "--gui", "--tui"]),
+            Ok(Command::Help)
+        );
     }
 
     #[test]
@@ -399,6 +425,58 @@ mod tests {
 
         let cli = parse(&["--frontend=tui", "--backend=false"]).expect("parses");
         assert_eq!(cli, defaults(Frontend::Tui, false));
+    }
+
+    #[test]
+    fn gui_and_tui_select_the_frontend() {
+        assert_eq!(
+            parse(&["--gui"]).expect("parses"),
+            defaults(Frontend::Gui, true)
+        );
+        assert_eq!(
+            parse(&["--tui"]).expect("parses"),
+            defaults(Frontend::Tui, true)
+        );
+        assert_eq!(
+            parse(&["--tui", "--backend=false"]).expect("parses"),
+            defaults(Frontend::Tui, false)
+        );
+        assert_eq!(
+            parse(&["--gui", "--backend", "10.0.0.5"]).expect("parses"),
+            Cli {
+                frontend: Frontend::Gui,
+                backend: false,
+                host: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                ..defaults(Frontend::Gui, false)
+            }
+        );
+    }
+
+    #[test]
+    fn frontend_selectors_are_mutually_exclusive() {
+        for args in [["--gui", "--tui"], ["--tui", "--gui"]] {
+            let error = parse(&args).expect_err("rejects");
+            assert_eq!(
+                error.to_string(),
+                "`--gui` and `--tui` are mutually exclusive"
+            );
+        }
+
+        for args in [["--gui", "--frontend=gui"], ["--frontend=tui", "--gui"]] {
+            let error = parse(&args).expect_err("rejects");
+            assert_eq!(
+                error.to_string(),
+                "`--gui` and `--frontend` are mutually exclusive"
+            );
+        }
+
+        for args in [["--tui", "--frontend=tui"], ["--frontend=gui", "--tui"]] {
+            let error = parse(&args).expect_err("rejects");
+            assert_eq!(
+                error.to_string(),
+                "`--tui` and `--frontend` are mutually exclusive"
+            );
+        }
     }
 
     #[test]
