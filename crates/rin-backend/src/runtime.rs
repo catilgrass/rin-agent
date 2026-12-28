@@ -13,6 +13,7 @@
     clippy::missing_const_for_fn
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,16 +21,20 @@ use std::time::{Duration, Instant};
 
 use rin_core::queue::{should_auto_send, take_lead};
 use rin_core::{
-    ChatMessage, ChatRequest, CommandBody, CompactRequest, CompleteRequest, DeltaKind, Element,
-    ElementKind, EventBody, ForkInfo, Message, READ_BEFORE_WRITE_HINT, Session, SessionChange,
-    Timing, hint_body, is_read_before_write_failure, now_ms, strip_ansi, strip_dsml_markup,
-    tool_result_body,
+    COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, CommandBody, CompactRequest,
+    CompleteRequest, DeltaKind, Element, ElementKind, EventBody, ForkInfo, MCP_LOADED_HINT_PREFIX,
+    MCP_UNLOADED_HINT_PREFIX, McpRef, Message, PROJECT_LOADED_HINT_PREFIX,
+    PROJECT_UNLOADED_HINT_PREFIX, READ_BEFORE_WRITE_HINT, Session, SessionChange, Timing,
+    hint_body, is_read_before_write_failure, now_ms, split_hint_body, strip_ansi,
+    strip_dsml_markup, tool_result_body,
 };
 
 use crate::agent::{self, RunOutcome, StreamControl};
+use crate::mcp;
 use crate::server::{SharedConnections, SharedState, broadcast, lock};
 use crate::state::AppState;
-use crate::storage::opening::skill_content;
+use crate::storage::Storage;
+use crate::storage::opening::{build_opening, default_prompt_element, skill_content};
 use crate::storage::session_state;
 use crate::storage::sessions::{
     archive_session, list_sessions, rename_session, save_session, session_relative_path,
@@ -44,6 +49,16 @@ const IDLE_TIME_HINT_MS: u64 = 300_000;
 const TITLE_SYSTEM_PROMPT: &str = "You name chat sessions. Reply with a short plain-text title of at most six words. No quotes, no trailing punctuation, no explanation.";
 const TITLE_MAX_CHARS: usize = 48;
 const TITLE_EXCERPT_CHARS: usize = 4000;
+/// Number of recent context elements kept after compaction.
+const RECENT_ELEMENTS_MAX: usize = 10;
+/// Characters kept from the tail of a long terminal tool result in recent context.
+const RECENT_TERMINAL_OUTPUT_CHARS: usize = 2000;
+/// Marker replacing the removed beginning of a long terminal output.
+const EARLIER_TERMINAL_OUTPUT_REMOVED: &str = "[earlier terminal output removed]";
+/// Title of the trailing hint that announces a compacted context.
+const COMPACTED_NOTICE_TITLE: &str = "Context compacted";
+/// Body of the trailing hint that announces a compacted context.
+const COMPACTED_NOTICE_BODY: &str = "The conversation was compacted. Earlier content has been removed and replaced by the summary above. Continue from the summary and the recent context.";
 
 /// Outcome of one runtime command.
 pub struct RuntimeOutcome {
@@ -1062,7 +1077,15 @@ fn apply_compaction_summary(
         },
         |stem| stem.to_string_lossy().into_owned(),
     );
-    let compacted = compacted_session(&session, summary, name, parent, session.input.clone());
+    let opening = reload_compacted_opening(&session, &storage);
+    let compacted = compacted_session(
+        &session,
+        summary,
+        name,
+        parent,
+        session.input.clone(),
+        opening,
+    );
     let archived = match archive_session(path) {
         Ok(archived) => archived,
         Err(message) => {
@@ -1138,6 +1161,7 @@ fn compacted_session(
     name: String,
     parent: String,
     input: String,
+    opening: Vec<Element>,
 ) -> Session {
     let round = session
         .elements
@@ -1145,17 +1169,7 @@ fn compacted_session(
         .filter_map(|element| element.round)
         .max()
         .unwrap_or(0);
-    let opening: Vec<Element> = session
-        .elements
-        .iter()
-        .take_while(|element| {
-            matches!(
-                element.kind,
-                ElementKind::System | ElementKind::Skills | ElementKind::Mcp
-            )
-        })
-        .cloned()
-        .collect();
+    let recent = recent_context_elements(session);
     let mut compacted = Session::new(session.front.clone());
     compacted.input = input;
     compacted.front.desc = Some(name);
@@ -1164,9 +1178,140 @@ fn compacted_session(
     compacted.push(
         ElementKind::Hint,
         Some(1),
-        hint_body(rin_core::COMPACTED_CONTEXT_TITLE, summary),
+        hint_body(COMPACTED_CONTEXT_TITLE, summary),
+    );
+    compacted.elements.extend(recent);
+    compacted.push(
+        ElementKind::Hint,
+        Some(1),
+        hint_body(COMPACTED_NOTICE_TITLE, COMPACTED_NOTICE_BODY),
     );
     compacted
+}
+
+/// Reloads opening instructions, skills and active MCP usage for a compacted session.
+fn reload_compacted_opening(session: &Session, storage: &Storage) -> Vec<Element> {
+    let mut opening = match build_opening(&session.front.projects, storage.home()) {
+        Ok(elements) => elements,
+        Err(error) => {
+            eprintln!("rin: backend: cannot reload opening context: {error}");
+            vec![default_prompt_element()]
+        }
+    };
+    let previous = mcp_usage_bodies(session);
+    for name in session.mcp_servers() {
+        if !mcp::server_exists(storage, &name) {
+            continue;
+        }
+        let body = mcp::usage_for_server(storage, &name, &session.front.projects).unwrap_or_else(
+            |error| {
+                previous.get(&name).cloned().unwrap_or_else(|| {
+                    format!("MCP server `{name}` is currently unavailable: {error}")
+                })
+            },
+        );
+        opening.push(Element::new(ElementKind::Mcp, None, body).with_mcp(McpRef { server: name }));
+    }
+    opening
+}
+
+/// Collects the last body of each MCP server from legacy elements and tail hints.
+fn mcp_usage_bodies(session: &Session) -> BTreeMap<String, String> {
+    let mut bodies = BTreeMap::new();
+    for element in &session.elements {
+        let Some(reference) = &element.mcp else {
+            continue;
+        };
+        match element.kind {
+            ElementKind::Mcp => {
+                bodies.insert(reference.server.clone(), element.body.clone());
+            }
+            ElementKind::Hint => {
+                let (title, detail) = split_hint_body(&element.body);
+                if title.starts_with(MCP_UNLOADED_HINT_PREFIX) {
+                    bodies.remove(&reference.server);
+                } else if title.starts_with(MCP_LOADED_HINT_PREFIX) && !detail.is_empty() {
+                    bodies.insert(reference.server.clone(), detail.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    bodies
+}
+
+/// Returns the recent elements preserved after compaction with long terminal output trimmed.
+fn recent_context_elements(session: &Session) -> Vec<Element> {
+    let history: Vec<&Element> = session
+        .elements
+        .iter()
+        .skip_while(|element| {
+            matches!(
+                element.kind,
+                ElementKind::System | ElementKind::Skills | ElementKind::Mcp
+            )
+        })
+        .filter(|element| !is_compaction_scaffold(element) && !is_reloadable_state_hint(element))
+        .collect();
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let mut start = history.len().saturating_sub(RECENT_ELEMENTS_MAX);
+    while start > 0 && matches!(history[start].kind, ElementKind::ToolResult) {
+        start -= 1;
+    }
+    history[start..]
+        .iter()
+        .map(|element| trim_recent_terminal_output((*element).clone()))
+        .collect()
+}
+
+/// Returns whether a hint is the summary or notice a previous compaction appended.
+fn is_compaction_scaffold(element: &Element) -> bool {
+    if element.kind != ElementKind::Hint {
+        return false;
+    }
+    let (title, _) = split_hint_body(&element.body);
+    title == COMPACTED_CONTEXT_TITLE || title == COMPACTED_NOTICE_TITLE
+}
+
+/// Returns whether a project or MCP state hint is rebuilt into the opening by compaction.
+fn is_reloadable_state_hint(element: &Element) -> bool {
+    if element.kind != ElementKind::Hint {
+        return false;
+    }
+    let (title, _) = split_hint_body(&element.body);
+    [
+        PROJECT_LOADED_HINT_PREFIX,
+        PROJECT_UNLOADED_HINT_PREFIX,
+        MCP_LOADED_HINT_PREFIX,
+        MCP_UNLOADED_HINT_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| title.starts_with(prefix))
+}
+
+/// Trims the beginning of a long terminal result while keeping its summary and tail.
+fn trim_recent_terminal_output(mut element: Element) -> Element {
+    if element.kind != ElementKind::ToolResult {
+        return element;
+    }
+    let Some((summary, output)) = element.body.split_once('\n') else {
+        return element;
+    };
+    if summary.split_whitespace().next() != Some("terminal") {
+        return element;
+    }
+    let count = output.chars().count();
+    if count <= RECENT_TERMINAL_OUTPUT_CHARS {
+        return element;
+    }
+    let tail: String = output
+        .chars()
+        .skip(count - RECENT_TERMINAL_OUTPUT_CHARS)
+        .collect();
+    element.body = format!("{summary}\n{EARLIER_TERMINAL_OUTPUT_REMOVED}\n{tail}");
+    element
 }
 
 fn conversation_excerpt(session: &Session) -> String {
@@ -1796,5 +1941,230 @@ impl Emitter for BufferEmitter {
 
     fn confirm(&mut self, _title: &str, _detail: &str) -> Result<Decision, String> {
         Ok(Decision::Deny)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED,
+        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, reload_compacted_opening,
+    };
+    use crate::storage::Storage;
+    use rin_core::{
+        COMPACTED_CONTEXT_TITLE, Element, ElementKind, MCP_LOADED_HINT_PREFIX, MCP_MANAGER_NAME,
+        McpRef, PROJECT_LOADED_HINT_PREFIX, Session, hint_body, split_hint_body,
+    };
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn element(kind: ElementKind, body: &str) -> Element {
+        Element::new(kind, None, body)
+    }
+
+    fn opening_elements() -> Vec<Element> {
+        vec![
+            element(ElementKind::System, "default prompt"),
+            element(ElementKind::System, "project agents"),
+            element(ElementKind::Skills, "project skills"),
+        ]
+    }
+
+    #[test]
+    fn compaction_orders_opening_summary_recent_and_notice() {
+        let mut session = Session {
+            elements: opening_elements(),
+            ..Session::default()
+        };
+        session
+            .elements
+            .push(element(ElementKind::User, "old user"));
+        session
+            .elements
+            .push(element(ElementKind::Assistant, "old assistant"));
+        for index in 1..=8 {
+            session.elements.push(element(
+                if index % 2 == 0 {
+                    ElementKind::Assistant
+                } else {
+                    ElementKind::User
+                },
+                &format!("recent {index}"),
+            ));
+        }
+        let long_output = format!(
+            "REMOVED_PREFIX{}",
+            "x".repeat(RECENT_TERMINAL_OUTPUT_CHARS + 500)
+        );
+        session.elements.push(element(
+            ElementKind::ToolResult,
+            &format!("terminal echo big, exit 0\n{long_output}"),
+        ));
+        session
+            .elements
+            .push(element(ElementKind::Assistant, "final answer"));
+        let compacted = compacted_session(
+            &session,
+            "handoff summary",
+            "name".to_string(),
+            "parent".to_string(),
+            String::new(),
+            opening_elements(),
+        );
+        assert_eq!(&compacted.elements[..3], &opening_elements()[..]);
+        let (title, detail) = split_hint_body(&compacted.elements[3].body);
+        assert_eq!(title, COMPACTED_CONTEXT_TITLE);
+        assert_eq!(detail, "handoff summary");
+        let recent = &compacted.elements[4..compacted.elements.len() - 1];
+        assert_eq!(recent.len(), 10);
+        assert_eq!(recent[0].body, "recent 1");
+        assert_eq!(recent.last().expect("last recent").body, "final answer");
+        let terminal = recent
+            .iter()
+            .find(|element| element.kind == ElementKind::ToolResult)
+            .expect("terminal result");
+        assert!(terminal.body.starts_with("terminal echo big, exit 0\n"));
+        assert!(terminal.body.contains(EARLIER_TERMINAL_OUTPUT_REMOVED));
+        assert!(!terminal.body.contains("REMOVED_PREFIX"));
+        let tail_chars = terminal
+            .body
+            .split_once(EARLIER_TERMINAL_OUTPUT_REMOVED)
+            .expect("marker")
+            .1
+            .trim_start_matches('\n')
+            .chars()
+            .count();
+        assert_eq!(tail_chars, RECENT_TERMINAL_OUTPUT_CHARS);
+        let notice = compacted.elements.last().expect("compaction notice");
+        let (title, detail) = split_hint_body(&notice.body);
+        assert_eq!(title, COMPACTED_NOTICE_TITLE);
+        assert_eq!(detail, COMPACTED_NOTICE_BODY);
+    }
+
+    #[test]
+    fn compaction_filters_previous_compaction_scaffolding() {
+        let mut session = Session {
+            elements: opening_elements(),
+            ..Session::default()
+        };
+        session.elements.push(element(
+            ElementKind::Hint,
+            &hint_body(COMPACTED_CONTEXT_TITLE, "old summary"),
+        ));
+        session
+            .elements
+            .push(element(ElementKind::User, "after old summary"));
+        session.elements.push(element(
+            ElementKind::Hint,
+            &hint_body(COMPACTED_NOTICE_TITLE, COMPACTED_NOTICE_BODY),
+        ));
+        session
+            .elements
+            .push(element(ElementKind::Assistant, "latest reply"));
+        let compacted = compacted_session(
+            &session,
+            "new summary",
+            "name".to_string(),
+            "parent".to_string(),
+            String::new(),
+            opening_elements(),
+        );
+        let summaries = compacted
+            .elements
+            .iter()
+            .filter(|element| {
+                element.kind == ElementKind::Hint
+                    && split_hint_body(&element.body).0 == COMPACTED_CONTEXT_TITLE
+            })
+            .count();
+        let notices = compacted
+            .elements
+            .iter()
+            .filter(|element| {
+                element.kind == ElementKind::Hint
+                    && split_hint_body(&element.body).0 == COMPACTED_NOTICE_TITLE
+            })
+            .count();
+        assert_eq!(summaries, 1);
+        assert_eq!(notices, 1);
+        assert_eq!(compacted.elements[4].body, "after old summary");
+        assert_eq!(compacted.elements[5].body, "latest reply");
+    }
+
+    #[test]
+    fn compaction_skips_reloaded_project_and_mcp_state_hints() {
+        let mut session = Session {
+            elements: opening_elements(),
+            ..Session::default()
+        };
+        session.elements.push(element(
+            ElementKind::Hint,
+            &hint_body(&format!("{PROJECT_LOADED_HINT_PREFIX} /p"), "rules"),
+        ));
+        session.elements.push(element(ElementKind::User, "hello"));
+        session.elements.push(element(
+            ElementKind::Hint,
+            &hint_body(&format!("{MCP_LOADED_HINT_PREFIX} m"), "usage"),
+        ));
+        let compacted = compacted_session(
+            &session,
+            "summary",
+            "name".to_string(),
+            "parent".to_string(),
+            String::new(),
+            opening_elements(),
+        );
+        let recent = &compacted.elements[4..compacted.elements.len() - 1];
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].body, "hello");
+    }
+
+    #[test]
+    fn reloaded_opening_reads_agents_skills_and_mcp() {
+        let home = tempdir().expect("temp home");
+        let project = home.path().join("project");
+        let skill_dir = project.join(".agents").join("skills").join("demo");
+        fs::create_dir_all(&skill_dir).expect("skill dir");
+        fs::write(project.join("AGENTS.md"), "fresh project rules\n").expect("agents");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n\n# demo\n",
+        )
+        .expect("skill");
+        let storage = Storage::from_home(home.path().to_path_buf());
+        let session = Session {
+            front: rin_core::FrontMatter {
+                projects: vec![project.display().to_string()],
+                ..rin_core::FrontMatter::default()
+            },
+            elements: vec![
+                element(ElementKind::System, "stale default"),
+                element(
+                    ElementKind::Hint,
+                    &hint_body(
+                        &format!("{MCP_LOADED_HINT_PREFIX} {MCP_MANAGER_NAME}"),
+                        "old usage",
+                    ),
+                )
+                .with_mcp(McpRef {
+                    server: MCP_MANAGER_NAME.to_string(),
+                }),
+            ],
+            ..Session::default()
+        };
+        let opening = reload_compacted_opening(&session, &storage);
+        assert_eq!(opening[0].kind, ElementKind::System);
+        assert_ne!(opening[0].body, "stale default");
+        assert_eq!(opening[1].kind, ElementKind::System);
+        assert!(opening[1].body.contains("fresh project rules"));
+        assert_eq!(opening[2].kind, ElementKind::Skills);
+        assert!(opening[2].body.contains("demo"));
+        let mcp = opening.last().expect("mcp usage");
+        assert_eq!(mcp.kind, ElementKind::Mcp);
+        assert_eq!(
+            mcp.mcp.as_ref().map(|reference| reference.server.as_str()),
+            Some(MCP_MANAGER_NAME)
+        );
+        assert!(mcp.body.contains(MCP_MANAGER_NAME));
     }
 }

@@ -12,9 +12,10 @@ use rin_core::models::{
 };
 use rin_core::{
     Attachment, CommandBody, ConfirmView, Element, ElementKind, EventBody, ForkInfo, FrontMatter,
-    InputLock, McpConfig, McpRef, McpStatus, McpView, ModelSelection, ModelsConfig, ModelsView,
-    Permission, RetryView, RuntimeView, Session, SessionChange, SessionMemory, SessionNode, Skill,
-    SkillSummary, Snapshot, UsageView,
+    InputLock, MCP_LOADED_HINT_PREFIX, MCP_UNLOADED_HINT_PREFIX, McpConfig, McpRef, McpStatus,
+    McpView, ModelSelection, ModelsConfig, ModelsView, PROJECT_LOADED_HINT_PREFIX,
+    PROJECT_UNLOADED_HINT_PREFIX, Permission, RetryView, RuntimeView, Session, SessionChange,
+    SessionMemory, SessionNode, Skill, SkillSummary, Snapshot, UsageView, hint_body,
 };
 
 use crate::agent::StreamControl;
@@ -802,7 +803,7 @@ impl AppState {
             .any(|project| project == path)
         {
             self.session.front.projects.push(path.to_string());
-            self.insert_project_opening(path);
+            self.append_project_loaded_hint(path);
             self.save_session()?;
             let skills = self.refresh_skills();
             let projects = self.session.front.projects.clone();
@@ -816,46 +817,35 @@ impl AppState {
         Ok(Vec::new())
     }
 
-    fn insert_project_opening(&mut self, path: &str) {
-        if is_ssh_directory(path) {
-            return;
-        }
-        let elements = match build_project_opening(Path::new(path)) {
-            Ok(elements) => elements,
-            Err(error) => {
-                eprintln!("rin: backend: cannot read opening of `{path}`: {error}");
-                return;
+    fn append_project_loaded_hint(&mut self, path: &str) {
+        let detail = if is_ssh_directory(path) {
+            String::new()
+        } else {
+            match build_project_opening(Path::new(path)) {
+                Ok(elements) => elements
+                    .into_iter()
+                    .map(|element| element.body)
+                    .filter(|body| !body.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                Err(error) => {
+                    eprintln!("rin: backend: cannot read opening of `{path}`: {error}");
+                    String::new()
+                }
             }
         };
-        if elements.is_empty() {
-            return;
-        }
-        let mut system_index = self
-            .session
-            .elements
-            .iter()
-            .take_while(|element| element.kind == ElementKind::System)
-            .count();
-        let mut skill_index = self
-            .session
-            .elements
-            .iter()
-            .position(|element| !matches!(element.kind, ElementKind::System | ElementKind::Skills))
-            .unwrap_or(self.session.elements.len());
-        for element in elements {
-            match element.kind {
-                ElementKind::System => {
-                    self.session.elements.insert(system_index, element);
-                    system_index += 1;
-                    skill_index += 1;
-                }
-                ElementKind::Skills => {
-                    self.session.elements.insert(skill_index, element);
-                    skill_index += 1;
-                }
-                _ => {}
-            }
-        }
+        let title = format!("{PROJECT_LOADED_HINT_PREFIX} {path}");
+        let element = Element::new(ElementKind::Hint, None, hint_body(&title, &detail));
+        self.session.elements.push(element);
+    }
+
+    fn append_project_unloaded_hint(&mut self, path: &str) {
+        let title = format!("{PROJECT_UNLOADED_HINT_PREFIX} {path}");
+        let detail = format!(
+            "Project `{path}` has been unloaded from this session. Do not operate in this project directory again."
+        );
+        let element = Element::new(ElementKind::Hint, None, hint_body(&title, &detail));
+        self.session.elements.push(element);
     }
 
     fn remove_project(&mut self, index: usize) -> Result<Vec<EventBody>, String> {
@@ -863,20 +853,7 @@ impl AppState {
             return Err("Project index out of range".to_string());
         }
         let path = self.session.front.projects.remove(index);
-        if !is_ssh_directory(&path) {
-            match build_project_opening(Path::new(&path)) {
-                Ok(elements) => {
-                    for element in elements {
-                        if let Some(position) = self.session.elements.iter().position(|candidate| {
-                            candidate.kind == element.kind && candidate.body == element.body
-                        }) {
-                            self.session.elements.remove(position);
-                        }
-                    }
-                }
-                Err(error) => eprintln!("rin: backend: cannot read opening of `{path}`: {error}"),
-            }
-        }
+        self.append_project_unloaded_hint(&path);
         self.save_session()?;
         let skills = self.refresh_skills();
         let projects = self.session.front.projects.clone();
@@ -905,11 +882,19 @@ impl AppState {
         if index >= self.session.elements.len() {
             return Err("Element index out of range".to_string());
         }
-        self.session.elements.remove(index);
+        let removed = self.session.elements.remove(index);
+        let mut events = vec![self.session_event(SessionChange::RemoveElement { index })];
+        if let Some(reference) = removed.mcp {
+            let hint = mcp_unloaded_hint(&reference.server);
+            let hint_index = self.session.elements.len();
+            self.session.elements.push(hint.clone());
+            events.push(self.session_event(SessionChange::InsertElement {
+                index: hint_index,
+                element: hint,
+            }));
+        }
         self.save_session()?;
-        Ok(vec![
-            self.session_event(SessionChange::RemoveElement { index }),
-        ])
+        Ok(events)
     }
 
     fn set_queue(&mut self, text: String) -> Result<Vec<EventBody>, String> {
@@ -1014,7 +999,23 @@ impl AppState {
     fn delete_mcp_config(&mut self, name: &str) -> Result<Vec<EventBody>, String> {
         mcp::delete_config(&self.storage, name)?;
         self.reload_mcps();
-        Ok(vec![self.mcp_event()])
+        let mut events = vec![self.mcp_event()];
+        if self
+            .session
+            .mcp_servers()
+            .iter()
+            .any(|server| server == name)
+        {
+            let hint = mcp_unloaded_hint(name);
+            let index = self.session.elements.len();
+            self.session.elements.push(hint.clone());
+            self.save_session()?;
+            events.push(self.session_event(SessionChange::InsertElement {
+                index,
+                element: hint,
+            }));
+        }
+        Ok(events)
     }
 
     fn reload_mcps(&mut self) {
@@ -1224,31 +1225,38 @@ impl AppState {
         Ok(vec![self.models_event()])
     }
 
-    /// Inserts an MCP usage element into the current session.
-    pub fn apply_mcp_usage(&mut self, name: &str, body: String) -> Result<Vec<EventBody>, String> {
+    /// Appends an MCP load hint into the current session.
+    pub fn apply_mcp_usage(&mut self, name: &str, body: &str) -> Result<Vec<EventBody>, String> {
         if self.session_path.is_none() {
             return Err("Cannot determine the current session".to_string());
         }
-        let element = Element::new(ElementKind::Mcp, None, body).with_mcp(McpRef {
-            server: name.to_string(),
-        });
-        let index = self
-            .session
-            .elements
-            .iter()
-            .take_while(|element| {
-                matches!(
-                    element.kind,
-                    ElementKind::System | ElementKind::Skills | ElementKind::Mcp
-                )
-            })
-            .count();
-        self.session.elements.insert(index, element.clone());
+        let element = mcp_loaded_hint(name, body);
+        let index = self.session.elements.len();
+        self.session.elements.push(element.clone());
         self.save_session()?;
         let mut events = vec![self.session_event(SessionChange::InsertElement { index, element })];
         events.extend(self.apply_mcp_status(name, McpStatus::Connected));
         Ok(events)
     }
+}
+
+/// Builds the tail hint that announces one loaded MCP server.
+fn mcp_loaded_hint(name: &str, body: &str) -> Element {
+    let title = format!("{MCP_LOADED_HINT_PREFIX} {name}");
+    Element::new(ElementKind::Hint, None, hint_body(&title, body)).with_mcp(McpRef {
+        server: name.to_string(),
+    })
+}
+
+/// Builds the tail hint that announces one unloaded MCP server.
+fn mcp_unloaded_hint(name: &str) -> Element {
+    let title = format!("{MCP_UNLOADED_HINT_PREFIX} {name}");
+    let detail = format!(
+        "MCP server `{name}` has been unloaded from this session. Its tools are no longer available. Do not call its tools or operate on it again."
+    );
+    Element::new(ElementKind::Hint, None, hint_body(&title, &detail)).with_mcp(McpRef {
+        server: name.to_string(),
+    })
 }
 
 pub fn session_tail(storage: &Storage, session: &Session) -> UsageTail {
@@ -1350,9 +1358,12 @@ mod tests {
     use super::AppState;
     use crate::storage::Storage;
     use rin_core::{
-        CommandBody, ElementKind, EventBody, McpStatus, ModelSelection, Permission, SessionChange,
-        Skill, SkillSummary,
+        CommandBody, ElementKind, EventBody, MCP_LOADED_HINT_PREFIX, MCP_UNLOADED_HINT_PREFIX,
+        McpConfig, McpStatus, ModelSelection, PROJECT_LOADED_HINT_PREFIX,
+        PROJECT_UNLOADED_HINT_PREFIX, Permission, SessionChange, Skill, SkillSummary,
     };
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
 
@@ -1477,6 +1488,123 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             EventBody::Attachments(items) if items.is_empty()
+        )));
+    }
+
+    fn state_with_session(home: &std::path::Path) -> AppState {
+        fs::create_dir_all(home.join("sessions")).expect("sessions dir");
+        let mut state = AppState {
+            storage: Storage::from_home(home.to_path_buf()),
+            session_path: Some(home.join("sessions").join("test.md")),
+            ..AppState::default()
+        };
+        state
+            .session
+            .elements
+            .push(rin_core::Element::new(ElementKind::System, None, "opening"));
+        state
+    }
+
+    #[test]
+    fn project_add_and_remove_append_tail_hints() {
+        let home = tempdir().expect("temp home");
+        let project = home.path().join("project");
+        let skill_dir = project.join(".agents").join("skills").join("demo");
+        fs::create_dir_all(&skill_dir).expect("project dirs");
+        fs::write(project.join("AGENTS.md"), "project rules\n").expect("agents");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n\n# demo\n",
+        )
+        .expect("skill");
+        let mut state = state_with_session(home.path());
+        fs::create_dir_all(home.path().join("sessions")).expect("sessions dir");
+        let path = project.display().to_string();
+        state
+            .apply(CommandBody::AddProject { path: path.clone() })
+            .expect("adds project");
+        assert_eq!(state.session.front.projects, vec![path]);
+        assert_eq!(state.session.elements[0].body, "opening");
+        let loaded = state.session.elements.last().expect("loaded hint");
+        assert_eq!(loaded.kind, ElementKind::Hint);
+        assert!(loaded.body.starts_with(PROJECT_LOADED_HINT_PREFIX));
+        assert!(loaded.body.contains("project rules"));
+        assert!(loaded.body.contains("demo"));
+        let count = state.session.elements.len();
+        state
+            .apply(CommandBody::RemoveProject { index: 0 })
+            .expect("removes project");
+        assert_eq!(state.session.front.projects, Vec::<String>::new());
+        assert_eq!(state.session.elements.len(), count + 1);
+        assert_eq!(state.session.elements[0].body, "opening");
+        let unloaded = state.session.elements.last().expect("unloaded hint");
+        assert_eq!(unloaded.kind, ElementKind::Hint);
+        assert!(unloaded.body.starts_with(PROJECT_UNLOADED_HINT_PREFIX));
+        assert!(unloaded.body.contains("Do not operate"));
+    }
+
+    #[test]
+    fn mcp_usage_and_deletion_append_tail_hints() {
+        let home = tempdir().expect("temp home");
+        let mut state = state_with_session(home.path());
+        let events = state
+            .apply_mcp_usage("demo", "MCP server demo usage")
+            .expect("adds mcp usage");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::InsertElement { index: 1, element },
+                ..
+            } if element.kind == ElementKind::Hint && element.mcp.is_some()
+        )));
+        assert_eq!(state.session.mcp_servers(), vec!["demo".to_string()]);
+        let loaded = state.session.elements.last().expect("loaded hint");
+        assert!(loaded.body.starts_with(MCP_LOADED_HINT_PREFIX));
+        assert!(loaded.body.contains("MCP server demo usage"));
+        state
+            .apply(CommandBody::DeleteElement { index: 1 })
+            .expect("deletes mcp hint");
+        assert_eq!(state.session.mcp_servers(), Vec::<String>::new());
+        let unloaded = state.session.elements.last().expect("unloaded hint");
+        assert_eq!(unloaded.kind, ElementKind::Hint);
+        assert!(unloaded.body.starts_with(MCP_UNLOADED_HINT_PREFIX));
+        assert!(unloaded.body.contains("Do not call"));
+        state
+            .apply_mcp_usage("demo", "MCP server demo usage")
+            .expect("reloads mcp usage");
+        assert_eq!(state.session.mcp_servers(), vec!["demo".to_string()]);
+    }
+
+    #[test]
+    fn deleting_active_mcp_config_appends_unload_hint() {
+        let home = tempdir().expect("temp home");
+        let mut state = state_with_session(home.path());
+        let config = McpConfig {
+            name: "demo".to_string(),
+            url: "http://127.0.0.1:9000/mcp".to_string(),
+            headers: BTreeMap::new(),
+            start: None,
+            stop: None,
+            process: None,
+            cwd: "project".to_string(),
+        };
+        crate::mcp::create_config(&state.storage, &config).expect("creates mcp config");
+        state.reload_mcps();
+        state
+            .apply_mcp_usage("demo", "MCP server demo usage")
+            .expect("adds mcp usage");
+        let events = state
+            .apply(CommandBody::DeleteMcpConfig {
+                name: "demo".to_string(),
+            })
+            .expect("deletes mcp config");
+        assert_eq!(state.session.mcp_servers(), Vec::<String>::new());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::InsertElement { element, .. },
+                ..
+            } if element.body.starts_with(MCP_UNLOADED_HINT_PREFIX)
         )));
     }
 }

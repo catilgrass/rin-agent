@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Remove the SSH address hint from the pinned directory form
 - Store window bounds, zoom, theme and column width on the frontend and keep only the last session on the backend
 - Shorten Linux home directory prefixes to `~` and show the end of long directory paths in the GUI top bar and pinned-directory list
+- Append project and MCP load and unload hints at the context tail and rebuild opening instructions, MCP usage and recent context after compaction
 
 ### Removed
 

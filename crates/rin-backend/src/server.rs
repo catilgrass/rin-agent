@@ -383,7 +383,7 @@ fn dispatch_command(
                     return Err("Cannot determine the current session".to_string());
                 }
                 let body = mcp::usage_for_server(&storage, &name, &projects)?;
-                lock(&state).apply_mcp_usage(&name, body)
+                lock(&state).apply_mcp_usage(&name, &body)
             });
         }
         CommandBody::CreateCustomProvider {

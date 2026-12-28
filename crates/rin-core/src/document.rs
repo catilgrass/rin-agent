@@ -26,6 +26,14 @@ const FILE_PREFIX: &str = "<!-- rin-file ";
 const MCP_PREFIX: &str = "<!-- rin-mcp ";
 /// Prefix of a per-element timing metadata comment inside an element body.
 const TIME_PREFIX: &str = "<!-- rin-time ";
+/// Title prefix of a hint that loads a project at the tail of the context.
+pub const PROJECT_LOADED_HINT_PREFIX: &str = "Project loaded:";
+/// Title prefix of a hint that unloads a project at the tail of the context.
+pub const PROJECT_UNLOADED_HINT_PREFIX: &str = "Project unloaded:";
+/// Title prefix of a hint that loads an MCP server at the tail of the context.
+pub const MCP_LOADED_HINT_PREFIX: &str = "MCP server loaded:";
+/// Title prefix of a hint that unloads an MCP server at the tail of the context.
+pub const MCP_UNLOADED_HINT_PREFIX: &str = "MCP server unloaded:";
 /// Most lines one metadata comment may span when a wrapper broke it.
 const MAX_COMMENT_LINES: usize = 8;
 
@@ -454,17 +462,38 @@ impl Session {
             .collect()
     }
 
-    /// Returns the MCP servers documented by MCP usage elements, in document order.
+    /// Returns the active MCP servers in first-load order.
+    ///
+    /// Legacy sessions keep opening `Mcp` elements; newer sessions append
+    /// loaded and unloaded hints at the tail. A later unload removes the server,
+    /// and a later load adds it back while preserving unique order.
     #[must_use]
     pub fn mcp_servers(&self) -> Vec<String> {
-        let mut seen = std::collections::BTreeSet::new();
-        self.elements
-            .iter()
-            .filter(|element| element.kind == ElementKind::Mcp)
-            .filter_map(|element| element.mcp.as_ref())
-            .map(|reference| reference.server.clone())
-            .filter(|server| seen.insert(server.clone()))
-            .collect()
+        let mut active: Vec<String> = Vec::new();
+        for element in &self.elements {
+            let Some(reference) = &element.mcp else {
+                continue;
+            };
+            let server = &reference.server;
+            match element.kind {
+                ElementKind::Mcp => {
+                    if !active.contains(server) {
+                        active.push(server.clone());
+                    }
+                }
+                ElementKind::Hint => {
+                    let (title, _) = split_hint_body(&element.body);
+                    if title.starts_with(MCP_UNLOADED_HINT_PREFIX) {
+                        active.retain(|entry| entry != server);
+                    } else if title.starts_with(MCP_LOADED_HINT_PREFIX) && !active.contains(server)
+                    {
+                        active.push(server.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        active
     }
 
     /// Parses a session document from its Markdown form.
@@ -1321,6 +1350,51 @@ read
         assert_eq!(parsed, session);
         assert_eq!(parsed.mcp_servers(), vec!["demo".to_string()]);
         assert_eq!(parsed.elements[0].body, "tools");
+    }
+
+    #[test]
+    fn collects_active_mcp_servers_across_tail_hints() {
+        let reference = |server: &str| crate::mcp::McpRef {
+            server: server.to_string(),
+        };
+        let loaded = |server: &str| {
+            Element::new(
+                ElementKind::Hint,
+                None,
+                super::hint_body(
+                    &format!("{} {server}", super::MCP_LOADED_HINT_PREFIX),
+                    "tools",
+                ),
+            )
+            .with_mcp(reference(server))
+        };
+        let unloaded = |server: &str| {
+            Element::new(
+                ElementKind::Hint,
+                None,
+                super::hint_body(
+                    &format!("{} {server}", super::MCP_UNLOADED_HINT_PREFIX),
+                    "unloaded",
+                ),
+            )
+            .with_mcp(reference(server))
+        };
+        let session = Session {
+            elements: vec![
+                Element::new(ElementKind::Mcp, None, "legacy").with_mcp(reference("legacy")),
+                loaded("first"),
+                loaded("second"),
+                loaded("first"),
+                unloaded("legacy"),
+                unloaded("first"),
+                loaded("first"),
+            ],
+            ..Session::default()
+        };
+        assert_eq!(
+            session.mcp_servers(),
+            vec!["second".to_string(), "first".to_string()]
+        );
     }
 
     #[test]

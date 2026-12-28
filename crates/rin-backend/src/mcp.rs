@@ -415,6 +415,12 @@ pub fn stop_server(storage: &Storage, name: &str) -> Result<(), String> {
     stop_config(&config)
 }
 
+/// Returns whether an MCP server is embedded or configured in storage.
+#[must_use]
+pub fn server_exists(storage: &Storage, name: &str) -> bool {
+    find_internal(name).is_some() || find_config(storage, name).is_some()
+}
+
 /// Builds the MCP usage body for one server, connecting and starting it when needed.
 ///
 /// # Errors

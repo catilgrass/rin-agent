@@ -28,6 +28,12 @@ struct SkillFrontMatter {
     description: Option<String>,
 }
 
+/// Builds the default built-in prompt element.
+#[must_use]
+pub fn default_prompt_element() -> Element {
+    Element::new(ElementKind::System, None, DEFAULT_PROMPT.trim().to_string())
+}
+
 /// Builds opening system elements from the built-in prompt, global files and associated projects.
 ///
 /// Order follows the opening layout: the built-in prompt, global `AGENTS.md`,
@@ -39,11 +45,7 @@ struct SkillFrontMatter {
 ///
 /// Returns an I/O error when an existing file or directory cannot be read.
 pub fn build_opening(projects: &[String], home: Option<&Path>) -> io::Result<Vec<Element>> {
-    let mut elements = vec![Element::new(
-        ElementKind::System,
-        None,
-        DEFAULT_PROMPT.trim().to_string(),
-    )];
+    let mut elements = vec![default_prompt_element()];
     if let Some(home) = home
         && let Some(body) = read_optional(&home.join(".agents").join("AGENTS.md"))?
     {

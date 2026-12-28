@@ -35,8 +35,9 @@ pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::is_ssh_directory;
 pub use document::{
     BUDGET_HINT_TITLE, COMPACTED_CONTEXT_TITLE, DocumentError, Element, ElementKind, FileStamp,
-    ForkInfo, FrontMatter, InputLock, Permission, READ_BEFORE_WRITE_HINT, Session,
-    TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, hint_body, is_read_before_write_failure,
+    ForkInfo, FrontMatter, InputLock, MCP_LOADED_HINT_PREFIX, MCP_UNLOADED_HINT_PREFIX,
+    PROJECT_LOADED_HINT_PREFIX, PROJECT_UNLOADED_HINT_PREFIX, Permission, READ_BEFORE_WRITE_HINT,
+    Session, TOOL_RESULT_MAX_CHARS, TOOL_RESULT_TRUNCATED, hint_body, is_read_before_write_failure,
     split_hint_body, tool_result_body, truncate_tool_result,
 };
 pub use dsml::{DsmlEvent, DsmlFilter, strip_dsml_markup};
