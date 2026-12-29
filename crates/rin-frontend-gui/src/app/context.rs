@@ -525,7 +525,6 @@ impl RinView {
             window.viewport_size().width.as_f32(),
             self.text_width_percent,
         );
-        let pinned = self.render_pinned_header(&mono, inset, cx);
         let left_handle =
             self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
         let right_handle =
@@ -536,6 +535,7 @@ impl RinView {
         } else {
             s.px(TITLE_BAR_HEIGHT)
         };
+        let pinned = self.render_pinned_header(window, &mono, inset, title_margin, cx);
         let container = div()
             .relative()
             .flex()
@@ -883,8 +883,10 @@ impl RinView {
 
     pub(super) fn render_pinned_header(
         &self,
+        window: &Window,
         mono: &SharedString,
         inset: Pixels,
+        title_margin: Pixels,
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
         let s = Scale(self.zoom);
@@ -908,7 +910,7 @@ impl RinView {
             element.kind,
             ElementKind::ToolCall | ElementKind::ToolResult
         );
-        let header = if is_tool {
+        let content = if is_tool {
             self.tool_header(mono, index, element, fold, ("pinned-fold", index), cx)
         } else {
             let label = Self::element_title(element);
@@ -922,25 +924,43 @@ impl RinView {
                 cx,
             )
         };
-        Some(
-            div()
-                .id("pinned-header")
-                .absolute()
-                .top_0()
-                .left(inset)
-                .right(inset)
-                .flex()
-                .flex_col()
-                .py(s.px(6.))
-                .pl(s.px(38.))
-                .pr(s.px(16.))
-                .bg(rgb(theme::bg_editor()))
-                .border_b_1()
-                .border_color(rgb(theme::line()))
-                .block_mouse_except_scroll()
-                .child(header)
-                .into_any_element(),
-        )
+        let viewport = window.viewport_size();
+        let mut header = div()
+            .id("pinned-header")
+            .absolute()
+            .top_0()
+            .left(inset)
+            .right(inset)
+            .flex()
+            .flex_col()
+            .py(s.px(6.))
+            .pl(s.px(38.))
+            .pr(s.px(16.))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(rgb(theme::line()))
+            .block_mouse_except_scroll();
+        if let Some(image) = self.background.current.clone() {
+            header = header.child(
+                div()
+                    .absolute()
+                    .top(px(0.) - title_margin)
+                    .left(px(0.) - inset)
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .bg(rgb(theme::bg_editor()))
+                    .child(
+                        img(image)
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(self.appearance.background_opacity),
+                    ),
+            );
+        } else {
+            header = header.bg(rgb(theme::bg_editor()));
+        }
+        Some(header.child(content).into_any_element())
     }
 
     pub(super) fn render_element(
