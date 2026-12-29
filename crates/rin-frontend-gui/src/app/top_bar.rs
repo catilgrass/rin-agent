@@ -32,6 +32,7 @@ impl RinView {
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.toggle_overlay(Overlay::Permissions, window, cx);
         }));
+        let projects = self.projects_button(cx);
         let reindex = self.reindex_button(cx);
         let theme_button = self.theme_button(cx);
         let request = self.request_button(cx);
@@ -81,6 +82,7 @@ impl RinView {
                     .items_center()
                     .gap(s.px(1.))
                     .flex_none()
+                    .child(projects)
                     .child(perm)
                     .child(reindex)
                     .child(theme_button)
@@ -444,93 +446,60 @@ impl RinView {
             .into_any_element()
     }
 
-    pub(super) fn render_meta(&self, mono: &SharedString, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn projects_button(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        if self.session.front.projects.is_empty() {
-            return div().into_any_element();
-        }
-        let chips = self
-            .session
-            .front
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(index, project)| {
-                let icon = icons::folder_simple();
-                let group = SharedString::from(format!("project-chip-{index}"));
-                let remove = div()
-                    .id(view_id("project-remove", index, 0))
-                    .flex_none()
+        let count = self.session.front.projects.len();
+        let icon = if count == 0 {
+            icons::folder_simple_dashed()
+        } else {
+            icons::folder_simple()
+        };
+        let badge = div()
+            .absolute()
+            .right(s.px(-4.))
+            .bottom(s.px(-4.))
+            .min_w(s.px(11.))
+            .h(s.px(11.))
+            .px(s.px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgb(theme::accent()))
+            .text_size(s.px(8.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::bg_chrome()))
+            .child(count.to_string());
+        let button = div()
+            .id("top-projects")
+            .size(s.px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .active(|style| style.bg(rgb(theme::bg_active())))
+            .when(self.overlay == Overlay::Projects, |button| {
+                button.bg(rgb(theme::bg_hover()))
+            })
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.toggle_overlay(Overlay::Projects, window, cx);
+            }))
+            .child(
+                div()
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(s.px(12.))
-                    .rounded(s.px(2.))
-                    .cursor_pointer()
-                    .opacity(0.)
-                    .group_hover(group.clone(), |style| style.opacity(1.))
-                    .hover(|style| style.bg(rgb(theme::bg_active())))
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                        this.on_remove_project(index, cx);
-                    }))
                     .child(
-                        icons::x()
-                            .size(s.px(9.))
+                        icon.size(s.px(15.))
                             .text_color(tone(theme::fg(), 0.55)),
-                    );
-                div()
-                    .id(("project", index))
-                    .group(group)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(5.))
-                    .pl(s.px(5.))
-                    .pr(s.px(5.))
-                    .py(s.px(2.))
-                    .border_1()
-                    .border_color(rgb(theme::line()))
-                    .rounded(s.px(4.))
-                    .max_w(s.px(210.))
-                    .font_family(mono.clone())
-                    .text_size(s.px(11.))
-                    .text_color(rgb(theme::fg_dim()))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Associated project (metadata, not in context)")
-                            .build(window, cx)
-                    })
-                    .child(icon.size(s.px(12.)).text_color(tone(theme::fg(), 0.55)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_start()
-                            .child(SharedString::from(display_path_label(project))),
                     )
-                    .child(remove)
-            });
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(s.px(10.))
-            .flex_none()
-            .px(s.px(14.))
-            .py(s.px(6.))
-            .bg(rgb(theme::bg_editor()))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(s.px(5.))
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .children(chips),
-            )
-            .into_any_element()
+                    .child(badge),
+            );
+        with_tooltip(button, "Associated directories").into_any_element()
     }
 
     pub(super) fn reindex_button(&self, cx: &Context<'_, Self>) -> AnyElement {

@@ -403,6 +403,7 @@ impl RinView {
         match self.overlay {
             Overlay::None => None,
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
+            Overlay::Projects => Some(self.render_projects_popover(cx)),
             Overlay::Index => Some(self.render_index_popover(cx)),
             Overlay::Usage => Some(self.render_usage_popover(window, cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),
@@ -469,6 +470,155 @@ impl RinView {
             top,
             s.px(SURFACE_RISE),
         )
+    }
+
+    pub(super) fn render_projects_popover(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let top = s.px(40.);
+        let popover = div()
+            .id("projects-pop")
+            .occlude()
+            .absolute()
+            .top(top)
+            .right(s.px(8.))
+            .w(s.px(320.))
+            .p(s.px(10.))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::bg_raised()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .rounded(s.px(6.))
+            .shadow_lg()
+            .child(Self::render_projects_header(s, cx))
+            .child(
+                div()
+                    .id("projects-pop-body")
+                    .flex()
+                    .flex_col()
+                    .max_h(s.px(260.))
+                    .overflow_y_scroll()
+                    .child(self.render_projects_body(s, cx)),
+            );
+        animate_popover("projects-pop-enter", popover, top, s.px(SURFACE_RISE))
+    }
+
+    pub(super) fn render_projects_header(s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let add = with_tooltip(
+            Self::small_icon_button(s, "projects-add", icons::plus(), tone(theme::fg(), 0.65)),
+            "Add project directory",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.browse_project_directory(window, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .pb(s.px(6.))
+            .child(
+                icons::folder_simple()
+                    .size(s.px(13.))
+                    .text_color(rgb(theme::accent())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(s.px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::fg_strong()))
+                    .child("Associated directories"),
+            )
+            .child(add)
+            .into_any_element()
+    }
+
+    pub(super) fn render_projects_body(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+        let mono = theme::mono(cx);
+        let projects = &self.session.front.projects;
+        let mut body = div().flex().flex_col().gap(s.px(2.)).min_w_0();
+        if projects.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s.px(6.))
+                    .px(s.px(4.))
+                    .py(s.px(6.))
+                    .child(
+                        icons::folder_simple_dashed()
+                            .size(s.px(14.))
+                            .text_color(tone(theme::fg(), 0.45)),
+                    )
+                    .child(
+                        div()
+                            .text_size(s.px(10.5))
+                            .text_color(rgb(theme::fg_dim()))
+                            .child("No associated directories"),
+                    ),
+            );
+        } else {
+            for (index, path) in projects.iter().enumerate() {
+                body = body.child(Self::render_project_row(s, &mono, index, path, cx));
+            }
+        }
+        body.into_any_element()
+    }
+
+    pub(super) fn render_project_row(
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        path: &str,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let group = SharedString::from(format!("project-pop-{index}"));
+        let tip = SharedString::from(path.to_string());
+        let remove = Self::small_icon_button(
+            s,
+            view_id("project-pop-remove", index, 0),
+            icons::x(),
+            tone(theme::fg(), 0.45),
+        )
+        .opacity(0.)
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+            this.on_remove_project(index, cx);
+        }));
+        div()
+            .id(("project-pop-row", index))
+            .group(group)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(5.))
+            .px(s.px(4.))
+            .py(s.px(4.))
+            .rounded(s.px(4.))
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                icons::folder_simple()
+                    .size(s.px(12.))
+                    .text_color(tone(theme::fg(), 0.55)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .font_family(mono.clone())
+                    .text_size(s.px(10.5))
+                    .text_color(rgb(theme::fg_dim()))
+                    .child(SharedString::from(display_path_label(path))),
+            )
+            .child(remove)
+            .into_any_element()
     }
 
     pub(super) fn render_index_popover(&self, cx: &Context<'_, Self>) -> AnyElement {

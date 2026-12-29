@@ -31,6 +31,13 @@ pub(super) enum SearchScope {
     Session,
 }
 
+/// Which directory list receives a picked directory.
+#[derive(Clone, Copy)]
+enum DirectoryPickTarget {
+    PinnedDirectory,
+    ProjectDirectory,
+}
+
 /// Parsed search box content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SheetSearch {
@@ -312,14 +319,41 @@ impl RinView {
         cx.notify();
     }
 
+    pub(super) fn add_project_directory(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
+        self.send_command(
+            CommandBody::AddProject {
+                path: raw.to_string(),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(super) fn on_remove_pinned(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         self.send_command(CommandBody::RemovePinnedDirectory { index }, cx);
         cx.notify();
     }
 
     pub(super) fn browse_directory(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.browse_directory_for(window, cx, DirectoryPickTarget::PinnedDirectory);
+    }
+
+    pub(super) fn browse_project_directory(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.browse_directory_for(window, cx, DirectoryPickTarget::ProjectDirectory);
+    }
+
+    fn browse_directory_for(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+        target: DirectoryPickTarget,
+    ) {
         if !self.is_local_backend() {
-            self.open_directory_picker(cx);
+            self.open_directory_picker(cx, target);
             return;
         }
         let options = PathPromptOptions {
@@ -353,7 +387,10 @@ impl RinView {
             };
             let raw = path.display().to_string();
             if this
-                .update(cx, |view, cx| view.create_pinned_directory(&raw, cx))
+                .update(cx, |view, cx| match target {
+                    DirectoryPickTarget::PinnedDirectory => view.create_pinned_directory(&raw, cx),
+                    DirectoryPickTarget::ProjectDirectory => view.add_project_directory(&raw, cx),
+                })
                 .is_err()
             {
                 eprintln!("rin: directory picker result dropped: view closed");
@@ -362,7 +399,7 @@ impl RinView {
         .detach();
     }
 
-    fn open_directory_picker(&mut self, cx: &mut Context<'_, Self>) {
+    fn open_directory_picker(&mut self, cx: &mut Context<'_, Self>, target: DirectoryPickTarget) {
         let backend = self.backend.clone();
         let zoom = self.zoom;
         let window_style = self.window_style;
@@ -370,7 +407,10 @@ impl RinView {
         let on_confirm = Box::new(move |path: PathBuf, _window: &mut Window, cx: &mut App| {
             let raw = path.display().to_string();
             if let Some(view) = main.upgrade() {
-                view.update(cx, |view, cx| view.create_pinned_directory(&raw, cx));
+                view.update(cx, |view, cx| match target {
+                    DirectoryPickTarget::PinnedDirectory => view.create_pinned_directory(&raw, cx),
+                    DirectoryPickTarget::ProjectDirectory => view.add_project_directory(&raw, cx),
+                });
             }
         });
         let picker = cx

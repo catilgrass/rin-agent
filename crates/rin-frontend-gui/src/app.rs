@@ -256,6 +256,7 @@ impl Default for SmoothScroll {
 enum Overlay {
     None,
     Permissions,
+    Projects,
     Index,
     Usage,
     Sessions,
@@ -1126,7 +1127,6 @@ impl Render for RinView {
         self.sync_context_rows();
         self.sync_follow_state(window, cx);
         let s = Scale(self.zoom);
-        let mono = theme::mono(cx);
         let overlay = self.render_overlay(window, cx);
         let install_dialog = self.render_install_dialog(cx);
         let mut root = div()
@@ -1148,7 +1148,6 @@ impl Render for RinView {
             .font_family("Noto Sans")
             .text_size(s.px(13.))
             .child(self.render_top_bar(window, cx))
-            .child(self.render_meta(&mono, cx))
             .child(self.render_context(window, cx))
             .when(!self.context_list.is_following_tail(), |this| {
                 this.child(Self::render_jump_button(s, cx))
