@@ -13,6 +13,7 @@ use rin_core::{
 };
 
 use crate::ServerConfig;
+use crate::install;
 use crate::mcp;
 use crate::models as model_store;
 use crate::runtime;
@@ -300,6 +301,19 @@ fn spawn_command<F>(
     });
 }
 
+fn spawn_install(
+    id: u32,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    connections: &SharedConnections,
+) {
+    spawn_command(id, writer, state, connections, |_state, _| {
+        Ok(vec![EventBody::InstallResult {
+            result: install::install(),
+        }])
+    });
+}
+
 /// Answers one picker listing on the requesting connection only, because
 /// listings are private to the window that asked for them.
 fn spawn_list_directory(
@@ -354,6 +368,7 @@ fn dispatch_command(
         return;
     }
     match body {
+        CommandBody::InstallRin => spawn_install(id, writer, state, connections),
         CommandBody::ProbeMcpStatus => spawn_command(id, writer, state, connections, |state, _| {
             let configs = lock(&state).mcp_configs.clone();
             let statuses: BTreeMap<String, McpStatus> = configs

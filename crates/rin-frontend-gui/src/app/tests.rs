@@ -88,12 +88,20 @@ fn lists_only_keep_plus_skills_plus_builtins() {
             description: "Shadowed by the built-in".to_string(),
             path: PathBuf::from("quit/SKILL.md"),
         },
+        Skill {
+            name: "install-rin".to_string(),
+            description: "Shadowed by the built-in".to_string(),
+            path: PathBuf::from("install-rin/SKILL.md"),
+        },
     ];
     let labels: Vec<String> = slash_candidates(&skills, "")
         .into_iter()
         .map(|candidate| candidate.label)
         .collect();
-    assert_eq!(labels, vec!["/keep", "/bsc", "/compact", "/quit"]);
+    assert_eq!(
+        labels,
+        vec!["/keep", "/bsc", "/compact", "/quit", "/install-rin"]
+    );
     let filtered: Vec<String> = slash_candidates(&skills, "CO")
         .into_iter()
         .map(|candidate| candidate.label)

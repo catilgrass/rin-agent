@@ -2,6 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+/// File marker recording an installed executable or a dismissed install prompt.
+pub const INSTALL_MARKER_FILE: &str = "installed";
+/// Value stored in the install marker when the user dismisses the prompt permanently.
+pub const INSTALL_DISMISSED: &str = "don-not-remind-me-again";
+
 /// Resolved directories for one Rin home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {
@@ -48,6 +53,15 @@ pub fn home_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
     DirectoryLayout::from_environment().map(|layout| layout.config)
+}
+
+/// Returns the install marker path requested by the GUI prompt.
+///
+/// The marker deliberately lives below `<home>/.config/rin` on every platform
+/// so it names the same file across Windows and Linux installations.
+#[must_use]
+pub fn install_marker_path() -> Option<PathBuf> {
+    home_dir().map(|home| home.join(".config").join("rin").join(INSTALL_MARKER_FILE))
 }
 
 /// Returns the directory holding session folders and Markdown session files.
@@ -103,8 +117,14 @@ fn cas_root(home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{cas_root, config_root, sessions_root};
+    use super::{INSTALL_DISMISSED, INSTALL_MARKER_FILE, cas_root, config_root, sessions_root};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn names_the_install_marker_and_dismissal_value() {
+        assert_eq!(INSTALL_MARKER_FILE, "installed");
+        assert_eq!(INSTALL_DISMISSED, "don-not-remind-me-again");
+    }
 
     #[test]
     fn uses_the_platform_config_root() {

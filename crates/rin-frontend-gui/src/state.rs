@@ -123,12 +123,81 @@ fn save_at(path: &Path, state: &UiState) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns whether the GUI should show the install prompt for this executable.
+#[must_use]
+pub fn install_prompt_needed() -> bool {
+    let Some(marker) = rin_core::install_marker_path() else {
+        return false;
+    };
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    let text = fs::read_to_string(&marker).ok();
+    install_prompt_needed_for(text.as_deref(), &current)
+}
+
+/// Records that the user asked not to see the install prompt again.
+pub fn dismiss_install_prompt() {
+    let Some(path) = rin_core::install_marker_path() else {
+        eprintln!("rin: cannot determine the install marker directory");
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        eprintln!("rin: cannot create install marker directory: {error}");
+        return;
+    }
+    if let Err(error) = fs::write(&path, format!("{}\n", rin_core::INSTALL_DISMISSED)) {
+        eprintln!("rin: cannot write install marker: {error}");
+    }
+}
+
+fn install_prompt_needed_for(marker: Option<&str>, current_exe: &Path) -> bool {
+    let Some(text) = marker else {
+        return true;
+    };
+    let text = text.trim();
+    if text == rin_core::INSTALL_DISMISSED {
+        return false;
+    }
+    !same_executable_path(Path::new(text), current_exe)
+}
+
+fn same_executable_path(first: &Path, second: &Path) -> bool {
+    let first = fs::canonicalize(first).unwrap_or_else(|_| first.to_path_buf());
+    let second = fs::canonicalize(second).unwrap_or_else(|_| second.to_path_buf());
+    normalize_path(&first) == normalize_path(&second)
+}
+
+#[cfg(windows)]
+fn normalize_path(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn normalize_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{load_at, preview_file_name, save_at, write_preview_in};
+    use super::{install_prompt_needed_for, load_at, preview_file_name, save_at, write_preview_in};
     use rin_core::{ThemePreference, UiState};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn prompts_until_the_marker_names_this_executable_or_is_dismissed() {
+        let current = std::path::Path::new("/usr/bin/rin");
+        assert!(install_prompt_needed_for(None, current));
+        assert!(!install_prompt_needed_for(Some("/usr/bin/rin\n"), current));
+        assert!(install_prompt_needed_for(Some("/tmp/rin"), current));
+        assert!(!install_prompt_needed_for(
+            Some("don-not-remind-me-again\n"),
+            current
+        ));
+    }
 
     #[test]
     fn round_trips_local_ui_state() {

@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Add the full-screen terminal frontend with the context transcript, input queue, sessions, models, MCP servers, permissions, usage, project indexes, help and remote attachment previews
 - Add the `--gui` and `--tui` frontend selection flags
 - Add the `/quit` command to exit connected frontends without stopping the backend, bumping the protocol to version 23
+- Add the GUI install prompt, the `/install-rin` command and backend installation, bumping the protocol to version 24
 
 ### Changed
 

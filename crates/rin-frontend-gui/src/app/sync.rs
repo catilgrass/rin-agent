@@ -102,6 +102,9 @@ impl RinView {
             client::ConnectionEvent::Event(EventBody::Quit) => {
                 cx.quit();
             }
+            client::ConnectionEvent::Event(EventBody::InstallResult { result }) => {
+                self.on_install_result(result, cx);
+            }
             client::ConnectionEvent::Closed(message) => {
                 eprintln!("rin: backend event connection: {message}");
             }

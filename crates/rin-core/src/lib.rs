@@ -51,7 +51,10 @@ pub use models::{
     builtin_providers, current_selection, default_selection, find_model, resolve_request,
     resolve_selection,
 };
-pub use paths::{DirectoryLayout, cas_dir, config_dir, home_dir, sessions_dir};
+pub use paths::{
+    DirectoryLayout, INSTALL_DISMISSED, INSTALL_MARKER_FILE, cas_dir, config_dir, home_dir,
+    install_marker_path, sessions_dir,
+};
 pub use protocol::{
     Command, CommandBody, ConfirmView, DEFAULT_HOST, DEFAULT_PORT, DirectoryEntry,
     DirectoryEntryKind, DirectoryView, EventBody, FrameError, Hello, IndexReport, MAX_FRAME_BYTES,

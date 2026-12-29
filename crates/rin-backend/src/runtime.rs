@@ -30,6 +30,7 @@ use rin_core::{
 };
 
 use crate::agent::{self, RunOutcome, StreamControl};
+use crate::install;
 use crate::mcp;
 use crate::server::{SharedConnections, SharedState, broadcast, lock};
 use crate::state::AppState;
@@ -81,6 +82,7 @@ pub enum FollowUp {
         control: Arc<StreamControl>,
         continue_after: bool,
     },
+    Install,
 }
 
 impl RuntimeOutcome {
@@ -155,6 +157,16 @@ pub fn spawn_follow_up(follow_up: FollowUp, state: &SharedState, connections: &S
             let connections = Arc::clone(connections);
             std::thread::spawn(move || {
                 run_compact_worker(&state, &connections, path, request, control, continue_after);
+            });
+        }
+        FollowUp::Install => {
+            let connections = Arc::clone(connections);
+            std::thread::spawn(move || {
+                let result = install::install();
+                broadcast(
+                    &connections,
+                    &Message::Event(EventBody::InstallResult { result }),
+                );
             });
         }
     }
@@ -422,6 +434,18 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
         });
         events.push(EventBody::Quit);
         return RuntimeOutcome::ok(events);
+    }
+    if text == "/install-rin" {
+        state.session.input.clone_from(&rest);
+        let _ = save_session(&state.session, &path);
+        events.push(EventBody::Session {
+            path: Some(path.clone()),
+            change: SessionChange::SetInput { text: rest.clone() },
+        });
+        return RuntimeOutcome {
+            result: Ok(events),
+            follow_up: Some(FollowUp::Install),
+        };
     }
     if text == "/compact" {
         state.session.input.clone_from(&rest);
@@ -1957,7 +1981,7 @@ impl Emitter for BufferEmitter {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED,
+        COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp,
         RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening,
     };
     use crate::state::AppState;
@@ -1997,6 +2021,31 @@ mod tests {
             } if text == "next"
         )));
         assert!(outcome.follow_up.is_none());
+        assert_eq!(state.lock().expect("state").session.input, "next");
+    }
+
+    #[test]
+    fn install_command_queues_install_and_keeps_the_remaining_queue() {
+        let home = tempdir().expect("temp home");
+        let path = home.path().join("sessions").join("test.md");
+        let mut state = AppState {
+            storage: Storage::from_home(home.path().to_path_buf()),
+            session_path: Some(path),
+            ..AppState::default()
+        };
+        state.session.input = "/install-rin;;next".to_string();
+        let state = Arc::new(Mutex::new(state));
+        let outcome = prepare_send(&state, false, false);
+        let events = outcome.result.expect("install command succeeds");
+        assert!(!events.iter().any(|event| matches!(event, EventBody::Quit)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::SetInput { text },
+                ..
+            } if text == "next"
+        )));
+        assert!(matches!(outcome.follow_up, Some(FollowUp::Install)));
         assert_eq!(state.lock().expect("state").session.input, "next");
     }
 

@@ -10,6 +10,7 @@ mod anthropic;
 mod budget;
 mod config;
 mod index;
+mod install;
 mod mcp;
 mod models;
 mod provider;

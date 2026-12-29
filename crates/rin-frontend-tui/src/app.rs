@@ -288,6 +288,11 @@ impl App {
             ConnectionEvent::Event(EventBody::Quit) => {
                 self.should_quit = true;
             }
+            ConnectionEvent::Event(EventBody::InstallResult { result }) => {
+                if let Err(message) = result {
+                    self.error = Some(message);
+                }
+            }
             ConnectionEvent::Closed(message) => {
                 self.connection_error = Some(message);
             }

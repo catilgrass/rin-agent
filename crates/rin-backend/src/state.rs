@@ -532,7 +532,8 @@ impl AppState {
             | CommandBody::ConfirmReply { .. }
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::CompactNow
-            | CommandBody::ClearError => Err("command must run on a worker".to_string()),
+            | CommandBody::ClearError
+            | CommandBody::InstallRin => Err("command must run on a worker".to_string()),
         }
     }
 

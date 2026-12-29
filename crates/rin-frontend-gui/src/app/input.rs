@@ -18,6 +18,7 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
             || name.eq_ignore_ascii_case("keep")
             || name.eq_ignore_ascii_case("compact")
             || name.eq_ignore_ascii_case("quit")
+            || name.eq_ignore_ascii_case("install-rin")
             || !matches_query(name)
         {
             continue;
@@ -42,6 +43,12 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
         candidates.push(SlashCandidate {
             label: "/quit".to_string(),
             detail: "Quit the frontend".to_string(),
+        });
+    }
+    if matches_query("install-rin") {
+        candidates.push(SlashCandidate {
+            label: "/install-rin".to_string(),
+            detail: "Install Rin for the current user".to_string(),
         });
     }
     candidates
@@ -383,7 +390,7 @@ impl RinView {
     }
 
     pub(super) fn slash_menu(&self, cx: &Context<'_, Self>) -> Option<SlashMenu> {
-        if self.slash.dismissed || self.overlay != Overlay::None {
+        if self.slash.dismissed || self.overlay != Overlay::None || self.install_prompt.is_some() {
             return None;
         }
         self.raw_slash_menu(cx)
@@ -456,6 +463,13 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         let key = event.keystroke.key.to_lowercase();
+        if self.install_prompt.is_some() {
+            if key == "escape" {
+                cx.stop_propagation();
+                self.cancel_install_prompt(cx);
+            }
+            return;
+        }
         if self.delete_confirm.is_some() {
             if key == "enter" {
                 cx.stop_propagation();

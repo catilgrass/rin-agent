@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -308,6 +308,8 @@ pub enum CommandBody {
     CompactNow,
     /// Dismiss the current error message.
     ClearError,
+    /// Install Rin for the current user on the backend machine.
+    InstallRin,
 }
 
 /// Server event sent over the persistent connection.
@@ -378,6 +380,11 @@ pub enum EventBody {
     Usage(UsageView),
     /// Ask the frontend to exit without stopping the backend.
     Quit,
+    /// Result of installing Rin for the current user.
+    InstallResult {
+        /// Installed executable path, or the installation error text.
+        result: Result<PathBuf, String>,
+    },
 }
 
 /// Complete state view sent to a connecting frontend.

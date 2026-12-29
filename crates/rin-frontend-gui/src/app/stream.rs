@@ -4,6 +4,9 @@ use super::*;
 
 impl RinView {
     pub(super) fn toggle_play(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.install_prompt.is_some() {
+            return;
+        }
         if self.compact_stream.is_some() {
             self.send_command(CommandBody::Stop, cx);
             return;

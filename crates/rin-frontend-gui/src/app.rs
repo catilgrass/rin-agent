@@ -51,6 +51,7 @@ mod compact;
 mod context;
 mod elements;
 mod input;
+mod install;
 mod mcp_config;
 mod model;
 mod overlays;
@@ -64,6 +65,7 @@ mod window;
 
 use self::context::{ContextRow, context_list_for, context_rows_for};
 use self::input::update_input_text;
+use self::install::InstallPrompt;
 #[cfg(debug_assertions)]
 use self::window::take_debug_resume;
 use self::window::{initial_window_state, normalized_zoom, window_metrics};
@@ -747,6 +749,7 @@ pub struct RinView {
     index_report: Option<IndexReport>,
     index_error: Option<String>,
     overlay: Overlay,
+    install_prompt: Option<InstallPrompt>,
     settings: Settings,
     threshold: Entity<SliderState>,
     threshold_percent: u8,
@@ -858,7 +861,7 @@ impl RinView {
         let quit_subscription = Self::quit_subscription(cx);
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
-        input.update(cx, |state, cx| state.focus(window, cx));
+        let show_install_prompt = crate::state::install_prompt_needed();
         let focus = cx.focus_handle();
         let context_rows = context_rows_for(&snapshot.session, &HashMap::new(), None);
         let context_list = context_list_for(context_rows.len());
@@ -924,6 +927,7 @@ impl RinView {
             index_report: None,
             index_error: None,
             overlay: Overlay::None,
+            install_prompt: show_install_prompt.then(InstallPrompt::new),
             settings: Settings { auto_compact: true },
             threshold,
             threshold_percent: 80,
@@ -946,7 +950,18 @@ impl RinView {
         view
     }
 
-    fn finish_new(&mut self, host: IpAddr, port: u16, window: &Window, cx: &mut Context<'_, Self>) {
+    fn finish_new(
+        &mut self,
+        host: IpAddr,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.install_prompt.is_some() {
+            self.focus.focus(window, cx);
+        } else {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        }
         self.request_reindex();
         self.start_backend_events(host, port, window, cx);
         self.request_missing_previews(cx);
@@ -1055,6 +1070,7 @@ impl Render for RinView {
         let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let overlay = self.render_overlay(window, cx);
+        let install_dialog = self.render_install_dialog(cx);
         let mut root = div()
             .id("root")
             .track_focus(&self.focus)
@@ -1108,6 +1124,9 @@ impl Render for RinView {
             });
         if let Some(overlay) = overlay {
             root = root.child(overlay);
+        }
+        if let Some(dialog) = install_dialog {
+            root = root.child(dialog);
         }
         root.child(Self::zoom_canvas(cx))
     }
