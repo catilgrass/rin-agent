@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 - Pause at any time with a context hint and play directly from context with a continue hint, bumping the protocol to version 25
 - Collapse session folders by default in the GUI
 - Replace the left session sidebar with a centered searchable tree overlay
+- Add Rin identity and input queue lock guidance to the default prompt
 
 ### Removed
 
