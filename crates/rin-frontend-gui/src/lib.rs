@@ -33,16 +33,12 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
         }
     };
     let ui_state = state::load().normalized();
-    let background_accent = ui_state
-        .background_image
-        .as_deref()
-        .and_then(theme::background_accent);
     let theme_options = theme::ThemeOptions {
         color: ui_state.theme_color,
         custom_light_bg: ui_state.custom_light_bg,
         custom_dark_bg: ui_state.custom_dark_bg,
         custom_primary: ui_state.custom_primary,
-        background_accent,
+        background_accent: None,
     };
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
@@ -85,7 +81,6 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
                         &snapshot,
                         &ui_state,
                         window_style,
-                        background_accent,
                         cx,
                     )
                 });

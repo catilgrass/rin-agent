@@ -5901,6 +5901,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "windows-sys 0.59.0",
+ "zune-jpeg",
 ]
 
 [[package]]

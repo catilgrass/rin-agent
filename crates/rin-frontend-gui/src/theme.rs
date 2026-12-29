@@ -1,8 +1,9 @@
 //! Palette and theme values for the light and dark appearances.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+
+use image::{DynamicImage, GenericImageView as _};
 
 use gpui::{
     App, HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _,
@@ -280,42 +281,37 @@ fn average_sample(red: u64, green: u64, blue: u64, count: u64) -> u32 {
     (red << 16) | (green << 8) | blue
 }
 
-/// Samples light and dark accent colors from the supplied background image.
+/// Samples light and dark accent colors from a decoded background image.
 #[must_use]
-pub fn background_accent(path: &Path) -> Option<BackgroundAccent> {
-    let image = image::open(path).ok()?.to_rgb8();
+pub fn background_accent(image: &DynamicImage) -> Option<BackgroundAccent> {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
     let total = u64::from(width) * u64::from(height);
     let step = (total / 4096).max(1);
+    let mut samples = Vec::new();
     let mut luma_sum = 0_u64;
-    let mut count = 0_u64;
-    for (index, pixel) in image.pixels().enumerate() {
-        if !(index as u64).is_multiple_of(step) {
-            continue;
-        }
-        let luma = (u64::from(pixel[0]) * 77
-            + u64::from(pixel[1]) * 150
-            + u64::from(pixel[2]) * 29)
-            / 256;
-        luma_sum += luma;
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    let average_luma = luma_sum / count;
-    let mut bright = (0_u64, 0_u64, 0_u64, 0_u64);
-    let mut dark = (0_u64, 0_u64, 0_u64, 0_u64);
-    for (index, pixel) in image.pixels().enumerate() {
-        if !(index as u64).is_multiple_of(step) {
-            continue;
-        }
+    let mut index = 0_u64;
+    while index < total {
+        let x = u32::try_from(index % u64::from(width)).ok()?;
+        let y = u32::try_from(index / u64::from(width)).ok()?;
+        let pixel = image.get_pixel(x, y);
         let red = u64::from(pixel[0]);
         let green = u64::from(pixel[1]);
         let blue = u64::from(pixel[2]);
+        let luma = (red * 77 + green * 150 + blue * 29) / 256;
+        luma_sum += luma;
+        samples.push((red, green, blue));
+        index += step;
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    let average_luma = luma_sum / u64::try_from(samples.len()).ok()?;
+    let mut bright = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut dark = (0_u64, 0_u64, 0_u64, 0_u64);
+    for &(red, green, blue) in &samples {
         let luma = (red * 77 + green * 150 + blue * 29) / 256;
         let slot = if luma >= average_luma {
             &mut bright

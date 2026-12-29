@@ -151,8 +151,9 @@ impl RinView {
         path: PathBuf,
         cx: &mut Context<'_, Self>,
     ) {
-        self.appearance.background_accent = theme::background_accent(&path);
-        self.appearance.background_image = Some(path);
+        self.appearance.background_accent = None;
+        self.appearance.background_image = Some(path.clone());
+        self.start_background_load(path, cx);
         self.apply_theme(self.appearance.dark, cx);
         self.persist_ui_state();
     }
@@ -161,6 +162,7 @@ impl RinView {
         if self.appearance.background_image.take().is_none() {
             return;
         }
+        self.stop_background_load();
         self.appearance.background_accent = None;
         self.apply_theme(self.appearance.dark, cx);
         self.persist_ui_state();

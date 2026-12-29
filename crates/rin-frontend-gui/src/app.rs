@@ -48,6 +48,7 @@ use crate::sample;
 use crate::theme;
 use crate::theme::tone;
 
+mod background;
 mod compact;
 mod context;
 mod elements;
@@ -722,11 +723,7 @@ struct Appearance {
 }
 
 impl Appearance {
-    fn from_ui_state(
-        state: &UiState,
-        background_accent: Option<theme::BackgroundAccent>,
-        system_dark: bool,
-    ) -> Self {
+    fn from_ui_state(state: &UiState, system_dark: bool) -> Self {
         Self {
             theme: state.theme,
             theme_color: state.theme_color,
@@ -735,7 +732,7 @@ impl Appearance {
             custom_light_bg: state.custom_light_bg,
             custom_dark_bg: state.custom_dark_bg,
             custom_primary: state.custom_primary,
-            background_accent,
+            background_accent: None,
             dark: state.theme.resolve(system_dark),
         }
     }
@@ -834,6 +831,7 @@ pub struct RinView {
     window: WindowState,
     window_drag: WindowDrag,
     appearance: Appearance,
+    background: background::BackgroundState,
     zoom_slider: Entity<SliderState>,
     opacity_slider: Entity<SliderState>,
     color_light_input: Entity<TextareaState>,
@@ -979,7 +977,6 @@ impl RinView {
         snapshot: &Snapshot,
         ui_state: &UiState,
         window_style: WindowStyle,
-        background_accent: Option<theme::BackgroundAccent>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let skills = self::sync::skills_from_summaries(snapshot.skills.iter().cloned());
@@ -1121,9 +1118,9 @@ impl RinView {
             window_drag: WindowDrag::default(),
             appearance: Appearance::from_ui_state(
                 ui_state,
-                background_accent,
                 theme::appearance_is_dark(window.appearance()),
             ),
+            background: background::BackgroundState::default(),
             zoom_slider,
             opacity_slider,
             color_light_input,
@@ -1181,6 +1178,9 @@ impl RinView {
         self.request_reindex();
         self.start_backend_events(host, port, window, cx);
         self.request_missing_previews(cx);
+        if let Some(path) = self.appearance.background_image.clone() {
+            self.start_background_load(path, cx);
+        }
     }
 
     fn start_backend_events(
@@ -1285,7 +1285,7 @@ impl Render for RinView {
         let s = Scale(self.zoom);
         let overlay = self.render_overlay(window, cx);
         let install_dialog = self.render_install_dialog(cx);
-        let background_image = self.appearance.background_image.clone();
+        let background_image = self.background.current.clone();
         let background_opacity = self.appearance.background_opacity;
         let mut root = div()
             .id("root")
@@ -1305,7 +1305,7 @@ impl Render for RinView {
             .text_color(rgb(theme::fg()))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
-            .when_some(background_image, |root, path| {
+            .when_some(background_image, |root, image| {
                 root.child(
                     div()
                         .absolute()
@@ -1314,7 +1314,7 @@ impl Render for RinView {
                         .right_0()
                         .bottom_0()
                         .child(
-                            img(path)
+                            img(image)
                                 .w_full()
                                 .h_full()
                                 .object_fit(ObjectFit::Cover)
