@@ -285,6 +285,9 @@ impl App {
             ConnectionEvent::Event(EventBody::Usage(usage)) => {
                 self.usage = usage;
             }
+            ConnectionEvent::Event(EventBody::Quit) => {
+                self.should_quit = true;
+            }
             ConnectionEvent::Closed(message) => {
                 self.connection_error = Some(message);
             }
@@ -672,8 +675,8 @@ pub fn run(host: IpAddr, port: u16) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{App, Overlay};
-    use crate::client::{self, BackendClient};
-    use rin_core::{ConfirmView, RuntimeView};
+    use crate::client::{self, BackendClient, ConnectionEvent};
+    use rin_core::{ConfirmView, EventBody, RuntimeView};
     use std::net::IpAddr;
     use std::sync::mpsc;
 
@@ -685,6 +688,14 @@ mod tests {
             receiver,
             client::empty_snapshot(),
         )
+    }
+
+    #[test]
+    fn quit_event_closes_the_frontend() {
+        let mut app = test_app();
+        assert!(!app.should_quit);
+        app.on_connection_event(ConnectionEvent::Event(EventBody::Quit));
+        assert!(app.should_quit);
     }
 
     #[test]

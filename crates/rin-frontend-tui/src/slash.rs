@@ -47,6 +47,7 @@ pub fn candidates(skills: &[SkillSummary], query: &str) -> Vec<SlashCandidate> {
         if name.is_empty()
             || name.eq_ignore_ascii_case("keep")
             || name.eq_ignore_ascii_case("compact")
+            || name.eq_ignore_ascii_case("quit")
             || !matches_query(name)
         {
             continue;
@@ -65,6 +66,12 @@ pub fn candidates(skills: &[SkillSummary], query: &str) -> Vec<SlashCandidate> {
         candidates.push(SlashCandidate {
             label: "/compact".to_string(),
             detail: "Compact the conversation into a new session".to_string(),
+        });
+    }
+    if matches_query("quit") {
+        candidates.push(SlashCandidate {
+            label: "/quit".to_string(),
+            detail: "Quit the frontend".to_string(),
         });
     }
     candidates
@@ -155,6 +162,11 @@ mod tests {
                 description: "Shadowed by the built-in".to_string(),
                 path: PathBuf::from("keep/SKILL.md"),
             },
+            SkillSummary {
+                name: "quit".to_string(),
+                description: "Shadowed by the built-in".to_string(),
+                path: PathBuf::from("quit/SKILL.md"),
+            },
         ]
     }
 
@@ -164,12 +176,17 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.label)
             .collect();
-        assert_eq!(labels, vec!["/keep", "/bsc", "/compact"]);
+        assert_eq!(labels, vec!["/keep", "/bsc", "/compact", "/quit"]);
         let filtered: Vec<String> = candidates(&skills(), "CO")
             .into_iter()
             .map(|candidate| candidate.label)
             .collect();
         assert_eq!(filtered, vec!["/compact"]);
+        let quitting: Vec<String> = candidates(&skills(), "Q")
+            .into_iter()
+            .map(|candidate| candidate.label)
+            .collect();
+        assert_eq!(quitting, vec!["/quit"]);
     }
 
     #[test]

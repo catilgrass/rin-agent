@@ -99,6 +99,9 @@ impl RinView {
                 self.usage_view = usage;
                 cx.notify();
             }
+            client::ConnectionEvent::Event(EventBody::Quit) => {
+                cx.quit();
+            }
             client::ConnectionEvent::Closed(message) => {
                 eprintln!("rin: backend event connection: {message}");
             }

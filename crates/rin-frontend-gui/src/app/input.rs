@@ -17,6 +17,7 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
         if name.is_empty()
             || name.eq_ignore_ascii_case("keep")
             || name.eq_ignore_ascii_case("compact")
+            || name.eq_ignore_ascii_case("quit")
             || !matches_query(name)
         {
             continue;
@@ -35,6 +36,12 @@ pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandid
         candidates.push(SlashCandidate {
             label: "/compact".to_string(),
             detail: "Compact the conversation into a new session".to_string(),
+        });
+    }
+    if matches_query("quit") {
+        candidates.push(SlashCandidate {
+            label: "/quit".to_string(),
+            detail: "Quit the frontend".to_string(),
         });
     }
     candidates

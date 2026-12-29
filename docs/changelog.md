@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 - Upload pasted and attached files to remote backends and fetch image previews from the backend
 - Add the full-screen terminal frontend with the context transcript, input queue, sessions, models, MCP servers, permissions, usage, project indexes, help and remote attachment previews
 - Add the `--gui` and `--tui` frontend selection flags
+- Add the `/quit` command to exit connected frontends without stopping the backend, bumping the protocol to version 23
 
 ### Changed
 

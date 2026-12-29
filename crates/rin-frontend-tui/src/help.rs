@@ -13,7 +13,7 @@ pub const HELP_LINES: &[&str] = &[
     "Enter: send, stop, resume, or cancel retry",
     "Ctrl+J: insert a newline",
     "Ctrl+C: stop active work or clear the input",
-    "Ctrl+Q: quit Rin",
+    "Ctrl+Q or /quit: quit the frontend",
     "Ctrl+S: open Sessions",
     "Ctrl+L: open Models",
     "Ctrl+P: open Permissions",

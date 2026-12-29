@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -376,6 +376,8 @@ pub enum EventBody {
     },
     /// Context usage estimate changed.
     Usage(UsageView),
+    /// Ask the frontend to exit without stopping the backend.
+    Quit,
 }
 
 /// Complete state view sent to a connecting frontend.

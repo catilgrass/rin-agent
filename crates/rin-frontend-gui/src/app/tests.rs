@@ -71,7 +71,7 @@ fn derives_debug_reload_ack_path() {
 }
 
 #[test]
-fn lists_only_keep_plus_skills_plus_compact() {
+fn lists_only_keep_plus_skills_plus_builtins() {
     let skills = vec![
         Skill {
             name: "bsc".to_string(),
@@ -83,17 +83,27 @@ fn lists_only_keep_plus_skills_plus_compact() {
             description: "Shadowed by the built-in".to_string(),
             path: PathBuf::from("compact/SKILL.md"),
         },
+        Skill {
+            name: "quit".to_string(),
+            description: "Shadowed by the built-in".to_string(),
+            path: PathBuf::from("quit/SKILL.md"),
+        },
     ];
     let labels: Vec<String> = slash_candidates(&skills, "")
         .into_iter()
         .map(|candidate| candidate.label)
         .collect();
-    assert_eq!(labels, vec!["/keep", "/bsc", "/compact"]);
+    assert_eq!(labels, vec!["/keep", "/bsc", "/compact", "/quit"]);
     let filtered: Vec<String> = slash_candidates(&skills, "CO")
         .into_iter()
         .map(|candidate| candidate.label)
         .collect();
     assert_eq!(filtered, vec!["/compact"]);
+    let quitting: Vec<String> = slash_candidates(&skills, "q")
+        .into_iter()
+        .map(|candidate| candidate.label)
+        .collect();
+    assert_eq!(quitting, vec!["/quit"]);
 }
 
 #[test]

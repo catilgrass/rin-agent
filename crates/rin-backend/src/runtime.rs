@@ -413,6 +413,16 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
         return RuntimeOutcome::ok(events);
     };
     let text = segment.text.trim().to_string();
+    if text == "/quit" {
+        state.session.input.clone_from(&rest);
+        let _ = save_session(&state.session, &path);
+        events.push(EventBody::Session {
+            path: Some(path.clone()),
+            change: SessionChange::SetInput { text: rest.clone() },
+        });
+        events.push(EventBody::Quit);
+        return RuntimeOutcome::ok(events);
+    }
     if text == "/compact" {
         state.session.input.clone_from(&rest);
         let _ = save_session(&state.session, &path);
@@ -444,7 +454,7 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
         };
     }
     if let Some((name, message)) = split_slash_command(&text)
-        && !matches!(name.as_str(), "keep" | "compact")
+        && !matches!(name.as_str(), "keep" | "compact" | "quit")
         && let Some(skill) = state
             .skills
             .iter()
@@ -1948,18 +1958,46 @@ impl Emitter for BufferEmitter {
 mod tests {
     use super::{
         COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED,
-        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, reload_compacted_opening,
+        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening,
     };
+    use crate::state::AppState;
     use crate::storage::Storage;
     use rin_core::{
-        COMPACTED_CONTEXT_TITLE, Element, ElementKind, MCP_LOADED_HINT_PREFIX, MCP_MANAGER_NAME,
-        McpRef, PROJECT_LOADED_HINT_PREFIX, Session, hint_body, split_hint_body,
+        COMPACTED_CONTEXT_TITLE, Element, ElementKind, EventBody, MCP_LOADED_HINT_PREFIX,
+        MCP_MANAGER_NAME, McpRef, PROJECT_LOADED_HINT_PREFIX, Session, SessionChange, hint_body,
+        split_hint_body,
     };
     use std::fs;
+    use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
 
     fn element(kind: ElementKind, body: &str) -> Element {
         Element::new(kind, None, body)
+    }
+
+    #[test]
+    fn quit_command_requests_frontend_exit_without_starting_a_task() {
+        let home = tempdir().expect("temp home");
+        let path = home.path().join("sessions").join("test.md");
+        let mut state = AppState {
+            storage: Storage::from_home(home.path().to_path_buf()),
+            session_path: Some(path),
+            ..AppState::default()
+        };
+        state.session.input = "/quit;;next".to_string();
+        let state = Arc::new(Mutex::new(state));
+        let outcome = prepare_send(&state, false, false);
+        let events = outcome.result.expect("quit succeeds");
+        assert!(events.iter().any(|event| matches!(event, EventBody::Quit)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::SetInput { text },
+                ..
+            } if text == "next"
+        )));
+        assert!(outcome.follow_up.is_none());
+        assert_eq!(state.lock().expect("state").session.input, "next");
     }
 
     fn opening_elements() -> Vec<Element> {
