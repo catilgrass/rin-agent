@@ -845,9 +845,9 @@ impl RinView {
             .min_w_0()
             .h(s.px(30.))
             .px(s.px(8.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
-            .border_color(rgb(theme::line_strong()))
+            .border_color(rgb(theme::line_popup()))
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.sessions_search.update(cx, |state, cx| {
                     state.focus(window, cx);
@@ -921,9 +921,9 @@ impl RinView {
             .max_h(relative(0.86))
             .flex()
             .flex_col()
-            .bg(rgb(theme::bg_chrome()))
+            .bg(rgb(theme::bg_popup()))
             .border_1()
-            .border_color(rgb(theme::line_strong()))
+            .border_color(rgb(theme::line_popup()))
             .child(head)
             .child(body)
             .child(self.render_sessions_footer(s, cx));
@@ -1178,7 +1178,7 @@ impl RinView {
             .mb(s.px(4.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
             .child(field)
@@ -1266,7 +1266,7 @@ impl RinView {
             .mb(s.px(4.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
             .child(labeled("Name", &form.name))
@@ -2009,7 +2009,7 @@ impl RinView {
             .my(s.px(1.))
             .p(s.px(4.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
             .child(
@@ -2091,9 +2091,9 @@ impl RinView {
             .max_h(relative(0.86))
             .flex()
             .flex_col()
-            .bg(rgb(theme::bg_chrome()))
+            .bg(rgb(theme::bg_popup()))
             .border_1()
-            .border_color(rgb(theme::line_strong()))
+            .border_color(rgb(theme::line_popup()))
             .child(head)
             .child(body);
         if let Some(footer) = footer {

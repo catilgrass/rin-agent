@@ -369,6 +369,20 @@ pub fn line_popup() -> u32 {
     hsl_to_rgb(hue, saturation, lightness)
 }
 
+/// Returns an input field background tinted toward the active accent hue.
+#[must_use]
+pub fn bg_input() -> u32 {
+    let palette = palette();
+    let (hue, saturation, _) = rgb_to_hsl(palette.accent);
+    let (_, _, lightness) = rgb_to_hsl(palette.bg_editor);
+    let saturation = if saturation < 0.05 {
+        0.04
+    } else {
+        (saturation * 0.25).clamp(0.04, 0.14)
+    };
+    hsl_to_rgb(hue, saturation, lightness)
+}
+
 pub fn bg_chrome() -> u32 {
     palette().bg_chrome
 }
@@ -545,6 +559,9 @@ pub fn apply(cx: &mut App, dark: bool, options: &ThemeOptions) {
         palette.fg_faint = tint_neutral(palette.fg_faint, hue, 0.08);
         palette.inline_code_fg = tint_neutral(palette.inline_code_fg, hue, 0.1);
         palette.code_block_fg = tint_neutral(palette.code_block_fg, hue, 0.08);
+        let focus_saturation = (saturation * 0.6).clamp(0.18, 0.5);
+        let (_, _, focus_lightness) = rgb_to_hsl(palette.line_focus);
+        palette.line_focus = hsl_to_rgb(hue, focus_saturation, focus_lightness);
     }
     {
         let mut guard = PALETTE.write().unwrap_or_else(PoisonError::into_inner);

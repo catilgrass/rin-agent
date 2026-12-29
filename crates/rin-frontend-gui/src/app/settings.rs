@@ -521,8 +521,8 @@ impl RinView {
                     .py(s.px(1.))
                     .rounded(s.px(3.))
                     .border_1()
-                    .border_color(rgb(theme::line()))
-                    .bg(rgb(theme::bg_editor()))
+                    .border_color(rgb(theme::line_popup()))
+                    .bg(rgb(theme::bg_input()))
                     .child(
                         Textarea::new(input)
                             .appearance(false)

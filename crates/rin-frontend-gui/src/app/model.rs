@@ -892,7 +892,7 @@ impl RinView {
             .mb(s.px(6.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
             .child(
@@ -1234,7 +1234,7 @@ impl RinView {
             .mb(s.px(6.))
             .p(s.px(6.))
             .rounded(s.px(4.))
-            .bg(rgb(theme::bg_editor()))
+            .bg(rgb(theme::bg_input()))
             .border_1()
             .border_color(rgb(theme::line_focus()))
             .child(
@@ -1299,9 +1299,9 @@ impl RinView {
                     .px(s.px(5.))
                     .py(s.px(3.))
                     .rounded(s.px(4.))
-                    .bg(rgb(theme::bg_editor()))
+                    .bg(rgb(theme::bg_input()))
                     .border_1()
-                    .border_color(rgb(theme::line()))
+                    .border_color(rgb(theme::line_popup()))
                     .child(
                         Textarea::new(input)
                             .appearance(false)
