@@ -73,7 +73,7 @@ impl RinView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(tone(0x00_0000, 0.35))
+                .bg(theme::scrim(0.35))
                 .child(card)
                 .into_any_element(),
         )

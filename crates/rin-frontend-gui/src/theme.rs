@@ -265,6 +265,14 @@ fn tint_neutral(color: u32, hue: f32, saturation: f32) -> u32 {
     hsl_to_rgb(hue, saturation, lightness)
 }
 
+fn tint_surface(color: u32, hue: f32, saturation: f32, lightness_cap: Option<f32>) -> u32 {
+    let (_, _, mut lightness) = rgb_to_hsl(color);
+    if let Some(cap) = lightness_cap {
+        lightness = lightness.min(cap);
+    }
+    hsl_to_rgb(hue, saturation, lightness)
+}
+
 fn average_sample(red: u64, green: u64, blue: u64, count: u64) -> u32 {
     let red = u32::try_from(red / count).unwrap_or(0);
     let green = u32::try_from(green / count).unwrap_or(0);
@@ -367,6 +375,27 @@ pub fn line_popup() -> u32 {
         (saturation * 0.45).clamp(0.08, 0.24)
     };
     hsl_to_rgb(hue, saturation, lightness)
+}
+
+/// Returns a dark translucent scrim tinted toward the active accent hue.
+#[must_use]
+pub fn scrim(alpha: f32) -> Hsla {
+    let palette = palette();
+    let (hue, _, _) = rgb_to_hsl(palette.accent);
+    tone(hsl_to_rgb(hue, 0.18, 0.04), alpha)
+}
+
+/// Returns a shade at an angular offset from the active accent hue.
+#[must_use]
+pub fn hue_color(offset_degrees: f32, saturation: f32) -> u32 {
+    let palette = palette();
+    let (hue, _, _) = rgb_to_hsl(palette.accent);
+    let lightness = if is_dark() { 0.62 } else { 0.45 };
+    hsl_to_rgb(
+        hue + offset_degrees / 360.,
+        saturation.clamp(0.15, 0.8),
+        lightness,
+    )
 }
 
 /// Returns an input field background tinted toward the active accent hue.
@@ -553,15 +582,26 @@ pub fn apply(cx: &mut App, dark: bool, options: &ThemeOptions) {
     }
     let (hue, saturation, _) = rgb_to_hsl(palette.accent);
     if saturation >= 0.05 {
+        let haze = (saturation * 0.5).clamp(0.1, 0.28);
+        palette.bg_chrome = tint_surface(palette.bg_chrome, hue, haze * 0.85, None);
+        if options.color != ThemeColor::Custom {
+            palette.bg_editor = tint_surface(palette.bg_editor, hue, haze, Some(0.95));
+        }
+        palette.bg_raised = tint_surface(palette.bg_raised, hue, haze * 1.05, None);
+        palette.bg_hover = tint_surface(palette.bg_hover, hue, haze * 1.25, None);
+        palette.bg_active = tint_surface(palette.bg_active, hue, haze * 1.45, None);
+        palette.line = tint_surface(palette.line, hue, haze * 0.9, None);
+        palette.line_strong = tint_surface(palette.line_strong, hue, haze * 1.1, None);
+        let focus_saturation = (saturation * 0.7).clamp(0.25, 0.6);
+        palette.line_focus = tint_surface(palette.line_focus, hue, focus_saturation, None);
+        palette.code_block_bg = tint_surface(palette.code_block_bg, hue, haze * 0.75, None);
+        palette.ring_track = tint_surface(palette.ring_track, hue, haze * 0.85, None);
         palette.fg = tint_neutral(palette.fg, hue, 0.08);
         palette.fg_strong = tint_neutral(palette.fg_strong, hue, 0.06);
         palette.fg_dim = tint_neutral(palette.fg_dim, hue, 0.1);
         palette.fg_faint = tint_neutral(palette.fg_faint, hue, 0.08);
         palette.inline_code_fg = tint_neutral(palette.inline_code_fg, hue, 0.1);
         palette.code_block_fg = tint_neutral(palette.code_block_fg, hue, 0.08);
-        let focus_saturation = (saturation * 0.6).clamp(0.18, 0.5);
-        let (_, _, focus_lightness) = rgb_to_hsl(palette.line_focus);
-        palette.line_focus = hsl_to_rgb(hue, focus_saturation, focus_lightness);
     }
     {
         let mut guard = PALETTE.write().unwrap_or_else(PoisonError::into_inner);

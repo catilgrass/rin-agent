@@ -2,6 +2,8 @@
 
 use rin_core::{UsageKind as CoreUsageKind, UsageView};
 
+use crate::theme;
+
 /// Grouping of context elements for the usage breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageKind {
@@ -38,15 +40,15 @@ impl UsageKind {
 
     /// Slice color as `0xRRGGBB`.
     #[must_use]
-    pub const fn color(self) -> u32 {
+    pub fn color(self) -> u32 {
         match self {
-            Self::Knowledge => 0x7f_8ea3,
-            Self::Chat => 0x6e_a0ec,
-            Self::Thinking => 0x8d_99ab,
-            Self::Hint => 0xd9_b86c,
-            Self::Read => 0x62_b6c8,
-            Self::Terminal => 0xd0_a26e,
-            Self::Mcp => 0xb4_8ead,
+            Self::Knowledge => theme::hue_color(-25.0, 0.25),
+            Self::Chat => theme::accent(),
+            Self::Thinking => theme::hue_color(20.0, 0.2),
+            Self::Hint => theme::hue_color(55.0, 0.5),
+            Self::Read => theme::hue_color(150.0, 0.45),
+            Self::Terminal => theme::hue_color(190.0, 0.45),
+            Self::Mcp => theme::hue_color(290.0, 0.4),
         }
     }
 }

@@ -985,7 +985,7 @@ impl RinView {
             .left_0()
             .right_0()
             .bottom_0()
-            .bg(tone(0x00_0000, 0.45))
+            .bg(theme::scrim(0.45))
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.close_overlay(window, cx);
             }))
@@ -2107,7 +2107,7 @@ impl RinView {
             .left_0()
             .right_0()
             .bottom_0()
-            .bg(tone(0x00_0000, 0.45))
+            .bg(theme::scrim(0.45))
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.close_overlay(window, cx);
             }));
