@@ -60,6 +60,10 @@ const EARLIER_TERMINAL_OUTPUT_REMOVED: &str = "[earlier terminal output removed]
 const COMPACTED_NOTICE_TITLE: &str = "Context compacted";
 /// Body of the trailing hint that announces a compacted context.
 const COMPACTED_NOTICE_BODY: &str = "The conversation was compacted. Earlier content has been removed and replaced by the summary above. Continue from the summary and the recent context.";
+/// Title of the hint inserted when the user pauses the task.
+const PAUSED_HINT_TITLE: &str = "Paused";
+/// Body of the hint inserted when the user pauses the task.
+const PAUSED_HINT_BODY: &str = "The user paused the task.";
 
 /// Outcome of one runtime command.
 pub struct RuntimeOutcome {
@@ -109,10 +113,9 @@ pub fn handle_command(
 ) -> Option<RuntimeOutcome> {
     match body {
         CommandBody::Send => Some(prepare_send(state, false, false)),
-        CommandBody::Resume => Some(prepare_send(state, true, false)),
         CommandBody::Retry => Some(prepare_retry(state)),
         CommandBody::AddRetries => Some(add_retries(state)),
-        CommandBody::Stop => Some(stop(state, connections)),
+        CommandBody::Stop => Some(stop(state)),
         CommandBody::ConfirmReply { id, allow } => {
             Some(confirm_reply(id, allow, state, connections))
         }
@@ -306,7 +309,7 @@ fn last_terminal_command_ms(session: &Session) -> Option<u64> {
         .and_then(|element| element.timing.map(|timing| timing.at_ms))
 }
 
-fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeOutcome {
+fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> RuntimeOutcome {
     let mut state = lock(state);
     let path = match current_path(&state) {
         Ok(path) => path,
@@ -322,39 +325,14 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
     if !keep_retry {
         state.runtime.retry = None;
     }
-    state.runtime.resume = false;
     state.runtime.preparing = None;
+    state.runtime.started = None;
     state.runtime.thinking_index = None;
     state.runtime.assistant_index = None;
     state.runtime.terminal_index = None;
     let mut events = Vec::new();
-    if resume {
-        if state.session.elements.is_empty() {
-            state.runtime.resume = true;
-            events.push(current_runtime_event(&state));
-            return RuntimeOutcome::ok(events);
-        }
-        let messages = rin_core::build_chat_messages(&state.session);
-        let control = Arc::new(StreamControl::new());
-        state.runtime.live = true;
-        state.runtime.control = Some(Arc::clone(&control));
-        state.runtime.started = Some(Instant::now());
-        let queue = state.session.input.clone();
-        let request = build_chat_request(&state, messages, queue.clone());
-        let round = state.session.next_round();
-        events.push(current_runtime_event(&state));
-        events.push(EventBody::Usage(state.usage_view()));
-        let follow = FollowUp::Stream {
-            path,
-            request,
-            control,
-            queue,
-            current_round: round,
-        };
-        return RuntimeOutcome {
-            result: Ok(events),
-            follow_up: Some(follow),
-        };
+    if context_only {
+        return prepare_context_send(&mut state, path, events);
     }
     let input = state.session.input.clone();
     let Some((segment, rest)) = take_lead(&input) else {
@@ -419,10 +397,7 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
                 follow_up: Some(follow),
             };
         }
-        let _ = current_path(&state);
-        state.runtime.resume = true;
-        events.push(current_runtime_event(&state));
-        return RuntimeOutcome::ok(events);
+        return prepare_context_send(&mut state, path, events);
     };
     let text = segment.text.trim().to_string();
     if text == "/quit" {
@@ -654,6 +629,37 @@ fn prepare_send(state: &SharedState, resume: bool, keep_retry: bool) -> RuntimeO
     }
 }
 
+fn prepare_context_send(
+    state: &mut AppState,
+    path: PathBuf,
+    mut events: Vec<EventBody>,
+) -> RuntimeOutcome {
+    if state.session.elements.is_empty() {
+        events.push(current_runtime_event(state));
+        return RuntimeOutcome::ok(events);
+    }
+    let messages = rin_core::build_chat_messages(&state.session);
+    let control = Arc::new(StreamControl::new());
+    state.runtime.live = true;
+    state.runtime.control = Some(Arc::clone(&control));
+    state.runtime.started = Some(Instant::now());
+    let queue = state.session.input.clone();
+    let request = build_chat_request(state, messages, queue.clone());
+    let round = state.session.next_round();
+    events.push(current_runtime_event(state));
+    events.push(EventBody::Usage(state.usage_view()));
+    RuntimeOutcome {
+        result: Ok(events),
+        follow_up: Some(FollowUp::Stream {
+            path,
+            request,
+            control,
+            queue,
+            current_round: round,
+        }),
+    }
+}
+
 fn split_slash_command(text: &str) -> Option<(String, &str)> {
     let trimmed = text.trim();
     let rest = trimmed.strip_prefix('/')?;
@@ -690,30 +696,103 @@ fn clear_error(state: &SharedState, connections: &SharedConnections) -> RuntimeO
     RuntimeOutcome::ok(Vec::new())
 }
 
-fn stop(state: &SharedState, connections: &SharedConnections) -> RuntimeOutcome {
-    let mut state = lock(state);
-    let control = state.runtime.control.take();
-    let was_live = state.runtime.live;
-    let was_compacting = state.runtime.compacting;
-    if let Some(control) = &control {
+fn stop(state: &SharedState) -> RuntimeOutcome {
+    let mut guard = lock(state);
+    if let Some(control) = guard.runtime.control.take() {
         control.cancel();
     }
-    state.runtime.live = false;
-    state.runtime.compacting = false;
-    state.runtime.preparing = None;
-    state.runtime.pending_confirm = None;
-    state.runtime.thinking_index = None;
-    state.runtime.assistant_index = None;
-    state.runtime.terminal_index = None;
-    state.runtime.retry = None;
-    if was_live {
-        state.runtime.resume = true;
+    guard.runtime.live = false;
+    guard.runtime.compacting = false;
+    guard.runtime.preparing = None;
+    guard.runtime.pending_confirm = None;
+    guard.runtime.pending_question = None;
+    guard.runtime.thinking_index = None;
+    guard.runtime.assistant_index = None;
+    guard.runtime.error = None;
+    guard.runtime.retry = None;
+    guard.runtime.started = None;
+    guard.runtime.pending_compaction = None;
+    let mut events = Vec::new();
+    let path = guard.session_path.clone();
+    finalize_cancelled_tools(&mut guard, path.as_deref(), &mut events);
+    let index = guard.session.elements.len();
+    let mut hint = Element::new(
+        ElementKind::Hint,
+        None,
+        hint_body(PAUSED_HINT_TITLE, PAUSED_HINT_BODY),
+    );
+    stamp_element(&guard.session, &mut hint);
+    guard.session.elements.push(hint.clone());
+    guard.usage.insert(index, &hint);
+    events.push(EventBody::Session {
+        path: path.clone(),
+        change: SessionChange::InsertElement {
+            index,
+            element: hint,
+        },
+    });
+    if let Some(path) = &path {
+        let _ = save_session(&guard.session, path);
     }
-    let event = current_runtime_event(&state);
-    drop(state);
-    broadcast(connections, &Message::Event(event));
-    let _ = was_compacting;
-    RuntimeOutcome::ok(Vec::new())
+    events.push(current_runtime_event(&guard));
+    events.push(current_usage_event(&guard));
+    RuntimeOutcome::ok(events)
+}
+
+fn finalize_cancelled_tools(
+    state: &mut AppState,
+    path: Option<&Path>,
+    events: &mut Vec<EventBody>,
+) {
+    if let Some(index) = state.runtime.terminal_index.take()
+        && let Some(element) = state.session.elements.get_mut(index)
+        && element.kind == ElementKind::ToolResult
+    {
+        let (summary, output) = element
+            .body
+            .split_once('\n')
+            .unwrap_or((element.body.as_str(), ""));
+        let summary = summary.strip_suffix(", running").unwrap_or(summary);
+        let summary = format!("{summary}, cancelled");
+        let trimmed = output.trim_end();
+        let output = if trimmed.is_empty() {
+            "Cancelled.".to_string()
+        } else {
+            format!("{trimmed}\n[cancelled]")
+        };
+        element.body = tool_result_body(&summary, &output);
+        let updated = element.clone();
+        state.usage.replace(index, &updated);
+        events.push(EventBody::Session {
+            path: path.map(Path::to_path_buf),
+            change: SessionChange::UpdateElement {
+                index,
+                element: updated,
+            },
+        });
+    }
+    if matches!(
+        state.session.elements.last().map(|element| element.kind),
+        Some(ElementKind::ToolCall)
+    ) && let Some(call) = state.session.elements.last()
+    {
+        let head = call.body.lines().next().unwrap_or_default();
+        let name = head.split_whitespace().next().unwrap_or("tool");
+        let round = call.round;
+        let index = state.session.elements.len();
+        let mut element = Element::new(
+            ElementKind::ToolResult,
+            round,
+            tool_result_body(&format!("{name}, cancelled"), "Cancelled."),
+        );
+        stamp_element(&state.session, &mut element);
+        state.session.elements.push(element.clone());
+        state.usage.insert(index, &element);
+        events.push(EventBody::Session {
+            path: path.map(Path::to_path_buf),
+            change: SessionChange::InsertElement { index, element },
+        });
+    }
 }
 
 fn confirm_reply(
@@ -887,7 +966,13 @@ fn run_stream_worker(
     {
         let mut guard = lock(&state);
         let tokens = guard.window_tokens();
-        if let Some(slot) = guard.slot_mut(&path) {
+        if let Some(slot) = guard.slot_mut(&path)
+            && slot
+                .runtime
+                .control
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &control))
+        {
             slot.runtime.live = false;
             slot.runtime.control = None;
             slot.runtime.preparing = None;
@@ -895,9 +980,7 @@ fn run_stream_worker(
             slot.runtime.thinking_index = None;
             slot.runtime.assistant_index = None;
             slot.runtime.terminal_index = None;
-            slot.runtime.resume = false;
             if stopped {
-                slot.runtime.resume = true;
                 slot.runtime.error = None;
                 slot.runtime.retry = None;
             } else if let Some(message) = error {
@@ -945,9 +1028,6 @@ fn run_stream_worker(
                 {
                     title = true;
                 }
-                if !done && !needs_discuss {
-                    slot.runtime.resume = true;
-                }
             }
             events.push(runtime_event_for(&path, &slot));
             events.push(EventBody::Usage(slot.usage.view(tokens)));
@@ -955,7 +1035,7 @@ fn run_stream_worker(
     }
     broadcast_events(connections, &events);
     if let Some(summary) = compaction {
-        apply_compaction_summary(state, connections, &path, &summary, auto_send);
+        apply_compaction_summary(state, connections, &path, &summary, auto_send, &control);
     } else if auto_send {
         start_auto_send(state, connections, &path);
     }
@@ -1033,7 +1113,13 @@ fn run_compact_worker(
     let summary = emitter.buffer;
     if stopped {
         let mut guard = lock(&state);
-        if let Some(slot) = guard.slot_mut(&path) {
+        if let Some(slot) = guard.slot_mut(&path)
+            && slot
+                .runtime
+                .control
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &control))
+        {
             slot.runtime.compacting = false;
             slot.runtime.control = None;
             let event = runtime_event_for(&path, &slot);
@@ -1044,7 +1130,13 @@ fn run_compact_worker(
     }
     if let Some(message) = error {
         let mut guard = lock(&state);
-        if let Some(slot) = guard.slot_mut(&path) {
+        if let Some(slot) = guard.slot_mut(&path)
+            && slot
+                .runtime
+                .control
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &control))
+        {
             slot.runtime.compacting = false;
             slot.runtime.control = None;
             slot.runtime.error = Some(message);
@@ -1055,7 +1147,14 @@ fn run_compact_worker(
         }
         return;
     }
-    apply_compaction_summary(state, connections, &path, &summary, continue_after);
+    apply_compaction_summary(
+        state,
+        connections,
+        &path,
+        &summary,
+        continue_after,
+        &control,
+    );
 }
 
 fn apply_compaction_summary(
@@ -1064,7 +1163,11 @@ fn apply_compaction_summary(
     path: &Path,
     raw_summary: &str,
     continue_after: bool,
+    control: &StreamControl,
 ) {
+    if control.is_cancelled() {
+        return;
+    }
     let cleaned = strip_dsml_markup(raw_summary.trim());
     let summary = cleaned.trim();
     if summary.is_empty() {
@@ -1139,6 +1242,11 @@ fn apply_compaction_summary(
     }
     let mut events = Vec::new();
     let mut guard = lock(&state);
+    if control.is_cancelled() {
+        drop(guard);
+        let _ = fs::rename(&archived, path);
+        return;
+    }
     let tokens = guard.window_tokens();
     if let Some(slot) = guard.slot_mut(path) {
         *slot.session = compacted.clone();
@@ -1152,7 +1260,6 @@ fn apply_compaction_summary(
         slot.runtime.pending_compaction = None;
         slot.runtime.error = None;
         slot.runtime.retry = None;
-        slot.runtime.resume = false;
         events.push(EventBody::Session {
             path: Some(path.to_path_buf()),
             change: SessionChange::Replace(compacted),
@@ -1559,6 +1666,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 let existing = match kind {
@@ -1607,7 +1717,9 @@ impl Emitter for RuntimeEmitter {
     }
 
     fn round(&mut self, _index: u32) -> Result<(), String> {
-        self.round_pending = true;
+        if !self.control.is_cancelled() {
+            self.round_pending = true;
+        }
         Ok(())
     }
 
@@ -1616,6 +1728,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 slot.runtime.preparing = Some(tool.to_string());
                 events.push(runtime_event_for(&self.path, &slot));
@@ -1630,6 +1745,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 let round = self.take_round(slot.session);
@@ -1701,6 +1819,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 if let Some(element) = slot.session.elements.get_mut(result_index) {
@@ -1741,6 +1862,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 slot.runtime.preparing = None;
@@ -1801,6 +1925,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 let index = slot.session.elements.len();
@@ -1834,6 +1961,9 @@ impl Emitter for RuntimeEmitter {
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             let tokens = guard.window_tokens();
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 let round = slot.session.next_round();
@@ -1861,11 +1991,17 @@ impl Emitter for RuntimeEmitter {
     }
 
     fn queue(&mut self, content: &str) -> Result<(), String> {
+        if self.control.is_cancelled() {
+            return Ok(());
+        }
         self.queue = content.to_string();
         let mut events = Vec::new();
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(());
+            }
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 slot.session.input = content.to_string();
                 let _ = save_slot(&slot, &self.path);
@@ -1882,11 +2018,17 @@ impl Emitter for RuntimeEmitter {
     }
 
     fn confirm(&mut self, title: &str, detail: &str) -> Result<Decision, String> {
+        if self.control.is_cancelled() {
+            return Ok(Decision::Cancelled);
+        }
         let id = self.control.begin_confirm();
         let mut events = Vec::new();
         {
             let shared = Arc::clone(&self.state);
             let mut guard = lock(&shared);
+            if self.control.is_cancelled() {
+                return Ok(Decision::Cancelled);
+            }
             if let Some(slot) = guard.slot_mut(&self.path.clone()) {
                 slot.runtime.pending_confirm = Some(rin_core::ConfirmView {
                     id,
@@ -1902,6 +2044,9 @@ impl Emitter for RuntimeEmitter {
             Some(false) => Decision::Deny,
             None => Decision::Cancelled,
         };
+        if self.control.is_cancelled() {
+            return Ok(decision);
+        }
         let mut events = Vec::new();
         {
             let shared = Arc::clone(&self.state);
@@ -1982,14 +2127,16 @@ impl Emitter for BufferEmitter {
 mod tests {
     use super::{
         COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp,
-        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening,
+        PAUSED_HINT_BODY, PAUSED_HINT_TITLE, RECENT_TERMINAL_OUTPUT_CHARS, compacted_session,
+        prepare_send, reload_compacted_opening, stop,
     };
+    use crate::agent::StreamControl;
     use crate::state::AppState;
     use crate::storage::Storage;
     use rin_core::{
-        COMPACTED_CONTEXT_TITLE, Element, ElementKind, EventBody, MCP_LOADED_HINT_PREFIX,
-        MCP_MANAGER_NAME, McpRef, PROJECT_LOADED_HINT_PREFIX, Session, SessionChange, hint_body,
-        split_hint_body,
+        COMPACTED_CONTEXT_TITLE, ChatRole, ConfirmView, Element, ElementKind, EventBody,
+        MCP_LOADED_HINT_PREFIX, MCP_MANAGER_NAME, McpRef, PROJECT_LOADED_HINT_PREFIX, Session,
+        SessionChange, hint_body, split_hint_body,
     };
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -1997,6 +2144,143 @@ mod tests {
 
     fn element(kind: ElementKind, body: &str) -> Element {
         Element::new(kind, None, body)
+    }
+
+    fn paused_app(path: &std::path::Path, session: Session) -> AppState {
+        AppState {
+            storage: Storage::from_home(
+                path.parent()
+                    .and_then(std::path::Path::parent)
+                    .expect("home")
+                    .to_path_buf(),
+            ),
+            session_path: Some(path.to_path_buf()),
+            session,
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn pause_inserts_hint_while_idle_and_saves_it() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("pause.md");
+        let state = Arc::new(Mutex::new(paused_app(&path, Session::default())));
+        let outcome = stop(&state);
+        let events = outcome.result.expect("pause succeeds");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::InsertElement { element, .. },
+                ..
+            } if element.kind == ElementKind::Hint
+        )));
+        let guard = state.lock().expect("state");
+        let hint = guard.session.elements.last().expect("pause hint");
+        assert_eq!(hint.kind, ElementKind::Hint);
+        assert_eq!(
+            split_hint_body(&hint.body),
+            (PAUSED_HINT_TITLE, PAUSED_HINT_BODY)
+        );
+        drop(guard);
+        let saved = fs::read_to_string(&path).expect("saved session");
+        assert!(saved.contains(PAUSED_HINT_BODY));
+    }
+
+    #[test]
+    fn pause_cancels_waiting_states_and_closes_open_tool_call_before_hint() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("active.md");
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "run the tool");
+        session.elements.push(Element::new(
+            ElementKind::ToolCall,
+            Some(2),
+            "write_file notes.txt\n{}",
+        ));
+        let mut app = paused_app(&path, session);
+        let control = Arc::new(StreamControl::new());
+        app.runtime.live = true;
+        app.runtime.control = Some(Arc::clone(&control));
+        app.runtime.pending_confirm = Some(ConfirmView {
+            id: 1,
+            title: "Allow write_file?".to_string(),
+            detail: "notes.txt".to_string(),
+        });
+        app.runtime.pending_question = Some(0);
+        app.runtime.retry = Some(crate::state::RetryState::new(3));
+        app.runtime.error = Some("failed".to_string());
+        let state = Arc::new(Mutex::new(app));
+        stop(&state);
+        assert!(control.is_cancelled());
+        let guard = state.lock().expect("state");
+        assert!(!guard.runtime.live);
+        assert!(guard.runtime.pending_confirm.is_none());
+        assert!(guard.runtime.pending_question.is_none());
+        assert!(guard.runtime.retry.is_none());
+        assert!(guard.runtime.error.is_none());
+        assert_eq!(
+            guard.session.elements[guard.session.elements.len() - 2].kind,
+            ElementKind::ToolResult
+        );
+        assert_eq!(
+            guard.session.elements[guard.session.elements.len() - 1].kind,
+            ElementKind::Hint
+        );
+        let messages = rin_core::build_chat_messages(&guard.session);
+        let tool = messages.iter().rev().nth(1).expect("tool result");
+        assert_eq!(tool.role, ChatRole::Tool);
+        assert!(tool.text.contains("Cancelled"));
+        let pause = messages.last().expect("pause message");
+        assert_eq!(pause.role, ChatRole::System);
+        assert!(pause.text.contains(PAUSED_HINT_BODY));
+    }
+
+    #[test]
+    fn play_with_empty_queue_requests_from_existing_context() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("play.md");
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "first task");
+        session.push(ElementKind::Assistant, Some(1), "first answer");
+        let state = Arc::new(Mutex::new(paused_app(&path, session)));
+        let outcome = prepare_send(&state, false, false);
+        let guard = state.lock().expect("state");
+        assert!(guard.runtime.live);
+        assert!(guard.runtime.control.is_some());
+        drop(guard);
+        let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
+            panic!("expected stream follow-up");
+        };
+        assert_ne!(request.messages.len(), 0);
+        assert_eq!(
+            request.messages.last().expect("context").role,
+            ChatRole::Assistant
+        );
+    }
+
+    #[test]
+    fn play_after_pause_includes_pause_hint_in_request_context() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("resume.md");
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "first task");
+        let state = Arc::new(Mutex::new(paused_app(&path, session)));
+        stop(&state);
+        let outcome = prepare_send(&state, false, false);
+        let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
+            panic!("expected stream follow-up");
+        };
+        let pause = request.messages.last().expect("pause context");
+        assert_eq!(pause.role, ChatRole::System);
+        assert!(pause.text.contains(PAUSED_HINT_BODY));
     }
 
     #[test]

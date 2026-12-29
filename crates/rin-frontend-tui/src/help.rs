@@ -10,9 +10,9 @@ pub struct HelpState {
 /// All global and overlay key bindings in display order.
 pub const HELP_LINES: &[&str] = &[
     "Global keys",
-    "Enter: send, stop, resume, or cancel retry",
+    "Enter: play, or pause while working",
     "Ctrl+J: insert a newline",
-    "Ctrl+C: stop active work or clear the input",
+    "Ctrl+C: pause active work or clear the input",
     "Ctrl+Q or /quit: quit the frontend",
     "Ctrl+S: open Sessions",
     "Ctrl+L: open Models",

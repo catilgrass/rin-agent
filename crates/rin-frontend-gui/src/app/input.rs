@@ -540,7 +540,11 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.toggle_play(window, cx);
+        if self.pending_question.is_some() {
+            self.stop_stream(cx);
+        } else {
+            self.toggle_play(window, cx);
+        }
         self.input.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -1082,16 +1086,21 @@ impl RinView {
 
     pub(super) fn request_button(&self, cx: &Context<'_, Self>) -> Stateful<Div> {
         let s = Scale(self.zoom);
-        let playing = self.live.is_some() || self.compact_stream.is_some() || self.is_retrying();
-        let can_request =
-            !playing && self.pending_question.is_none() && self.conversation_len() > 0;
+        let waiting_question = self.pending_question.is_some();
+        let playing = self.live.is_some()
+            || self.compact_stream.is_some()
+            || self.is_retrying()
+            || waiting_question;
+        let can_request = !playing && self.conversation_len() > 0;
         let enabled = playing || can_request;
         let tip = if self.compact_stream.is_some() {
             "Pause compacting"
         } else if self.live.is_some() {
             "Pause the request"
         } else if self.is_retrying() {
-            "Stop retrying"
+            "Pause retrying"
+        } else if waiting_question {
+            "Pause waiting for the answer"
         } else if can_request {
             "Start a request"
         } else {

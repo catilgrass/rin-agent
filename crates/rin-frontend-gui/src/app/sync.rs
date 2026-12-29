@@ -358,7 +358,6 @@ impl RinView {
             tried: retry.tried,
             active: retry.active,
         });
-        self.resume = view.resume;
         self.refresh_tail_item(CONTEXT_TAIL_ITEM);
         self.refresh_tail_item(CONTEXT_ERROR_ITEM);
         self.refresh_tail_item(CONTEXT_CONFIRM_ITEM);

@@ -310,18 +310,14 @@ impl App {
         self.send_command(CommandBody::SetQueue { text });
     }
 
-    /// Executes the same primary action as the GUI play and send button.
+    /// Executes the same primary action as the GUI play and pause button.
     pub(crate) fn toggle_play(&mut self) {
         if self.runtime.compacting {
             self.send_command(CommandBody::Stop);
             return;
         }
         if self.runtime.live {
-            if self.runtime.pending_confirm.is_some() {
-                let _ = self.reply_confirm(true);
-            } else {
-                self.send_command(CommandBody::Stop);
-            }
+            self.send_command(CommandBody::Stop);
             return;
         }
         if self
@@ -330,7 +326,7 @@ impl App {
             .as_ref()
             .is_some_and(|retry| retry.active)
         {
-            self.cancel_retry();
+            self.send_command(CommandBody::Stop);
             return;
         }
         if self.runtime.pending_question.is_some() {
@@ -338,40 +334,30 @@ impl App {
         }
         self.clear_error();
         let queue = self.input.value().trim().to_string();
-        if !self.pending_attachments.is_empty() || !queue.is_empty() {
+        if !self.pending_attachments.is_empty() || !queue.is_empty() || self.conversation_len() > 0
+        {
             self.send_command(CommandBody::Send);
-        } else if self.runtime.resume && self.conversation_len() > 0 {
-            self.send_command(CommandBody::Resume);
         }
     }
 
-    /// Stops active work, cancels retry, clears text, and otherwise leaves the app open.
+    /// Pauses active work, cancels retry, clears text, and otherwise leaves the app open.
     fn cancel_or_clear(&mut self) {
-        if self.runtime.compacting || self.runtime.live {
+        if self.runtime.compacting
+            || self.runtime.live
+            || self
+                .runtime
+                .retry
+                .as_ref()
+                .is_some_and(|retry| retry.active)
+        {
             self.runtime.pending_confirm = None;
             self.send_command(CommandBody::Stop);
-            return;
-        }
-        if self
-            .runtime
-            .retry
-            .as_ref()
-            .is_some_and(|retry| retry.active)
-        {
-            self.cancel_retry();
             return;
         }
         if !self.input.is_empty() {
             self.input.set_text("");
             self.sync_queue();
         }
-    }
-
-    /// Cancels automatic retries and dismisses the current error.
-    fn cancel_retry(&mut self) {
-        self.error = None;
-        self.runtime.retry = None;
-        self.send_command(CommandBody::ClearError);
     }
 
     /// Scrolls the transcript by one page from its current offset.
@@ -386,6 +372,12 @@ impl App {
 
     /// Handles keys while the backend confirmation modal is active.
     fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            self.send_command(CommandBody::Stop);
+            return;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)

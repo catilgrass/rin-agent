@@ -734,7 +734,6 @@ pub struct RinView {
     pending_confirm: Option<PendingConfirm>,
     pending_question: Option<PendingQuestion>,
     pending_compaction: Option<String>,
-    resume: bool,
     error: Option<String>,
     retry: Option<RequestRetry>,
     window_style: WindowStyle,
@@ -912,7 +911,6 @@ impl RinView {
             pending_confirm: None,
             pending_question: None,
             pending_compaction: None,
-            resume: false,
             error: snapshot.models.error.clone(),
             retry: None,
             window_style,
@@ -1021,7 +1019,6 @@ impl RinView {
         {
             Self::start_debug_reload_poll(cx);
             if take_debug_resume() && self.conversation_len() > 0 {
-                self.resume = true;
                 self.toggle_play(window, cx);
             }
         }

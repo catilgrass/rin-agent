@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -282,12 +282,10 @@ pub enum CommandBody {
         /// Project directories.
         projects: Vec<String>,
     },
-    /// Play the queue or resume a paused turn.
+    /// Play the queue, or request from the session context when the queue is empty.
     Send,
-    /// Pause or cancel the running task.
+    /// Pause any active or waiting task and leave a pause hint in the context.
     Stop,
-    /// Resume the queue after a pause.
-    Resume,
     /// Retry the failed request immediately.
     Retry,
     /// Grant additional automatic retries.
@@ -567,8 +565,6 @@ pub struct RuntimeView {
     pub error: Option<String>,
     /// Automatic retry state.
     pub retry: Option<RetryView>,
-    /// Whether the queue may resume after a pause.
-    pub resume: bool,
     /// Element index of the thinking block currently streaming.
     pub thinking_index: Option<usize>,
     /// Element index of the assistant reply currently streaming.

@@ -76,7 +76,6 @@ pub struct RuntimeState {
     pub compacting: bool,
     pub error: Option<String>,
     pub retry: Option<RetryState>,
-    pub resume: bool,
     pub thinking_index: Option<usize>,
     pub assistant_index: Option<usize>,
     pub terminal_index: Option<usize>,
@@ -93,7 +92,6 @@ impl RuntimeState {
             || self.pending_question.is_some()
             || self.error.is_some()
             || self.retry.is_some_and(|retry| retry.active)
-            || self.resume
     }
 
     pub fn view(&self, path: Option<PathBuf>) -> RuntimeView {
@@ -106,7 +104,6 @@ impl RuntimeState {
             compacting: self.compacting,
             error: self.error.clone(),
             retry: self.retry.map(|retry| retry.view()),
-            resume: self.resume,
             thinking_index: self.thinking_index,
             assistant_index: self.assistant_index,
             terminal_index: self.terminal_index,
@@ -526,7 +523,6 @@ impl AppState {
             | CommandBody::SaveBuiltinProvider { .. }
             | CommandBody::Send
             | CommandBody::Stop
-            | CommandBody::Resume
             | CommandBody::Retry
             | CommandBody::AddRetries
             | CommandBody::ConfirmReply { .. }

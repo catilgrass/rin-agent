@@ -350,7 +350,6 @@ fn dispatch_command(
         &body,
         CommandBody::Send
             | CommandBody::Stop
-            | CommandBody::Resume
             | CommandBody::Retry
             | CommandBody::AddRetries
             | CommandBody::ConfirmReply { .. }

@@ -12,15 +12,11 @@ impl RinView {
             return;
         }
         if self.live.is_some() {
-            if self.pending_confirm.is_some() {
-                self.reply_confirm(true, cx);
-            } else {
-                self.stop_stream(cx);
-            }
+            self.stop_stream(cx);
             return;
         }
         if self.is_retrying() {
-            self.cancel_retry(cx);
+            self.stop_stream(cx);
             return;
         }
         if self.pending_question.is_some() {
@@ -30,10 +26,9 @@ impl RinView {
         self.commit_edit(cx);
         self.clear_error(cx);
         let queue = self.input.read(cx).value().trim().to_string();
-        if !self.pending_attachments.is_empty() || !queue.is_empty() {
+        if !self.pending_attachments.is_empty() || !queue.is_empty() || self.conversation_len() > 0
+        {
             self.send_command(CommandBody::Send, cx);
-        } else if self.resume && self.conversation_len() > 0 {
-            self.send_command(CommandBody::Resume, cx);
         }
     }
 
@@ -117,14 +112,6 @@ impl RinView {
 
     pub(super) fn is_retrying(&self) -> bool {
         self.retry.as_ref().is_some_and(|retry| retry.active)
-    }
-
-    pub(super) fn cancel_retry(&mut self, cx: &mut Context<'_, Self>) {
-        self.error = None;
-        self.retry = None;
-        self.send_command(CommandBody::ClearError, cx);
-        self.refresh_tail_item(CONTEXT_ERROR_ITEM);
-        cx.notify();
     }
 
     pub(super) fn on_add_retries(&mut self, _window: &Window, cx: &mut Context<'_, Self>) {
