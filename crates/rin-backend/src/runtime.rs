@@ -203,6 +203,13 @@ fn save_slot(slot: &crate::state::SessionSlot<'_>, path: &Path) -> Result<(), St
         .map_err(|error| format!("Cannot save session `{}`: {error}", path.display()))
 }
 
+fn slot_has_control(slot: &crate::state::SessionSlot<'_>, control: &Arc<StreamControl>) -> bool {
+    slot.runtime
+        .control
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, control))
+}
+
 fn next_user_timing(session: &Session) -> Timing {
     let at_ms = now_ms();
     let since_ms = session
@@ -424,13 +431,20 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
     }
     if text == "/compact" {
         state.session.input.clone_from(&rest);
-        let _ = save_session(&state.session, &path);
         events.push(EventBody::Session {
             path: Some(path.clone()),
             change: SessionChange::SetInput { text: rest.clone() },
         });
-        let messages = rin_core::build_chat_messages(&state.session);
         let (model, provider, reasoning_effort) = model_overrides(&state);
+        let control = Arc::new(StreamControl::new());
+        state.runtime.compacting = true;
+        state.runtime.control = Some(Arc::clone(&control));
+        events.push(current_runtime_event(&state));
+        let session = state.session.clone();
+        let continue_after = should_auto_send(&rest);
+        drop(state);
+        let _ = save_session(&session, &path);
+        let messages = rin_core::build_chat_messages(&session);
         let request = CompactRequest {
             stream_id: 1,
             messages,
@@ -438,17 +452,13 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
             provider,
             reasoning_effort,
         };
-        let control = Arc::new(StreamControl::new());
-        state.runtime.compacting = true;
-        state.runtime.control = Some(Arc::clone(&control));
-        events.push(current_runtime_event(&state));
         return RuntimeOutcome {
             result: Ok(events),
             follow_up: Some(FollowUp::Compact {
                 path,
                 request,
                 control,
-                continue_after: should_auto_send(&rest),
+                continue_after,
             }),
         };
     }
@@ -892,11 +902,19 @@ fn prepare_compact(state: &SharedState, continue_after: bool) -> RuntimeOutcome 
     if state.runtime.live || state.runtime.compacting {
         return RuntimeOutcome::err("A task is already running");
     }
-    let messages = rin_core::build_chat_messages(&state.session);
     if conversation_len(&state.session) == 0 {
         return RuntimeOutcome::err("Nothing to compact");
     }
     let (model, provider, reasoning_effort) = model_overrides(&state);
+    let session = state.session.clone();
+    let control = Arc::new(StreamControl::new());
+    state.runtime.compacting = true;
+    state.runtime.error = None;
+    state.runtime.retry = None;
+    state.runtime.control = Some(Arc::clone(&control));
+    let events = vec![current_runtime_event(&state)];
+    drop(state);
+    let messages = rin_core::build_chat_messages(&session);
     let request = CompactRequest {
         stream_id: 1,
         messages,
@@ -904,12 +922,6 @@ fn prepare_compact(state: &SharedState, continue_after: bool) -> RuntimeOutcome 
         provider,
         reasoning_effort,
     };
-    let control = Arc::new(StreamControl::new());
-    state.runtime.compacting = true;
-    state.runtime.error = None;
-    state.runtime.retry = None;
-    state.runtime.control = Some(Arc::clone(&control));
-    let events = vec![current_runtime_event(&state)];
     RuntimeOutcome {
         result: Ok(events),
         follow_up: Some(FollowUp::Compact {
@@ -966,24 +978,24 @@ fn run_stream_worker(
     {
         let mut guard = lock(&state);
         let tokens = guard.window_tokens();
+        let configs = guard.mcp_configs.clone();
         if let Some(slot) = guard.slot_mut(&path)
-            && slot
-                .runtime
-                .control
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &control))
+            && slot_has_control(&slot, &control)
         {
             slot.runtime.live = false;
-            slot.runtime.control = None;
             slot.runtime.preparing = None;
             slot.runtime.pending_confirm = None;
             slot.runtime.thinking_index = None;
             slot.runtime.assistant_index = None;
             slot.runtime.terminal_index = None;
             if stopped {
+                slot.runtime.compacting = false;
+                slot.runtime.control = None;
                 slot.runtime.error = None;
                 slot.runtime.retry = None;
             } else if let Some(message) = error {
+                slot.runtime.compacting = false;
+                slot.runtime.control = None;
                 slot.runtime.error = Some(message);
                 let retry = slot
                     .runtime
@@ -1014,6 +1026,9 @@ fn run_stream_worker(
                 }
                 if let Some(summary) = slot.runtime.pending_compaction.take() {
                     compaction = Some(summary);
+                    slot.runtime.compacting = true;
+                } else {
+                    slot.runtime.control = None;
                 }
                 if done
                     && slot.runtime.pending_question.is_none()
@@ -1029,6 +1044,8 @@ fn run_stream_worker(
                     title = true;
                 }
             }
+            let tail = crate::state::cached_session_tail(&configs, &slot.session);
+            slot.usage.set_tail(tail);
             events.push(runtime_event_for(&path, &slot));
             events.push(EventBody::Usage(slot.usage.view(tokens)));
         }
@@ -1114,11 +1131,7 @@ fn run_compact_worker(
     if stopped {
         let mut guard = lock(&state);
         if let Some(slot) = guard.slot_mut(&path)
-            && slot
-                .runtime
-                .control
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &control))
+            && slot_has_control(&slot, &control)
         {
             slot.runtime.compacting = false;
             slot.runtime.control = None;
@@ -1131,11 +1144,7 @@ fn run_compact_worker(
     if let Some(message) = error {
         let mut guard = lock(&state);
         if let Some(slot) = guard.slot_mut(&path)
-            && slot
-                .runtime
-                .control
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &control))
+            && slot_has_control(&slot, &control)
         {
             slot.runtime.compacting = false;
             slot.runtime.control = None;
@@ -1163,7 +1172,7 @@ fn apply_compaction_summary(
     path: &Path,
     raw_summary: &str,
     continue_after: bool,
-    control: &StreamControl,
+    control: &Arc<StreamControl>,
 ) {
     if control.is_cancelled() {
         return;
@@ -1176,6 +1185,7 @@ fn apply_compaction_summary(
             connections,
             path,
             "Compaction returned an empty summary".to_string(),
+            control,
         );
         return;
     }
@@ -1188,11 +1198,21 @@ fn apply_compaction_summary(
             connections,
             path,
             "Session path has no file name".to_string(),
+            control,
         );
         return;
     };
-    let (session, storage) = {
-        let guard = lock(state);
+    let (session, storage, configs) = {
+        let mut guard = lock(state);
+        let matches = {
+            let Some(slot) = guard.slot_mut(path) else {
+                return;
+            };
+            slot_has_control(&slot, control)
+        };
+        if !matches {
+            return;
+        }
         let session = if guard.session_path.as_deref() == Some(path) {
             guard.session.clone()
         } else {
@@ -1202,7 +1222,7 @@ fn apply_compaction_summary(
                 .map(|task| task.session.clone())
                 .unwrap_or_default()
         };
-        (session, guard.storage.clone())
+        (session, guard.storage.clone(), guard.mcp_configs.clone())
     };
     let parent = path.file_stem().map_or_else(
         || {
@@ -1214,7 +1234,12 @@ fn apply_compaction_summary(
         },
         |stem| stem.to_string_lossy().into_owned(),
     );
-    let opening = reload_compacted_opening(&session, &storage);
+    let Some(opening) = reload_compacted_opening(&session, &storage, control) else {
+        return;
+    };
+    if control.is_cancelled() {
+        return;
+    }
     let compacted = compacted_session(
         &session,
         summary,
@@ -1223,57 +1248,64 @@ fn apply_compaction_summary(
         session.input.clone(),
         opening,
     );
-    let archived = match archive_session(path) {
-        Ok(archived) => archived,
-        Err(message) => {
-            fail_runtime(state, connections, path, message);
-            return;
-        }
-    };
-    if let Err(error) = save_session(&compacted, path) {
-        let _ = fs::rename(&archived, path);
-        fail_runtime(
-            state,
-            connections,
-            path,
-            format!("Cannot save session: {error}"),
-        );
+    let tail = crate::state::cached_session_tail(&configs, &compacted);
+    if control.is_cancelled() {
         return;
     }
     let mut events = Vec::new();
-    let mut guard = lock(&state);
-    if control.is_cancelled() {
-        drop(guard);
-        let _ = fs::rename(&archived, path);
+    let mut failure = None;
+    {
+        let mut guard = lock(state);
+        let tokens = guard.window_tokens();
+        if let Some(slot) = guard.slot_mut(path)
+            && slot_has_control(&slot, control)
+            && !control.is_cancelled()
+        {
+            match archive_session(path) {
+                Ok(archived) => {
+                    if let Err(error) = save_session(&compacted, path) {
+                        let _ = fs::rename(&archived, path);
+                        failure = Some(format!("Cannot save session: {error}"));
+                    } else {
+                        *slot.session = compacted.clone();
+                        slot.usage.reset(&slot.session);
+                        slot.usage.set_tail(tail);
+                        slot.runtime.live = false;
+                        slot.runtime.compacting = false;
+                        slot.runtime.control = None;
+                        slot.runtime.preparing = None;
+                        slot.runtime.pending_confirm = None;
+                        slot.runtime.pending_question = None;
+                        slot.runtime.pending_compaction = None;
+                        slot.runtime.error = None;
+                        slot.runtime.retry = None;
+                        events.push(EventBody::Session {
+                            path: Some(path.to_path_buf()),
+                            change: SessionChange::Replace(compacted),
+                        });
+                        events.push(runtime_event_for(path, &slot));
+                        events.push(EventBody::Usage(slot.usage.view(tokens)));
+                    }
+                }
+                Err(message) => failure = Some(message),
+            }
+        }
+    }
+    if let Some(message) = failure {
+        fail_runtime(state, connections, path, message, control);
         return;
     }
-    let tokens = guard.window_tokens();
-    if let Some(slot) = guard.slot_mut(path) {
-        *slot.session = compacted.clone();
-        slot.usage.reset(&slot.session);
-        slot.usage
-            .set_tail(crate::state::session_tail(&storage, &slot.session));
-        slot.runtime.compacting = false;
-        slot.runtime.control = None;
-        slot.runtime.pending_confirm = None;
-        slot.runtime.pending_question = None;
-        slot.runtime.pending_compaction = None;
-        slot.runtime.error = None;
-        slot.runtime.retry = None;
-        events.push(EventBody::Session {
-            path: Some(path.to_path_buf()),
-            change: SessionChange::Replace(compacted),
-        });
-        events.push(runtime_event_for(path, &slot));
-        events.push(EventBody::Usage(slot.usage.view(tokens)));
+    if events.is_empty() {
+        return;
     }
     if let Some(root) = storage.sessions_dir()
         && let Ok(nodes) = list_sessions(root)
     {
+        let mut guard = lock(state);
         guard.tree.clone_from(&nodes);
+        drop(guard);
         events.push(EventBody::Tree { nodes });
     }
-    drop(guard);
     broadcast_events(connections, &events);
     if continue_after {
         start_auto_send(state, connections, path);
@@ -1285,10 +1317,15 @@ fn fail_runtime(
     connections: &SharedConnections,
     path: &Path,
     message: String,
+    control: &Arc<StreamControl>,
 ) {
     let mut guard = lock(&state);
-    if let Some(slot) = guard.slot_mut(path) {
+    if let Some(slot) = guard.slot_mut(path)
+        && slot_has_control(&slot, control)
+    {
+        slot.runtime.live = false;
         slot.runtime.compacting = false;
+        slot.runtime.control = None;
         slot.runtime.error = Some(message);
         let event = runtime_event_for(path, &slot);
         drop(guard);
@@ -1331,7 +1368,16 @@ fn compacted_session(
 }
 
 /// Reloads opening instructions, skills and active MCP usage for a compacted session.
-fn reload_compacted_opening(session: &Session, storage: &Storage) -> Vec<Element> {
+///
+/// Returns `None` when cancellation is requested before finishing the reload.
+fn reload_compacted_opening(
+    session: &Session,
+    storage: &Storage,
+    control: &StreamControl,
+) -> Option<Vec<Element>> {
+    if control.is_cancelled() {
+        return None;
+    }
     let mut opening = match build_opening(&session.front.projects, storage.home()) {
         Ok(elements) => elements,
         Err(error) => {
@@ -1339,21 +1385,38 @@ fn reload_compacted_opening(session: &Session, storage: &Storage) -> Vec<Element
             vec![default_prompt_element()]
         }
     };
+    if control.is_cancelled() {
+        return None;
+    }
     let previous = mcp_usage_bodies(session);
     for name in session.mcp_servers() {
+        if control.is_cancelled() {
+            return None;
+        }
         if !mcp::server_exists(storage, &name) {
             continue;
         }
-        let body = mcp::usage_for_server(storage, &name, &session.front.projects).unwrap_or_else(
-            |error| {
+        let body = match mcp::usage_for_server_without_start(
+            storage,
+            &name,
+            control.cancel_token(),
+        ) {
+            Ok(body) => body,
+            Err(error) => {
+                if control.is_cancelled() {
+                    return None;
+                }
                 previous.get(&name).cloned().unwrap_or_else(|| {
                     format!("MCP server `{name}` is currently unavailable: {error}")
                 })
-            },
-        );
+            }
+        };
+        if control.is_cancelled() {
+            return None;
+        }
         opening.push(Element::new(ElementKind::Mcp, None, body).with_mcp(McpRef { server: name }));
     }
-    opening
+    Some(opening)
 }
 
 /// Collects the last body of each MCP server from legacy elements and tail hints.
@@ -2523,7 +2586,8 @@ mod tests {
             ],
             ..Session::default()
         };
-        let opening = reload_compacted_opening(&session, &storage);
+        let control = StreamControl::new();
+        let opening = reload_compacted_opening(&session, &storage, &control).expect("opening");
         assert_eq!(opening[0].kind, ElementKind::System);
         assert_ne!(opening[0].body, "stale default");
         assert_eq!(opening[1].kind, ElementKind::System);

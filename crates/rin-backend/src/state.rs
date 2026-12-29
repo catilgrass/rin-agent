@@ -331,9 +331,9 @@ impl AppState {
     }
 
     pub fn sync_usage(&mut self) {
+        let tail = cached_session_tail(&self.mcp_configs, &self.session);
         self.usage.reset(&self.session);
-        self.usage
-            .set_tail(session_tail(&self.storage, &self.session));
+        self.usage.set_tail(tail);
     }
 
     pub fn slot_mut(&mut self, path: &Path) -> Option<SessionSlot<'_>> {
@@ -1254,6 +1254,16 @@ fn mcp_unloaded_hint(name: &str) -> Element {
     Element::new(ElementKind::Hint, None, hint_body(&title, &detail)).with_mcp(McpRef {
         server: name.to_string(),
     })
+}
+
+/// Estimates request-only token additions without network access.
+///
+/// Uses configured server metadata and cached MCP tool lists so commands on the
+/// shared state never wait on MCP I/O.
+#[must_use]
+pub fn cached_session_tail(configs: &[McpConfig], session: &Session) -> UsageTail {
+    let bindings = mcp::bindings_from_configs_cached(configs, &session.mcp_servers());
+    usage::tail_usage(session.front.permission, &session.front.projects, &bindings)
 }
 
 pub fn session_tail(storage: &Storage, session: &Session) -> UsageTail {

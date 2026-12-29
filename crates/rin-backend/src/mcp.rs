@@ -12,6 +12,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -442,6 +443,48 @@ pub fn usage_for_server(
     Ok(usage_listing(&config.name, "", &tools))
 }
 
+/// Builds the MCP usage body without starting a stopped server or polling for it.
+///
+/// Reuses a fresh tool cache, otherwise tries one listing request. Cancellation is
+/// checked between requests and before returning.
+///
+/// # Errors
+///
+/// Returns a message when the server is not configured, unavailable or the
+/// lookup was cancelled.
+pub fn usage_for_server_without_start(
+    storage: &Storage,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    if let Some(internal) = find_internal(name) {
+        let tools = (internal.tools)();
+        return Ok(usage_listing(name, internal.description, &tools));
+    }
+    let config = find_config(storage, name)
+        .ok_or_else(|| format!("MCP server `{name}` is not configured"))?;
+    let server = McpServer::from_config(&config);
+    let tools = match fresh_cached_tools(&server) {
+        Some(Ok(tools)) => tools,
+        Some(Err(error)) => return Err(error),
+        None => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            let tools = list_tools(&server)?;
+            cache_tools(&server, &tools);
+            tools
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    Ok(usage_listing(&config.name, "", &tools))
+}
+
 fn find_config(storage: &Storage, name: &str) -> Option<McpConfig> {
     load_configs(storage)
         .into_iter()
@@ -455,6 +498,23 @@ fn find_config(storage: &Storage, name: &str) -> Option<McpConfig> {
 #[must_use]
 pub fn bindings_for(storage: &Storage, servers: &[String]) -> Vec<McpBinding> {
     let configs = load_configs(storage);
+    bindings_from_configs_with(&configs, servers, cached_tools)
+}
+
+/// Resolves MCP bindings using cached tool lists without network access.
+///
+/// Missing or failed cache entries contribute no tools so callers on the shared
+/// state never wait on MCP I/O.
+#[must_use]
+pub fn bindings_from_configs_cached(configs: &[McpConfig], servers: &[String]) -> Vec<McpBinding> {
+    bindings_from_configs_with(configs, servers, cached_tools_stale)
+}
+
+fn bindings_from_configs_with(
+    configs: &[McpConfig],
+    servers: &[String],
+    tools_for: fn(&McpServer) -> Vec<McpTool>,
+) -> Vec<McpBinding> {
     let mut bindings = Vec::new();
     let mut used = BTreeSet::new();
     for name in servers {
@@ -477,7 +537,7 @@ pub fn bindings_for(storage: &Storage, servers: &[String]) -> Vec<McpBinding> {
             continue;
         };
         let server = McpServer::from_config(config);
-        for tool in cached_tools(&server) {
+        for tool in tools_for(&server) {
             let callable = bind_name(name, &tool.name, &mut used);
             bindings.push(McpBinding {
                 name: callable,
@@ -748,16 +808,10 @@ fn shell_command(command: &str) -> Command {
 }
 
 fn cached_tools(server: &McpServer) -> Vec<McpTool> {
-    let key = server_key(server);
-    {
-        let map = lock_cache();
-        if let Some(entry) = map.get(&key) {
-            let ttl = if entry.ok { SUCCESS_TTL } else { FAILURE_TTL };
-            if entry.at.elapsed() < ttl {
-                return entry.tools.clone();
-            }
-        }
+    if let Some(cached) = fresh_cached_tools(server) {
+        return cached.unwrap_or_default();
     }
+    let key = server_key(server);
     match list_tools(server) {
         Ok(tools) => {
             cache_tools(server, &tools);
@@ -776,6 +830,36 @@ fn cached_tools(server: &McpServer) -> Vec<McpTool> {
             Vec::new()
         }
     }
+}
+
+fn cached_tools_stale(server: &McpServer) -> Vec<McpTool> {
+    let key = server_key(server);
+    let map = lock_cache();
+    let tools = match map.get(&key) {
+        Some(entry) if entry.ok => Some(entry.tools.clone()),
+        _ => None,
+    };
+    drop(map);
+    tools.unwrap_or_default()
+}
+
+fn fresh_cached_tools(server: &McpServer) -> Option<Result<Vec<McpTool>, String>> {
+    let key = server_key(server);
+    let map = lock_cache();
+    let entry = map.get(&key)?;
+    let ok = entry.ok;
+    let ttl = if ok { SUCCESS_TTL } else { FAILURE_TTL };
+    let fresh = entry.at.elapsed() < ttl;
+    let tools = entry.tools.clone();
+    drop(map);
+    if !fresh {
+        return None;
+    }
+    Some(if ok {
+        Ok(tools)
+    } else {
+        Err(format!("MCP server `{}` is unavailable", server.name))
+    })
 }
 
 fn cache_tools(server: &McpServer, tools: &[McpTool]) {
