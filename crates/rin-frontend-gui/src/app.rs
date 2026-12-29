@@ -1000,9 +1000,13 @@ impl RinView {
                 .step(5.)
                 .default_value(zoom * 100.)
         });
-        let zoom_subscription = cx.subscribe(&zoom_slider, |this, _state, event: &SliderEvent, cx| {
-            this.on_zoom_slider_event(event, cx);
-        });
+        let zoom_subscription = cx.subscribe_in(
+            &zoom_slider,
+            window,
+            |this, _state, event: &SliderEvent, window, cx| {
+                this.on_zoom_slider_event(event, window, cx);
+            },
+        );
         let opacity_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)

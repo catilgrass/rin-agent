@@ -354,8 +354,7 @@ impl RinView {
             return false;
         }
         let before = self.context_scroll_offset();
-        let max = self.context_list.max_offset_for_scrollbar().y
-            + Scale(self.zoom).px(TITLE_BAR_HEIGHT);
+        let max = self.context_list.max_offset_for_scrollbar().y;
         // The list re-engages tail following within one pixel of the bottom, so a
         // smaller upward step would simply snap back.
         if step < px(0.) && before + max < px(1.0) && step > px(-SMOOTH_SCROLL_TAIL_GUARD) {
@@ -400,9 +399,7 @@ impl RinView {
     fn context_scroll_offset(&self) -> Pixels {
         let logical = self.context_list.logical_scroll_top();
         if logical.item_ix >= self.context_list.item_count() {
-            px(0.)
-                - (self.context_list.max_offset_for_scrollbar().y
-                    + Scale(self.zoom).px(TITLE_BAR_HEIGHT))
+            px(0.) - self.context_list.max_offset_for_scrollbar().y
         } else {
             self.context_list.scroll_px_offset_for_scrollbar().y
         }
@@ -533,7 +530,13 @@ impl RinView {
             self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
         let right_handle =
             self.render_resize_handle("width-handle-right", ResizeSide::Right, inset, cx);
-        div()
+        let hidden = self.title_bar.hidden && !self.title_bar.hovered;
+        let title_margin = if hidden {
+            px(0.)
+        } else {
+            s.px(TITLE_BAR_HEIGHT)
+        };
+        let container = div()
             .relative()
             .flex()
             .flex_col()
@@ -575,7 +578,6 @@ impl RinView {
                                     self.context_list.clone(),
                                     cx.processor(Self::render_context_item),
                                 )
-                                .pt(s.px(TITLE_BAR_HEIGHT))
                                 .flex_1()
                                 .min_h_0()
                                 .w_full(),
@@ -586,7 +588,18 @@ impl RinView {
             .when_some(pinned, gpui::ParentElement::child)
             .child(left_handle)
             .child(right_handle)
-            .child(Self::resize_drag_canvas(cx, inset, self.zoom))
+            .child(Self::resize_drag_canvas(cx, inset, self.zoom));
+        container
+            .with_spring(
+                "context-title-margin",
+                gpui::SpringAnimation::new(gpui::SpringConfig::new(
+                    TITLE_SPRING_STIFFNESS,
+                    TITLE_SPRING_DAMPING,
+                    1.0,
+                ))
+                .to(title_margin),
+                move |this, margin: Pixels| this.mt(margin),
+            )
             .into_any_element()
     }
 

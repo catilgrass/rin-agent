@@ -355,6 +355,20 @@ pub fn bg_popup() -> u32 {
     hsl_to_rgb(hue, saturation, lightness)
 }
 
+/// Returns a popup border color tinted toward the active accent hue.
+#[must_use]
+pub fn line_popup() -> u32 {
+    let palette = palette();
+    let (hue, saturation, _) = rgb_to_hsl(palette.accent);
+    let (_, _, lightness) = rgb_to_hsl(palette.line_strong);
+    let saturation = if saturation < 0.05 {
+        0.08
+    } else {
+        (saturation * 0.45).clamp(0.08, 0.24)
+    };
+    hsl_to_rgb(hue, saturation, lightness)
+}
+
 pub fn bg_chrome() -> u32 {
     palette().bg_chrome
 }

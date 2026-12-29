@@ -34,10 +34,15 @@ impl RinView {
         })
     }
 
-    pub(super) fn on_zoom_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<'_, Self>) {
+    pub(super) fn on_zoom_slider_event(
+        &mut self,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if let SliderEvent::Change(value) = event {
             let zoom = normalized_zoom(value.end() / 100.);
-            self.set_zoom(zoom, cx);
+            self.set_zoom(zoom, window, cx);
         }
     }
 
@@ -171,13 +176,13 @@ impl RinView {
             .absolute()
             .top(top)
             .right(s.px(8.))
-            .w(s.px(296.))
-            .p(s.px(8.))
+            .w(s.px(260.))
+            .p(s.px(7.))
             .flex()
             .flex_col()
             .bg(rgb(theme::bg_popup()))
             .border_1()
-            .border_color(rgb(theme::line_strong()))
+            .border_color(rgb(theme::line_popup()))
             .rounded(s.px(6.))
             .shadow_lg()
             .child(Self::settings_header(s))
@@ -186,8 +191,8 @@ impl RinView {
                     .id("settings-pop-body")
                     .flex()
                     .flex_col()
-                    .gap(s.px(5.))
-                    .max_h(s.px(460.))
+                    .gap(s.px(4.))
+                    .max_h(s.px(420.))
                     .overflow_y_scroll()
                     .child(Self::settings_slider_row(
                         s,
@@ -202,7 +207,7 @@ impl RinView {
                     .child(Self::settings_slider_row(
                         s,
                         &mono,
-                        "Opacity",
+                        "Alpha",
                         &self.opacity_slider,
                         format!("{:.0}%", self.appearance.background_opacity * 100.),
                     ))
@@ -216,17 +221,17 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(4.))
             .pb(s.px(1.))
             .child(
                 icons::gear_six()
-                    .size(s.px(12.))
+                    .size(s.px(11.))
                     .text_color(rgb(theme::accent())),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(s.px(11.5))
+                    .text_size(s.px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::fg_strong()))
                     .child("Settings"),
@@ -236,9 +241,9 @@ impl RinView {
 
     fn settings_label(s: Scale, text: &'static str) -> Div {
         div()
-            .w(s.px(54.))
+            .w(s.px(42.))
             .flex_none()
-            .text_size(s.px(9.5))
+            .text_size(s.px(9.))
             .text_color(rgb(theme::fg_dim()))
             .child(text)
     }
@@ -254,7 +259,7 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(4.))
             .child(Self::settings_label(s, label))
             .child(
                 div().flex_1().min_w_0().child(
@@ -265,11 +270,11 @@ impl RinView {
             )
             .child(
                 div()
-                    .w(s.px(34.))
+                    .w(s.px(30.))
                     .flex_none()
                     .text_right()
                     .font_family(mono.clone())
-                    .text_size(s.px(9.5))
+                    .text_size(s.px(9.))
                     .text_color(rgb(theme::fg_dim()))
                     .child(value),
             )
@@ -287,14 +292,12 @@ impl RinView {
                     ThemePreference::Dark => icons::moon(),
                     ThemePreference::System => icons::desktop(),
                 };
-                div()
+                let button = div()
                     .id(("settings-theme", index))
                     .flex()
-                    .flex_row()
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .gap(s.px(3.))
                     .py(s.px(2.))
                     .rounded(s.px(3.))
                     .border_1()
@@ -306,24 +309,24 @@ impl RinView {
                     .when(active, |button| button.bg(tone(theme::accent(), 0.16)))
                     .cursor_pointer()
                     .hover(|style| style.bg(tone(theme::fg(), 0.08)))
-                    .text_size(s.px(9.5))
-                    .text_color(rgb(if active {
-                        theme::fg_strong()
-                    } else {
-                        theme::fg_dim()
-                    }))
-                    .child(icon.size(s.px(10.)))
-                    .child(label)
+                    .child(
+                        icon.size(s.px(11.))
+                            .text_color(rgb(if active {
+                                theme::fg_strong()
+                            } else {
+                                theme::fg_dim()
+                            })),
+                    )
                     .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                         this.set_theme_preference(preference, window, cx);
-                    }))
-                    .into_any_element()
+                    }));
+                with_tooltip(button, label).into_any_element()
             });
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(4.))
             .child(Self::settings_label(s, "Theme"))
             .child(
                 div()
@@ -349,14 +352,13 @@ impl RinView {
                     self.appearance.background_accent,
                     self.appearance.custom_primary,
                 );
-                div()
+                let button = div()
                     .id(("settings-color", index))
                     .flex()
-                    .flex_row()
+                    .flex_none()
                     .items_center()
-                    .gap(s.px(3.))
-                    .px(s.px(4.))
-                    .py(s.px(2.))
+                    .justify_center()
+                    .size(s.px(18.))
                     .rounded(s.px(3.))
                     .border_1()
                     .border_color(rgb(if active {
@@ -367,42 +369,25 @@ impl RinView {
                     .when(active, |button| button.bg(tone(theme::accent(), 0.14)))
                     .cursor_pointer()
                     .hover(|style| style.bg(tone(theme::fg(), 0.08)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(s.px(8.))
-                            .rounded_full()
-                            .bg(rgb(swatch)),
-                    )
-                    .child(
-                        div()
-                            .text_size(s.px(9.))
-                            .text_color(rgb(if active {
-                                theme::fg_strong()
-                            } else {
-                                theme::fg_dim()
-                            }))
-                            .child(label),
-                    )
+                    .child(div().size(s.px(9.)).rounded_full().bg(rgb(swatch)))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.set_theme_color(color, cx);
-                    }))
-                    .into_any_element()
+                    }));
+                with_tooltip(button, label).into_any_element()
             });
         div()
             .flex()
             .flex_row()
-            .items_start()
-            .gap(s.px(5.))
-            .child(Self::settings_label(s, "Accent"))
+            .items_center()
+            .gap(s.px(4.))
+            .child(Self::settings_label(s, "Color"))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
-                    .gap(s.px(3.))
+                    .gap(s.px(2.))
                     .children(items),
             )
             .into_any_element()
@@ -418,36 +403,36 @@ impl RinView {
             .map_or_else(|| "None".to_string(), |name| {
                 name.to_string_lossy().into_owned()
             });
-        let mut buttons = vec![
-            Self::settings_text_button(s, "settings-bg-choose", "Choose").on_click(cx.listener(
+        let choose = Self::settings_icon_button(s, "settings-bg-choose", icons::folder_open())
+            .on_click(cx.listener(
                 |_this, _event: &ClickEvent, window, cx| {
                     Self::pick_background_image(window, cx);
                 },
-            ))
-            .into_any_element(),
-        ];
+            ));
+        let choose = with_tooltip(choose, "Background image").into_any_element();
+        let mut buttons = vec![choose];
         if self.appearance.background_image.is_some() {
-            buttons.push(
-                Self::settings_text_button(s, "settings-bg-clear", "Clear")
-                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            let clear =
+                Self::settings_icon_button(s, "settings-bg-clear", icons::x()).on_click(
+                    cx.listener(|this, _event: &ClickEvent, _window, cx| {
                         this.clear_background_image(cx);
-                    }))
-                    .into_any_element(),
-            );
+                    }),
+                );
+            buttons.push(with_tooltip(clear, "Clear image").into_any_element());
         }
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
-            .child(Self::settings_label(s, "Background"))
+            .gap(s.px(4.))
+            .child(Self::settings_label(s, "Image"))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_family(mono)
-                    .text_size(s.px(9.5))
+                    .text_size(s.px(9.))
                     .text_color(rgb(theme::fg_dim()))
                     .child(name),
             )
@@ -455,25 +440,22 @@ impl RinView {
             .into_any_element()
     }
 
-    fn settings_text_button(s: Scale, id: &'static str, label: &'static str) -> Stateful<Div> {
+    fn settings_icon_button(s: Scale, id: &'static str, icon: Svg) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
             .items_center()
             .justify_center()
             .flex_none()
-            .px(s.px(5.))
-            .py(s.px(2.))
+            .size(s.px(18.))
             .rounded(s.px(3.))
             .border_1()
             .border_color(rgb(theme::line()))
             .cursor_pointer()
             .hover(|style| style.bg(tone(theme::fg(), 0.08)))
             .child(
-                div()
-                    .text_size(s.px(9.))
-                    .text_color(rgb(theme::fg_dim()))
-                    .child(label),
+                icon.size(s.px(10.))
+                    .text_color(rgb(theme::fg_dim())),
             )
     }
 
@@ -486,14 +468,14 @@ impl RinView {
             .child(Self::custom_color_row(
                 s,
                 &mono,
-                "Light bg",
+                "Light",
                 self.appearance.custom_light_bg,
                 &self.color_light_input,
             ))
             .child(Self::custom_color_row(
                 s,
                 &mono,
-                "Dark bg",
+                "Dark",
                 self.appearance.custom_dark_bg,
                 &self.color_dark_input,
             ))
@@ -518,12 +500,12 @@ impl RinView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(s.px(5.))
+            .gap(s.px(4.))
             .child(Self::settings_label(s, label))
             .child(
                 div()
                     .flex_none()
-                    .size(s.px(12.))
+                    .size(s.px(10.))
                     .rounded(s.px(3.))
                     .bg(rgb(color))
                     .border_1()
@@ -547,8 +529,8 @@ impl RinView {
                             .bordered(false)
                             .w_full()
                             .font_family(mono.clone())
-                            .text_size(s.px(9.5))
-                            .line_height(s.px(14.))
+                            .text_size(s.px(9.))
+                            .line_height(s.px(13.))
                             .text_color(rgb(theme::fg())),
                     ),
             )

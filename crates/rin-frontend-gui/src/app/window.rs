@@ -296,11 +296,14 @@ impl RinView {
         crate::state::save(&state);
     }
 
-    pub(super) fn set_zoom(&mut self, zoom: f32, cx: &mut Context<'_, Self>) {
+    pub(super) fn set_zoom(&mut self, zoom: f32, window: &mut Window, cx: &mut Context<'_, Self>) {
         if (zoom - self.zoom).abs() < f32::EPSILON {
             return;
         }
         self.zoom = zoom;
+        self.zoom_slider.update(cx, |state, cx| {
+            state.set_value(zoom * 100., window, cx);
+        });
         self.markdown = theme::markdown_style(zoom);
         self.context_list.remeasure();
         if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
@@ -504,7 +507,7 @@ impl RinView {
         canvas(
             |_, _, _| {},
             move |_, (), window, _cx| {
-                window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     // Capture phase runs before any scrollable handles the wheel, so zooming
                     // never leaves the context or the textarea scrolled.
                     if phase != DispatchPhase::Capture || !event.modifiers.control {
@@ -516,7 +519,7 @@ impl RinView {
                     }
                     view.update(cx, |this, cx| {
                         let zoom = zoom_after(this.zoom, lines);
-                        this.set_zoom(zoom, cx);
+                        this.set_zoom(zoom, window, cx);
                     });
                     cx.stop_propagation();
                 });
