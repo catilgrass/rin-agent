@@ -1244,8 +1244,8 @@ impl RinView {
             .flex_none()
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::bg_hover())))
-            .active(|style| style.bg(rgb(theme::bg_active())))
+            .hover(|style| style.bg(tone(theme::fg(), 0.1)))
+            .active(|style| style.bg(tone(theme::fg(), 0.16)))
             .child(icon.size(s.px(15.)).text_color(color))
     }
 

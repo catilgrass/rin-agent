@@ -364,9 +364,9 @@ impl RinView {
             .set_offset_from_scrollbar(gpui::point(px(0.), before - step));
         let after = self.context_scroll_offset();
         if after < before {
-            self.title_bar.hidden = true;
-        } else if after > before {
             self.title_bar.hidden = false;
+        } else if after > before {
+            self.title_bar.hidden = true;
         }
         self.title_bar.last_offset = Some(after);
         let moved = after != before;
@@ -442,9 +442,9 @@ impl RinView {
             if let Some(previous) = self.title_bar.last_offset {
                 let was_hidden = self.title_bar.hidden;
                 if offset < previous - px(0.5) {
-                    self.title_bar.hidden = true;
-                } else if offset > previous + px(0.5) {
                     self.title_bar.hidden = false;
+                } else if offset > previous + px(0.5) {
+                    self.title_bar.hidden = true;
                 }
                 if was_hidden != self.title_bar.hidden {
                     cx.notify();

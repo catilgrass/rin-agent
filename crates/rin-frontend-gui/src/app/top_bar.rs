@@ -25,7 +25,7 @@ impl RinView {
         let perm = with_tooltip(
             Self::icon_button(s, "top-perm", perm_icon(), perm_color)
                 .when(self.overlay == Overlay::Permissions, |button| {
-                    button.bg(rgb(theme::bg_hover()))
+                    button.bg(tone(theme::fg(), 0.14))
                 }),
             "Permissions",
         )
@@ -100,10 +100,11 @@ impl RinView {
         } else {
             px(0.)
         };
+        let lightness = if self.appearance.dark { 0. } else { 1. };
         let gradient = gpui::linear_gradient(
             180.0,
-            gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.5), 0.0),
-            gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.0), 1.0),
+            gpui::linear_color_stop(gpui::hsla(0., 0., lightness, 0.5), 0.0),
+            gpui::linear_color_stop(gpui::hsla(0., 0., lightness, 0.0), 1.0),
         );
         let layer = div()
             .absolute()
@@ -178,15 +179,15 @@ impl RinView {
             .id("top-title")
             .flex()
             .items_center()
-            .h_full()
             .min_w_0()
+            .my(s.px(4.))
             .px(s.px(6.))
             .rounded(s.px(4.))
             .cursor_pointer()
             .when(self.overlay == Overlay::Sessions, |this| {
-                this.bg(tone(theme::accent(), 0.12))
+                this.bg(tone(theme::fg(), 0.14))
             })
-            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .hover(|style| style.bg(tone(theme::fg(), 0.1)))
             .when(drag_enabled, |this| {
                 this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
@@ -382,8 +383,8 @@ impl RinView {
             cx,
         )
         .w(s.px(46.))
-        .hover(|style| style.bg(rgb(theme::bg_hover())))
-        .active(|style| style.bg(rgb(theme::bg_active())))
+        .hover(|style| style.bg(tone(theme::fg(), 0.1)))
+        .active(|style| style.bg(tone(theme::fg(), 0.16)))
         .child(div().w(s.px(10.)).h(s.px(1.)).bg(ink));
         let maximize = Self::window_control_button(
             "window-maximize",
@@ -392,8 +393,8 @@ impl RinView {
             cx,
         )
         .w(s.px(46.))
-        .hover(|style| style.bg(rgb(theme::bg_hover())))
-        .active(|style| style.bg(rgb(theme::bg_active())))
+        .hover(|style| style.bg(tone(theme::fg(), 0.1)))
+        .active(|style| style.bg(tone(theme::fg(), 0.16)))
         .child(Self::maximize_icon(s, maximized, ink));
         let close = Self::window_control_button(
             "window-close",
@@ -403,8 +404,8 @@ impl RinView {
         )
         .group("win-close")
         .w(s.px(46.))
-        .hover(|style| style.bg(rgb(theme::WINDOW_CLOSE_HOVER)))
-        .active(|style| style.bg(rgb(theme::WINDOW_CLOSE_ACTIVE)))
+        .hover(|style| style.bg(tone(theme::WINDOW_CLOSE_HOVER, 0.85)))
+        .active(|style| style.bg(tone(theme::WINDOW_CLOSE_ACTIVE, 0.95)))
         .child(
             icons::x()
                 .size(s.px(12.))
@@ -554,10 +555,10 @@ impl RinView {
             .flex_none()
             .rounded(s.px(4.))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::bg_hover())))
-            .active(|style| style.bg(rgb(theme::bg_active())))
+            .hover(|style| style.bg(tone(theme::fg(), 0.1)))
+            .active(|style| style.bg(tone(theme::fg(), 0.16)))
             .when(self.overlay == Overlay::Projects, |button| {
-                button.bg(rgb(theme::bg_hover()))
+                button.bg(tone(theme::fg(), 0.14))
             })
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.toggle_overlay(Overlay::Projects, window, cx);
@@ -581,7 +582,7 @@ impl RinView {
         let s = Scale(self.zoom);
         let button = Self::icon_button(s, "top-index", icons::database(), tone(theme::fg(), 0.55))
             .when(self.overlay == Overlay::Index, |button| {
-                button.bg(rgb(theme::bg_hover()))
+                button.bg(tone(theme::fg(), 0.14))
             });
         with_tooltip(button, "Project index")
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -594,7 +595,7 @@ impl RinView {
         let s = Scale(self.zoom);
         let button = Self::icon_button(s, "top-settings", icons::gear_six(), tone(theme::fg(), 0.55))
             .when(self.overlay == Overlay::Settings, |button| {
-                button.bg(rgb(theme::bg_hover()))
+                button.bg(tone(theme::fg(), 0.14))
             });
         with_tooltip(button, "Settings")
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {

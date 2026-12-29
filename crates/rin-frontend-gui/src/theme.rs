@@ -485,7 +485,7 @@ pub fn markdown_style(zoom: f32) -> TextViewStyle {
         table_cell: StyleRefinement::default(),
         inline_code: HighlightStyle {
             color: Some(rgb(inline_code_fg()).into()),
-            background_color: Some(rgb(bg_raised()).into()),
+            background_color: Some(tone(0x00_0000, if dark { 0.18 } else { 0.07 })),
             ..Default::default()
         },
         is_dark: dark,
