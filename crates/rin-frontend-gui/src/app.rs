@@ -36,7 +36,8 @@ use rin_core::{
     EventBody, IndexReport, InputLock, InternalMcpSummary, McpConfig, McpStatus, ModelsView,
     Permission, ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange,
     SessionFile, SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
-    ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN, format_since_ms,
+    ThemeColor, ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN,
+    format_since_ms,
     parse_ansi, session_relative_path, split_hint_body, validate_config,
 };
 
@@ -56,6 +57,7 @@ mod mcp_config;
 mod model;
 mod overlays;
 mod sessions;
+mod settings;
 mod stream;
 mod sync;
 #[cfg(test)]
@@ -273,6 +275,7 @@ enum Overlay {
     None,
     Permissions,
     Projects,
+    Settings,
     Index,
     Usage,
     Sessions,
@@ -704,6 +707,54 @@ struct Settings {
     auto_compact: bool,
 }
 
+/// Persisted appearance and theme options for this window.
+#[derive(Clone)]
+struct Appearance {
+    theme: ThemePreference,
+    theme_color: ThemeColor,
+    background_image: Option<PathBuf>,
+    background_opacity: f32,
+    custom_light_bg: u32,
+    custom_dark_bg: u32,
+    custom_primary: u32,
+    background_accent: Option<u32>,
+    dark: bool,
+}
+
+impl Appearance {
+    fn from_ui_state(state: &UiState, background_accent: Option<u32>, system_dark: bool) -> Self {
+        Self {
+            theme: state.theme,
+            theme_color: state.theme_color,
+            background_image: state.background_image.clone(),
+            background_opacity: state.background_opacity,
+            custom_light_bg: state.custom_light_bg,
+            custom_dark_bg: state.custom_dark_bg,
+            custom_primary: state.custom_primary,
+            background_accent,
+            dark: state.theme.resolve(system_dark),
+        }
+    }
+
+    const fn theme_options(&self) -> theme::ThemeOptions {
+        theme::ThemeOptions {
+            color: self.theme_color,
+            custom_light_bg: self.custom_light_bg,
+            custom_dark_bg: self.custom_dark_bg,
+            custom_primary: self.custom_primary,
+            background_accent: self.background_accent,
+        }
+    }
+}
+
+/// One editable custom theme color in the settings popup.
+#[derive(Clone, Copy)]
+enum CustomColorTarget {
+    LightBackground,
+    DarkBackground,
+    Primary,
+}
+
 /// Blueprint pixel lengths scaled by the current zoom factor.
 #[derive(Clone, Copy)]
 struct Scale(f32);
@@ -778,7 +829,12 @@ pub struct RinView {
     handle_reveal: [HandleReveal; 2],
     window: WindowState,
     window_drag: WindowDrag,
-    theme: ThemePreference,
+    appearance: Appearance,
+    zoom_slider: Entity<SliderState>,
+    opacity_slider: Entity<SliderState>,
+    color_light_input: Entity<TextareaState>,
+    color_dark_input: Entity<TextareaState>,
+    color_primary_input: Entity<TextareaState>,
     usage_view: UsageView,
     index_report: Option<IndexReport>,
     index_error: Option<String>,
@@ -911,7 +967,7 @@ impl RinView {
     }
 
     // The constructor wires every view field and startup subscription in one place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn new(
         window: &mut Window,
         host: IpAddr,
@@ -919,6 +975,7 @@ impl RinView {
         snapshot: &Snapshot,
         ui_state: &UiState,
         window_style: WindowStyle,
+        background_accent: Option<u32>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let skills = self::sync::skills_from_summaries(snapshot.skills.iter().cloned());
@@ -932,6 +989,65 @@ impl RinView {
         let (sessions_search, sessions_search_subscription) =
             Self::new_sessions_overlay_state(window, cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
+        let zoom_slider = cx.new(|_| {
+            SliderState::new()
+                .min(ZOOM_MIN * 100.)
+                .max(ZOOM_MAX * 100.)
+                .step(5.)
+                .default_value(zoom * 100.)
+        });
+        let zoom_subscription = cx.subscribe(&zoom_slider, |this, _state, event: &SliderEvent, cx| {
+            this.on_zoom_slider_event(event, cx);
+        });
+        let opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(ui_state.background_opacity * 100.)
+        });
+        let opacity_subscription = cx.subscribe(
+            &opacity_slider,
+            |this, _state, event: &SliderEvent, cx| {
+                this.on_opacity_slider_event(event, cx);
+            },
+        );
+        let color_light_input = Self::new_color_input(window, cx, ui_state.custom_light_bg);
+        let color_dark_input = Self::new_color_input(window, cx, ui_state.custom_dark_bg);
+        let color_primary_input = Self::new_color_input(window, cx, ui_state.custom_primary);
+        let light_subscription = cx.subscribe_in(
+            &color_light_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                this.on_custom_color_event(
+                    CustomColorTarget::LightBackground,
+                    input,
+                    event,
+                    window,
+                    cx,
+                );
+            },
+        );
+        let dark_subscription = cx.subscribe_in(
+            &color_dark_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                this.on_custom_color_event(
+                    CustomColorTarget::DarkBackground,
+                    input,
+                    event,
+                    window,
+                    cx,
+                );
+            },
+        );
+        let primary_subscription = cx.subscribe_in(
+            &color_primary_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                this.on_custom_color_event(CustomColorTarget::Primary, input, event, window, cx);
+            },
+        );
         let quit_subscription = Self::quit_subscription(cx);
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
@@ -995,7 +1111,16 @@ impl RinView {
             handle_reveal: [HandleReveal::default(); 2],
             window: initial_window_state(ui_state, &metrics, window_style, start_minimized),
             window_drag: WindowDrag::default(),
-            theme: ui_state.theme,
+            appearance: Appearance::from_ui_state(
+                ui_state,
+                background_accent,
+                theme::appearance_is_dark(window.appearance()),
+            ),
+            zoom_slider,
+            opacity_slider,
+            color_light_input,
+            color_dark_input,
+            color_primary_input,
             usage_view: snapshot.usage.clone(),
             index_report: None,
             index_error: None,
@@ -1015,6 +1140,11 @@ impl RinView {
             _subscriptions: vec![
                 subscription,
                 threshold_subscription,
+                zoom_subscription,
+                opacity_subscription,
+                light_subscription,
+                dark_subscription,
+                primary_subscription,
                 quit_subscription,
                 bounds_subscription,
                 appearance_subscription,
@@ -1147,6 +1277,8 @@ impl Render for RinView {
         let s = Scale(self.zoom);
         let overlay = self.render_overlay(window, cx);
         let install_dialog = self.render_install_dialog(cx);
+        let background_image = self.appearance.background_image.clone();
+        let background_opacity = self.appearance.background_opacity;
         let mut root = div()
             .id("root")
             .track_focus(&self.focus)
@@ -1165,6 +1297,23 @@ impl Render for RinView {
             .text_color(rgb(theme::fg()))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
+            .when_some(background_image, |root, path| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            img(path)
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Cover)
+                                .opacity(background_opacity),
+                        ),
+                )
+            })
             .child(self.render_context(window, cx))
             .when(!self.context_list.is_following_tail(), |this| {
                 this.child(Self::render_jump_button(s, cx))

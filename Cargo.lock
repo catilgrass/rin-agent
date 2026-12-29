@@ -5895,6 +5895,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "image",
  "raw-window-handle",
  "rin-core",
  "serde_yaml",

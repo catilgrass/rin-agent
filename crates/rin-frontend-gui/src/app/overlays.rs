@@ -295,6 +295,12 @@ impl RinView {
         }
         self.sessions_closing = false;
         self.overlay = overlay;
+        if overlay == Overlay::Settings {
+            let zoom = self.zoom * 100.;
+            self.zoom_slider.update(cx, |state, cx| {
+                state.set_value(zoom, window, cx);
+            });
+        }
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
         if self.overlay != Overlay::Sessions {
@@ -404,6 +410,7 @@ impl RinView {
             Overlay::None => None,
             Overlay::Permissions => Some(self.render_permissions_popover(cx)),
             Overlay::Projects => Some(self.render_projects_popover(cx)),
+            Overlay::Settings => Some(self.render_settings_popover(cx)),
             Overlay::Index => Some(self.render_index_popover(cx)),
             Overlay::Usage => Some(self.render_usage_popover(window, cx)),
             Overlay::Sessions => Some(self.render_sessions_sheet(cx)),

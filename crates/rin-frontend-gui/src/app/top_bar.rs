@@ -34,7 +34,7 @@ impl RinView {
         }));
         let projects = self.projects_button(cx);
         let reindex = self.reindex_button(cx);
-        let theme_button = self.theme_button(cx);
+        let settings = self.settings_button(cx);
         let request = self.request_button(cx);
         let shows_frame = !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. });
@@ -84,7 +84,7 @@ impl RinView {
                     .child(projects)
                     .child(perm)
                     .child(reindex)
-                    .child(theme_button)
+                    .child(settings)
                     .child(request),
             )
             .when_some(end_controls, gpui::ParentElement::child)
@@ -590,17 +590,15 @@ impl RinView {
             .into_any_element()
     }
 
-    pub(super) fn theme_button(&self, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn settings_button(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let (icon, tip) = match self.theme {
-            ThemePreference::System => (icons::desktop(), "Theme: follow system, click for light"),
-            ThemePreference::Light => (icons::sun(), "Theme: light, click for dark"),
-            ThemePreference::Dark => (icons::moon(), "Theme: dark, click for system"),
-        };
-        let button = Self::icon_button(s, "top-theme", icon, tone(theme::fg(), 0.55));
-        with_tooltip(button, tip)
+        let button = Self::icon_button(s, "top-settings", icons::gear_six(), tone(theme::fg(), 0.55))
+            .when(self.overlay == Overlay::Settings, |button| {
+                button.bg(rgb(theme::bg_hover()))
+            });
+        with_tooltip(button, "Settings")
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                this.on_cycle_theme(window, cx);
+                this.toggle_overlay(Overlay::Settings, window, cx);
             }))
             .into_any_element()
     }

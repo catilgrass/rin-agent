@@ -41,6 +41,27 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Accent color selection persisted in the UI state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeColor {
+    /// Default cyan accent.
+    #[default]
+    Cyan,
+    /// Blue accent.
+    Blue,
+    /// Yellow accent.
+    Yellow,
+    /// Red accent.
+    Red,
+    /// Purple accent.
+    Purple,
+    /// Accent sampled from the background image.
+    BackgroundImage,
+    /// Custom background and primary colors.
+    Custom,
+}
+
 impl ThemePreference {
     /// Returns the next preference in the toggle cycle.
     #[must_use]
@@ -87,6 +108,18 @@ pub struct UiState {
     pub text_width_percent: f32,
     /// Theme preference, following the system by default.
     pub theme: ThemePreference,
+    /// Accent color choice.
+    pub theme_color: ThemeColor,
+    /// Background image shown behind the window content.
+    pub background_image: Option<PathBuf>,
+    /// Opacity of the background image, from 0 to 1.
+    pub background_opacity: f32,
+    /// Custom light theme background color as `0xRRGGBB`.
+    pub custom_light_bg: u32,
+    /// Custom dark theme background color as `0xRRGGBB`.
+    pub custom_dark_bg: u32,
+    /// Custom primary color as `0xRRGGBB`.
+    pub custom_primary: u32,
 }
 
 /// Last session selected on the backend, persisted across restarts.
@@ -123,6 +156,12 @@ impl Default for UiState {
             zoom: ZOOM_DEFAULT,
             text_width_percent: TEXT_WIDTH_DEFAULT,
             theme: ThemePreference::System,
+            theme_color: ThemeColor::Cyan,
+            background_image: None,
+            background_opacity: 0.2,
+            custom_light_bg: 0xff_ffff,
+            custom_dark_bg: 0x1a_1d22,
+            custom_primary: 0x6e_a0ec,
         }
     }
 }
@@ -146,6 +185,19 @@ impl UiState {
             text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
                 .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
             theme: self.theme,
+            theme_color: self.theme_color,
+            background_image: self
+                .background_image
+                .clone()
+                .filter(|path| !path.as_os_str().is_empty()),
+            background_opacity: if self.background_opacity.is_finite() {
+                self.background_opacity.clamp(0., 1.)
+            } else {
+                0.2
+            },
+            custom_light_bg: self.custom_light_bg & 0xff_ffff,
+            custom_dark_bg: self.custom_dark_bg & 0xff_ffff,
+            custom_primary: self.custom_primary & 0xff_ffff,
         }
     }
 }
@@ -188,6 +240,7 @@ mod tests {
             zoom: 99.,
             text_width_percent: 200.,
             theme: ThemePreference::Dark,
+            ..UiState::default()
         }
         .normalized();
         assert_eq!(
@@ -203,6 +256,7 @@ mod tests {
                 zoom: 3.,
                 text_width_percent: 100.,
                 theme: ThemePreference::Dark,
+                ..UiState::default()
             }
         );
         let state = UiState {
@@ -225,6 +279,32 @@ mod tests {
                 ..UiState::default()
             }
         );
+    }
+
+    #[test]
+    fn normalizes_theme_appearance_fields() {
+        let state = UiState {
+            theme_color: super::ThemeColor::Purple,
+            background_image: Some(PathBuf::new()),
+            background_opacity: 4.,
+            custom_light_bg: 0x12_34_56_78,
+            custom_dark_bg: 0xab_cd_ef_01,
+            custom_primary: 0xff_00_00_11,
+            ..UiState::default()
+        }
+        .normalized();
+        assert_eq!(state.theme_color, super::ThemeColor::Purple);
+        assert_eq!(state.background_image, None);
+        assert_eq!(state.background_opacity, 1.);
+        assert_eq!(state.custom_light_bg, 0x34_56_78);
+        assert_eq!(state.custom_dark_bg, 0xcd_ef_01);
+        assert_eq!(state.custom_primary, 0x00_00_11);
+        let state = UiState {
+            background_opacity: f32::NAN,
+            ..UiState::default()
+        }
+        .normalized();
+        assert_eq!(state.background_opacity, 0.2);
     }
 
     #[test]

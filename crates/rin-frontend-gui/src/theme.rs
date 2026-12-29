@@ -1,7 +1,8 @@
 //! Palette and theme values for the light and dark appearances.
 
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use gpui::{
     App, HighlightStyle, Hsla, Pixels, SharedString, StyleRefinement, Styled as _,
@@ -12,11 +13,12 @@ use gpui_component::highlighter::HighlightTheme;
 use gpui_component::scroll::ScrollbarMode;
 use gpui_component::text::TextViewStyle;
 use gpui_component::theme::{Theme, ThemeMode};
-use rin_core::AnsiColor;
+use rin_core::{AnsiColor, ThemeColor};
 
 /// Whether the current palette is dark, selected before the first window opens.
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 
+#[derive(Clone, Copy)]
 struct Palette {
     bg_chrome: u32,
     bg_editor: u32,
@@ -95,17 +97,145 @@ pub const WINDOW_MAC_CLOSE: u32 = 0xff_5f57;
 pub const WINDOW_MAC_MINIMIZE: u32 = 0xfe_bc_2e;
 pub const WINDOW_MAC_ZOOM: u32 = 0x28_c8_40;
 
+/// Resolved appearance options passed to the theme installer.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeOptions {
+    /// Selected accent color choice.
+    pub color: ThemeColor,
+    /// Custom light theme background color as `0xRRGGBB`.
+    pub custom_light_bg: u32,
+    /// Custom dark theme background color as `0xRRGGBB`.
+    pub custom_dark_bg: u32,
+    /// Custom primary color as `0xRRGGBB`.
+    pub custom_primary: u32,
+    /// Accent sampled from the active background image, when any.
+    pub background_accent: Option<u32>,
+}
+
+static PALETTE: RwLock<Palette> = RwLock::new(DARK_PALETTE);
+
 /// Returns whether the current palette is dark.
 fn is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
-fn palette() -> &'static Palette {
-    if is_dark() {
-        &DARK_PALETTE
-    } else {
-        &LIGHT_PALETTE
+fn palette() -> Palette {
+    *PALETTE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn channel(color: u32, shift: u32) -> u8 {
+    u8::try_from((color >> shift) & 0xff).unwrap_or(0)
+}
+
+fn shift_color(color: u32, base_bg: u32, bg: u32) -> u32 {
+    let shift = |offset: u32| -> u32 {
+        let current = i32::from(channel(color, offset));
+        let base = i32::from(channel(base_bg, offset));
+        let target = i32::from(channel(bg, offset));
+        let value = (current - base + target).clamp(0, 255);
+        u32::from(u8::try_from(value).unwrap_or(0))
+    };
+    (shift(16) << 16) | (shift(8) << 8) | shift(0)
+}
+
+fn remap_background(base: &Palette, bg: u32) -> Palette {
+    let shift = |color: u32| shift_color(color, base.bg_editor, bg);
+    Palette {
+        bg_chrome: shift(base.bg_chrome),
+        bg_editor: bg,
+        bg_raised: shift(base.bg_raised),
+        bg_hover: shift(base.bg_hover),
+        bg_active: shift(base.bg_active),
+        line: shift(base.line),
+        line_strong: shift(base.line_strong),
+        line_focus: shift(base.line_focus),
+        line_hover: shift(base.line_hover),
+        code_block_bg: shift(base.code_block_bg),
+        ring_track: shift(base.ring_track),
+        ..*base
     }
+}
+
+const fn preset_color(
+    color: ThemeColor,
+    dark: bool,
+    background_accent: Option<u32>,
+    custom_primary: u32,
+) -> Option<u32> {
+    match color {
+        ThemeColor::Cyan => Some(if dark { 0x6e_a0ec } else { 0x3f_72c4 }),
+        ThemeColor::Blue => Some(if dark { 0x5b_8ff0 } else { 0x2a_5fd0 }),
+        ThemeColor::Yellow => Some(if dark { 0xd6_b15e } else { 0xa8_7a1f }),
+        ThemeColor::Red => Some(if dark { 0xd9_7c7c } else { 0xc6_4b4b }),
+        ThemeColor::Purple => Some(if dark { 0xb0_86d6 } else { 0x7b_55b5 }),
+        ThemeColor::BackgroundImage => background_accent,
+        ThemeColor::Custom => Some(custom_primary),
+    }
+}
+
+/// Returns the accent color displayed for one theme color option.
+#[must_use]
+pub fn option_color(
+    color: ThemeColor,
+    dark: bool,
+    background_accent: Option<u32>,
+    custom_primary: u32,
+) -> u32 {
+    let base = if dark {
+        DARK_PALETTE.accent
+    } else {
+        LIGHT_PALETTE.accent
+    };
+    preset_color(color, dark, background_accent, custom_primary).unwrap_or(base)
+}
+
+fn boost_saturation(color: u32) -> u32 {
+    let r = i32::from(channel(color, 16));
+    let g = i32::from(channel(color, 8));
+    let b = i32::from(channel(color, 0));
+    let gray = (r * 77 + g * 150 + b * 29) / 256;
+    let boost = |channel: i32| -> u32 {
+        let value = (gray + (channel - gray) * 2).clamp(0, 255);
+        u32::from(u8::try_from(value).unwrap_or(0))
+    };
+    (boost(r) << 16) | (boost(g) << 8) | boost(b)
+}
+
+/// Samples an accent color from the supplied background image.
+#[must_use]
+pub fn image_accent(path: &Path) -> Option<u32> {
+    let image = image::open(path).ok()?.to_rgb8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let total = u64::from(width) * u64::from(height);
+    let step = (total / 4096).max(1);
+    let mut red = 0_u64;
+    let mut green = 0_u64;
+    let mut blue = 0_u64;
+    let mut count = 0_u64;
+    for (index, pixel) in image.pixels().enumerate() {
+        if !(index as u64).is_multiple_of(step) {
+            continue;
+        }
+        red += u64::from(pixel[0]);
+        green += u64::from(pixel[1]);
+        blue += u64::from(pixel[2]);
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let red = u32::try_from(red / count).unwrap_or(0);
+    let green = u32::try_from(green / count).unwrap_or(0);
+    let blue = u32::try_from(blue / count).unwrap_or(0);
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    if max - min < 12 {
+        return None;
+    }
+    Some(boost_saturation((red << 16) | (green << 8) | blue))
 }
 
 pub fn bg_chrome() -> u32 {
@@ -260,8 +390,30 @@ pub const fn appearance_is_dark(appearance: WindowAppearance) -> bool {
 }
 
 /// Installs the selected palette and Noto Sans typography into the component theme.
-pub fn apply(cx: &mut App, dark: bool) {
+pub fn apply(cx: &mut App, dark: bool, options: &ThemeOptions) {
     DARK_MODE.store(dark, Ordering::Relaxed);
+    let base = if dark { &DARK_PALETTE } else { &LIGHT_PALETTE };
+    let mut palette = *base;
+    if options.color == ThemeColor::Custom {
+        let bg = if dark {
+            options.custom_dark_bg
+        } else {
+            options.custom_light_bg
+        };
+        palette = remap_background(base, bg);
+        palette.accent = options.custom_primary;
+    } else if let Some(accent) = preset_color(
+        options.color,
+        dark,
+        options.background_accent,
+        options.custom_primary,
+    ) {
+        palette.accent = accent;
+    }
+    {
+        let mut guard = PALETTE.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = palette;
+    }
     Theme::change(
         if dark {
             ThemeMode::Dark

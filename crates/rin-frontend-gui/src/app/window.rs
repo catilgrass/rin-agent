@@ -207,7 +207,7 @@ impl RinView {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.theme != ThemePreference::System {
+        if self.appearance.theme != ThemePreference::System {
             return;
         }
         let dark = theme::appearance_is_dark(window.appearance());
@@ -215,7 +215,8 @@ impl RinView {
     }
 
     pub(super) fn apply_theme(&mut self, dark: bool, cx: &mut Context<'_, Self>) {
-        theme::apply(cx, dark);
+        self.appearance.dark = dark;
+        theme::apply(cx, dark, &self.appearance.theme_options());
         self.markdown = theme::markdown_style(self.zoom);
         self.sync_picker_theme(cx);
         cx.notify();
@@ -225,15 +226,6 @@ impl RinView {
         if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
             picker.update(cx, |_, cx| cx.notify());
         }
-    }
-
-    pub(super) fn on_cycle_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
-        self.theme = self.theme.next();
-        let dark = self
-            .theme
-            .resolve(theme::appearance_is_dark(window.appearance()));
-        self.apply_theme(dark, cx);
-        self.persist_ui_state();
     }
 
     #[cfg(debug_assertions)]
@@ -293,7 +285,13 @@ impl RinView {
             window_minimized: self.window.minimized,
             zoom: self.zoom,
             text_width_percent: self.text_width_percent,
-            theme: self.theme,
+            theme: self.appearance.theme,
+            theme_color: self.appearance.theme_color,
+            background_image: self.appearance.background_image.clone(),
+            background_opacity: self.appearance.background_opacity,
+            custom_light_bg: self.appearance.custom_light_bg,
+            custom_dark_bg: self.appearance.custom_dark_bg,
+            custom_primary: self.appearance.custom_primary,
         };
         crate::state::save(&state);
     }

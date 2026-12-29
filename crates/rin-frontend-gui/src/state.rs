@@ -214,6 +214,7 @@ mod tests {
             zoom: 1.25,
             text_width_percent: 72.,
             theme: ThemePreference::Light,
+            ..UiState::default()
         };
         save_at(&path, &state).expect("saves state");
         assert_eq!(load_at(&path).expect("loads state"), state);
