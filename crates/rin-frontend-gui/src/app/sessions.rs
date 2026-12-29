@@ -58,8 +58,8 @@ impl RinView {
     }
 
     pub(super) fn on_toggle_folder(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
-        if !self.collapsed_folders.remove(&path) {
-            self.collapsed_folders.insert(path);
+        if !self.expanded_folders.remove(&path) {
+            self.expanded_folders.insert(path);
         }
         cx.notify();
     }
@@ -1101,7 +1101,7 @@ impl RinView {
         let items = nodes.iter().map(|node| match node {
             SessionNode::Session(file) => self.session_row(s, file, cx),
             SessionNode::Folder(folder) => {
-                let collapsed = self.collapsed_folders.contains(&folder.path);
+                let collapsed = !self.expanded_folders.contains(&folder.path);
                 let caret = if collapsed {
                     icons::caret_right()
                 } else {
