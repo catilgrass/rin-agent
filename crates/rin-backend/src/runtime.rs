@@ -64,6 +64,10 @@ const COMPACTED_NOTICE_BODY: &str = "The conversation was compacted. Earlier con
 const PAUSED_HINT_TITLE: &str = "Paused";
 /// Body of the hint inserted when the user pauses the task.
 const PAUSED_HINT_BODY: &str = "The user paused the task.";
+/// Title of the hint inserted when the user continues from context.
+const CONTINUE_HINT_TITLE: &str = "Continued";
+/// Body of the hint inserted when the user continues from context.
+const CONTINUE_HINT_BODY: &str = "The user actively requested to continue generation.";
 
 /// Outcome of one runtime command.
 pub struct RuntimeOutcome {
@@ -403,6 +407,22 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
                 result: Ok(events),
                 follow_up: Some(follow),
             };
+        }
+        if conversation_len(&state.session) > 0 {
+            let index = state.session.elements.len();
+            let mut element = Element::new(
+                ElementKind::Hint,
+                None,
+                hint_body(CONTINUE_HINT_TITLE, CONTINUE_HINT_BODY),
+            );
+            stamp_element(&state.session, &mut element);
+            state.session.elements.push(element.clone());
+            state.usage.insert(index, &element);
+            let _ = save_session(&state.session, &path);
+            events.push(EventBody::Session {
+                path: Some(path.clone()),
+                change: SessionChange::InsertElement { index, element },
+            });
         }
         return prepare_context_send(&mut state, path, events);
     };
@@ -2189,9 +2209,9 @@ impl Emitter for BufferEmitter {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp,
-        PAUSED_HINT_BODY, PAUSED_HINT_TITLE, RECENT_TERMINAL_OUTPUT_CHARS, compacted_session,
-        prepare_send, reload_compacted_opening, stop,
+        COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, CONTINUE_HINT_BODY, CONTINUE_HINT_TITLE,
+        EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp, PAUSED_HINT_BODY, PAUSED_HINT_TITLE,
+        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening, stop,
     };
     use crate::agent::StreamControl;
     use crate::state::AppState;
@@ -2316,15 +2336,22 @@ mod tests {
         let guard = state.lock().expect("state");
         assert!(guard.runtime.live);
         assert!(guard.runtime.control.is_some());
+        let hint = guard.session.elements.last().expect("continue hint");
+        assert_eq!(hint.kind, ElementKind::Hint);
+        assert_eq!(
+            split_hint_body(&hint.body),
+            (CONTINUE_HINT_TITLE, CONTINUE_HINT_BODY)
+        );
         drop(guard);
+        let saved = fs::read_to_string(&path).expect("saved session");
+        assert!(saved.contains(CONTINUE_HINT_BODY));
         let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
             panic!("expected stream follow-up");
         };
         assert_ne!(request.messages.len(), 0);
-        assert_eq!(
-            request.messages.last().expect("context").role,
-            ChatRole::Assistant
-        );
+        let context = request.messages.last().expect("context");
+        assert_eq!(context.role, ChatRole::System);
+        assert!(context.text.contains(CONTINUE_HINT_BODY));
     }
 
     #[test]
@@ -2341,9 +2368,39 @@ mod tests {
         let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
             panic!("expected stream follow-up");
         };
-        let pause = request.messages.last().expect("pause context");
+        let continue_context = request.messages.last().expect("continue context");
+        assert_eq!(continue_context.role, ChatRole::System);
+        assert!(continue_context.text.contains(CONTINUE_HINT_BODY));
+        let pause = request
+            .messages
+            .get(request.messages.len() - 2)
+            .expect("pause context");
         assert_eq!(pause.role, ChatRole::System);
         assert!(pause.text.contains(PAUSED_HINT_BODY));
+    }
+
+    #[test]
+    fn retry_does_not_add_a_continue_hint() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("retry.md");
+        let mut session = Session::default();
+        session.push(ElementKind::User, Some(1), "first task");
+        let state = Arc::new(Mutex::new(paused_app(&path, session)));
+        let outcome = prepare_send(&state, true, true);
+        let guard = state.lock().expect("state");
+        assert!(!guard.session.elements.iter().any(|element| {
+            element.kind == ElementKind::Hint && element.body.contains(CONTINUE_HINT_BODY)
+        }));
+        drop(guard);
+        let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
+            panic!("expected stream follow-up");
+        };
+        assert!(!request
+            .messages
+            .iter()
+            .any(|message| message.text.contains(CONTINUE_HINT_BODY)));
     }
 
     #[test]
