@@ -717,12 +717,16 @@ struct Appearance {
     custom_light_bg: u32,
     custom_dark_bg: u32,
     custom_primary: u32,
-    background_accent: Option<u32>,
+    background_accent: Option<theme::BackgroundAccent>,
     dark: bool,
 }
 
 impl Appearance {
-    fn from_ui_state(state: &UiState, background_accent: Option<u32>, system_dark: bool) -> Self {
+    fn from_ui_state(
+        state: &UiState,
+        background_accent: Option<theme::BackgroundAccent>,
+        system_dark: bool,
+    ) -> Self {
         Self {
             theme: state.theme,
             theme_color: state.theme_color,
@@ -975,7 +979,7 @@ impl RinView {
         snapshot: &Snapshot,
         ui_state: &UiState,
         window_style: WindowStyle,
-        background_accent: Option<u32>,
+        background_accent: Option<theme::BackgroundAccent>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let skills = self::sync::skills_from_summaries(snapshot.skills.iter().cloned());

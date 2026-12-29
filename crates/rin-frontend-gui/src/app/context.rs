@@ -354,7 +354,8 @@ impl RinView {
             return false;
         }
         let before = self.context_scroll_offset();
-        let max = self.context_list.max_offset_for_scrollbar().y;
+        let max = self.context_list.max_offset_for_scrollbar().y
+            + Scale(self.zoom).px(TITLE_BAR_HEIGHT);
         // The list re-engages tail following within one pixel of the bottom, so a
         // smaller upward step would simply snap back.
         if step < px(0.) && before + max < px(1.0) && step > px(-SMOOTH_SCROLL_TAIL_GUARD) {
@@ -399,7 +400,9 @@ impl RinView {
     fn context_scroll_offset(&self) -> Pixels {
         let logical = self.context_list.logical_scroll_top();
         if logical.item_ix >= self.context_list.item_count() {
-            px(0.) - self.context_list.max_offset_for_scrollbar().y
+            px(0.)
+                - (self.context_list.max_offset_for_scrollbar().y
+                    + Scale(self.zoom).px(TITLE_BAR_HEIGHT))
         } else {
             self.context_list.scroll_px_offset_for_scrollbar().y
         }

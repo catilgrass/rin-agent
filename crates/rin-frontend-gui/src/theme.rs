@@ -28,7 +28,6 @@ struct Palette {
     line: u32,
     line_strong: u32,
     line_focus: u32,
-    line_hover: u32,
     fg: u32,
     fg_strong: u32,
     fg_dim: u32,
@@ -52,7 +51,6 @@ const DARK_PALETTE: Palette = Palette {
     line: 0x26_2a32,
     line_strong: 0x34_3a45,
     line_focus: 0x3a_4657,
-    line_hover: 0x4a_5568,
     fg: 0xb7_bec8,
     fg_strong: 0xe0_e5ec,
     fg_dim: 0x81_8a96,
@@ -76,7 +74,6 @@ const LIGHT_PALETTE: Palette = Palette {
     line: 0xe3_e6eb,
     line_strong: 0xc9_ced7,
     line_focus: 0x7d_a6dc,
-    line_hover: 0xa9_b2bf,
     fg: 0x4a_5261,
     fg_strong: 0x1f_2329,
     fg_dim: 0x6b_7280,
@@ -108,8 +105,17 @@ pub struct ThemeOptions {
     pub custom_dark_bg: u32,
     /// Custom primary color as `0xRRGGBB`.
     pub custom_primary: u32,
-    /// Accent sampled from the active background image, when any.
-    pub background_accent: Option<u32>,
+    /// Accent colors sampled from the active background image, when any.
+    pub background_accent: Option<BackgroundAccent>,
+}
+
+/// Light and dark accent colors sampled from a background image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundAccent {
+    /// Accent used by the light theme.
+    pub day: u32,
+    /// Accent used by the dark theme.
+    pub night: u32,
 }
 
 static PALETTE: RwLock<Palette> = RwLock::new(DARK_PALETTE);
@@ -149,17 +155,16 @@ fn remap_background(base: &Palette, bg: u32) -> Palette {
         line: shift(base.line),
         line_strong: shift(base.line_strong),
         line_focus: shift(base.line_focus),
-        line_hover: shift(base.line_hover),
         code_block_bg: shift(base.code_block_bg),
         ring_track: shift(base.ring_track),
         ..*base
     }
 }
 
-const fn preset_color(
+fn preset_color(
     color: ThemeColor,
     dark: bool,
-    background_accent: Option<u32>,
+    background_accent: Option<BackgroundAccent>,
     custom_primary: u32,
 ) -> Option<u32> {
     match color {
@@ -168,7 +173,9 @@ const fn preset_color(
         ThemeColor::Yellow => Some(if dark { 0xd6_b15e } else { 0xa8_7a1f }),
         ThemeColor::Red => Some(if dark { 0xd9_7c7c } else { 0xc6_4b4b }),
         ThemeColor::Purple => Some(if dark { 0xb0_86d6 } else { 0x7b_55b5 }),
-        ThemeColor::BackgroundImage => background_accent,
+        ThemeColor::BackgroundImage => {
+            background_accent.map(|accent| if dark { accent.night } else { accent.day })
+        }
         ThemeColor::Custom => Some(custom_primary),
     }
 }
@@ -178,7 +185,7 @@ const fn preset_color(
 pub fn option_color(
     color: ThemeColor,
     dark: bool,
-    background_accent: Option<u32>,
+    background_accent: Option<BackgroundAccent>,
     custom_primary: u32,
 ) -> u32 {
     let base = if dark {
@@ -189,21 +196,85 @@ pub fn option_color(
     preset_color(color, dark, background_accent, custom_primary).unwrap_or(base)
 }
 
-fn boost_saturation(color: u32) -> u32 {
-    let r = i32::from(channel(color, 16));
-    let g = i32::from(channel(color, 8));
-    let b = i32::from(channel(color, 0));
-    let gray = (r * 77 + g * 150 + b * 29) / 256;
-    let boost = |channel: i32| -> u32 {
-        let value = (gray + (channel - gray) * 2).clamp(0, 255);
-        u32::from(u8::try_from(value).unwrap_or(0))
-    };
-    (boost(r) << 16) | (boost(g) << 8) | boost(b)
+const fn to_u8(value: f32) -> u8 {
+    let clamped = value.round().clamp(0., 255.);
+    // The value is clamped to the byte range before conversion.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let byte = clamped as u8;
+    byte
 }
 
-/// Samples an accent color from the supplied background image.
+fn rgb_to_hsl(color: u32) -> (f32, f32, f32) {
+    let r = f32::from(channel(color, 16)) / 255.;
+    let g = f32::from(channel(color, 8)) / 255.;
+    let b = f32::from(channel(color, 0)) / 255.;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = f32::midpoint(max, min);
+    if (max - min).abs() < f32::EPSILON {
+        return (0., 0., lightness);
+    }
+    let delta = max - min;
+    let saturation = if lightness > 0.5 {
+        delta / (2. - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if (max - r).abs() < f32::EPSILON {
+        ((g - b) / delta).rem_euclid(6.)
+    } else if (max - g).abs() < f32::EPSILON {
+        (b - r) / delta + 2.
+    } else {
+        (r - g) / delta + 4.
+    } / 6.;
+    (hue.rem_euclid(1.), saturation.clamp(0., 1.), lightness.clamp(0., 1.))
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> u32 {
+    let hue = hue.rem_euclid(1.);
+    if saturation <= f32::EPSILON {
+        let value = to_u8(lightness * 255.);
+        return (u32::from(value) << 16) | (u32::from(value) << 8) | u32::from(value);
+    }
+    let q = if lightness < 0.5 {
+        lightness * (1. + saturation)
+    } else {
+        lightness.mul_add(-saturation, lightness + saturation)
+    };
+    let p = 2.0_f32.mul_add(lightness, -q);
+    let channel_value = |mut t: f32| -> f32 {
+        t = t.rem_euclid(1.);
+        if t < 1. / 6. {
+            ((q - p) * 6.).mul_add(t, p)
+        } else if t < 0.5 {
+            q
+        } else if t < 2. / 3. {
+            ((q - p) * (2. / 3. - t)).mul_add(6., p)
+        } else {
+            p
+        }
+    };
+    let red = to_u8(channel_value(hue + 1. / 3.) * 255.);
+    let green = to_u8(channel_value(hue) * 255.);
+    let blue = to_u8(channel_value(hue - 1. / 3.) * 255.);
+    (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
+}
+
+fn tint_neutral(color: u32, hue: f32, saturation: f32) -> u32 {
+    let (_, _, lightness) = rgb_to_hsl(color);
+    hsl_to_rgb(hue, saturation, lightness)
+}
+
+fn average_sample(red: u64, green: u64, blue: u64, count: u64) -> u32 {
+    let red = u32::try_from(red / count).unwrap_or(0);
+    let green = u32::try_from(green / count).unwrap_or(0);
+    let blue = u32::try_from(blue / count).unwrap_or(0);
+    (red << 16) | (green << 8) | blue
+}
+
+/// Samples light and dark accent colors from the supplied background image.
 #[must_use]
-pub fn image_accent(path: &Path) -> Option<u32> {
+pub fn background_accent(path: &Path) -> Option<BackgroundAccent> {
     let image = image::open(path).ok()?.to_rgb8();
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
@@ -211,31 +282,77 @@ pub fn image_accent(path: &Path) -> Option<u32> {
     }
     let total = u64::from(width) * u64::from(height);
     let step = (total / 4096).max(1);
-    let mut red = 0_u64;
-    let mut green = 0_u64;
-    let mut blue = 0_u64;
+    let mut luma_sum = 0_u64;
     let mut count = 0_u64;
     for (index, pixel) in image.pixels().enumerate() {
         if !(index as u64).is_multiple_of(step) {
             continue;
         }
-        red += u64::from(pixel[0]);
-        green += u64::from(pixel[1]);
-        blue += u64::from(pixel[2]);
+        let luma = (u64::from(pixel[0]) * 77
+            + u64::from(pixel[1]) * 150
+            + u64::from(pixel[2]) * 29)
+            / 256;
+        luma_sum += luma;
         count += 1;
     }
     if count == 0 {
         return None;
     }
-    let red = u32::try_from(red / count).unwrap_or(0);
-    let green = u32::try_from(green / count).unwrap_or(0);
-    let blue = u32::try_from(blue / count).unwrap_or(0);
-    let max = red.max(green).max(blue);
-    let min = red.min(green).min(blue);
-    if max - min < 12 {
+    let average_luma = luma_sum / count;
+    let mut bright = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut dark = (0_u64, 0_u64, 0_u64, 0_u64);
+    for (index, pixel) in image.pixels().enumerate() {
+        if !(index as u64).is_multiple_of(step) {
+            continue;
+        }
+        let red = u64::from(pixel[0]);
+        let green = u64::from(pixel[1]);
+        let blue = u64::from(pixel[2]);
+        let luma = (red * 77 + green * 150 + blue * 29) / 256;
+        let slot = if luma >= average_luma {
+            &mut bright
+        } else {
+            &mut dark
+        };
+        slot.0 += red;
+        slot.1 += green;
+        slot.2 += blue;
+        slot.3 += 1;
+    }
+    let overall = (
+        bright.0 + dark.0,
+        bright.1 + dark.1,
+        bright.2 + dark.2,
+        bright.3 + dark.3,
+    );
+    let bright = if bright.3 == 0 { overall } else { bright };
+    let dark = if dark.3 == 0 { overall } else { dark };
+    let bright_color = average_sample(bright.0, bright.1, bright.2, bright.3);
+    let dark_color = average_sample(dark.0, dark.1, dark.2, dark.3);
+    let (bright_hue, bright_saturation, _) = rgb_to_hsl(bright_color);
+    let (dark_hue, dark_saturation, dark_lightness) = rgb_to_hsl(dark_color);
+    let saturation = bright_saturation.max(dark_saturation);
+    if saturation < 0.04 {
         return None;
     }
-    Some(boost_saturation((red << 16) | (green << 8) | blue))
+    let saturation = (saturation * 1.6).clamp(0.35, 0.8);
+    let day = hsl_to_rgb(dark_hue, saturation, dark_lightness.clamp(0.32, 0.5));
+    let night = hsl_to_rgb(bright_hue, saturation, 0.64);
+    Some(BackgroundAccent { day, night })
+}
+
+/// Returns a raised surface color tinted toward the active accent hue.
+#[must_use]
+pub fn bg_popup() -> u32 {
+    let palette = palette();
+    let (hue, saturation, _) = rgb_to_hsl(palette.accent);
+    let (_, _, lightness) = rgb_to_hsl(palette.bg_raised);
+    let saturation = if saturation < 0.05 {
+        0.06
+    } else {
+        (saturation * 0.35).clamp(0.06, 0.2)
+    };
+    hsl_to_rgb(hue, saturation, lightness)
 }
 
 pub fn bg_chrome() -> u32 {
@@ -268,10 +385,6 @@ pub fn line_strong() -> u32 {
 
 pub fn line_focus() -> u32 {
     palette().line_focus
-}
-
-pub fn line_hover() -> u32 {
-    palette().line_hover
 }
 
 pub fn fg() -> u32 {
@@ -410,6 +523,15 @@ pub fn apply(cx: &mut App, dark: bool, options: &ThemeOptions) {
     ) {
         palette.accent = accent;
     }
+    let (hue, saturation, _) = rgb_to_hsl(palette.accent);
+    if saturation >= 0.05 {
+        palette.fg = tint_neutral(palette.fg, hue, 0.08);
+        palette.fg_strong = tint_neutral(palette.fg_strong, hue, 0.06);
+        palette.fg_dim = tint_neutral(palette.fg_dim, hue, 0.1);
+        palette.fg_faint = tint_neutral(palette.fg_faint, hue, 0.08);
+        palette.inline_code_fg = tint_neutral(palette.inline_code_fg, hue, 0.1);
+        palette.code_block_fg = tint_neutral(palette.code_block_fg, hue, 0.08);
+    }
     {
         let mut guard = PALETTE.write().unwrap_or_else(PoisonError::into_inner);
         *guard = palette;
@@ -443,9 +565,9 @@ pub fn apply(cx: &mut App, dark: bool, options: &ThemeOptions) {
         theme.colors.accent = rgb(bg_raised()).into();
         theme.colors.caret = rgb(fg_strong()).into();
         theme.colors.selection = tone(accent(), 0.28);
-        theme.colors.scrollbar = rgb(bg_editor()).into();
-        theme.colors.scrollbar_thumb = rgb(line_strong()).into();
-        theme.colors.scrollbar_thumb_hover = rgb(line_hover()).into();
+        theme.colors.scrollbar = tone(bg_editor(), 0.0);
+        theme.colors.scrollbar_thumb = rgb(accent()).into();
+        theme.colors.scrollbar_thumb_hover = tone(accent(), 0.82);
     });
 }
 

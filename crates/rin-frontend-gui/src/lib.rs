@@ -36,7 +36,7 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
     let background_accent = ui_state
         .background_image
         .as_deref()
-        .and_then(theme::image_accent);
+        .and_then(theme::background_accent);
     let theme_options = theme::ThemeOptions {
         color: ui_state.theme_color,
         custom_light_bg: ui_state.custom_light_bg,
