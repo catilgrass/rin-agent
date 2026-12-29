@@ -151,9 +151,6 @@ fn classify(path: &Path, file_type: fs::FileType) -> (DirectoryEntryKind, bool, 
 
 /// Returns whether a file type is a symbolic link or a Windows reparse point.
 fn is_symlink(file_type: fs::FileType) -> bool {
-    if file_type.is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt as _;
@@ -161,11 +158,11 @@ fn is_symlink(file_type: fs::FileType) -> bool {
             return true;
         }
     }
-    false
+    file_type.is_symlink()
 }
 
 /// Resolves a Windows shortcut to the first existing target path it records.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn resolve_lnk(path: &Path) -> Option<PathBuf> {
     let data = fs::read(path).ok()?;
     let parsed = parse_lnk(&data)?;
@@ -554,6 +551,7 @@ mod tests {
             Some(Path::new(r"C:\work\project"))
         );
         assert!(parsed.relative.is_none());
+        assert!(parsed.environment_target.is_none());
         assert!(parse_lnk(b"not a shortcut").is_none());
     }
 
