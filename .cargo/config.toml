@@ -1,2 +1,4 @@
 [alias]
 debug-run = "run --package rin-debugger --bin rin-debugger"
+tui = "run --bin rin -- --tui"
+gui = "run --bin rin -- --gui"
