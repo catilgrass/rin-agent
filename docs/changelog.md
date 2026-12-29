@@ -22,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - Shorten Linux home directory prefixes to `~` and show the end of long directory paths in the GUI top bar and pinned-directory list
 - Append project and MCP load and unload hints at the context tail and rebuild opening instructions, MCP usage and recent context after compaction
 - Move associated directories from the metadata row into a top bar popup with a count badge, directory picker and remove controls
+- Extend context content under an auto-hiding gradient title bar with hover reveal and scroll padding
 - Pause at any time with a context hint and play directly from context with a continue hint, bumping the protocol to version 25
 - Collapse session folders by default in the GUI
 - Replace the left session sidebar with a centered searchable tree overlay

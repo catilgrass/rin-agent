@@ -123,6 +123,14 @@ const RESIZE_FADE: Duration = Duration::from_millis(150);
 const SURFACE_FADE: Duration = Duration::from_millis(120);
 /// How far a popover travels up while it fades in, in logical pixels.
 const SURFACE_RISE: f32 = 4.;
+/// Height of the interactive title bar before zoom scaling.
+const TITLE_BAR_HEIGHT: f32 = 36.;
+/// Height of the title gradient, two title bars, so its lower half fades over content.
+const TITLE_GRADIENT_HEIGHT: f32 = TITLE_BAR_HEIGHT * 2.;
+/// Spring stiffness for showing and hiding the title layer.
+const TITLE_SPRING_STIFFNESS: f32 = 460.;
+/// Spring damping for showing and hiding the title layer.
+const TITLE_SPRING_DAMPING: f32 = 42.;
 /// Width of the centered session management overlay.
 const SESSIONS_OVERLAY_WIDTH: f32 = 640.;
 /// Height of the centered session management overlay.
@@ -249,6 +257,14 @@ impl Default for SmoothScroll {
             running: false,
         }
     }
+}
+
+/// Auto-hide state of the title layer.
+#[derive(Default)]
+struct TitleBarState {
+    hidden: bool,
+    hovered: bool,
+    last_offset: Option<Pixels>,
 }
 
 /// Which popover or drawer is open, if any.
@@ -747,6 +763,7 @@ pub struct RinView {
     /// `None` when the input box is out of view, so growth leaves the scroll alone.
     follow_share: Option<f32>,
     smooth_scroll: SmoothScroll,
+    title_bar: TitleBarState,
     live: Option<LiveStream>,
     compact_stream: Option<CompactStream>,
     pending_confirm: Option<PendingConfirm>,
@@ -963,6 +980,7 @@ impl RinView {
             backend_runtime: RuntimeView::default(),
             follow_share: Some(1.0),
             smooth_scroll: SmoothScroll::default(),
+            title_bar: TitleBarState::default(),
             live: None,
             compact_stream: None,
             pending_confirm: None,
@@ -1147,11 +1165,11 @@ impl Render for RinView {
             .text_color(rgb(theme::fg()))
             .font_family("Noto Sans")
             .text_size(s.px(13.))
-            .child(self.render_top_bar(window, cx))
             .child(self.render_context(window, cx))
             .when(!self.context_list.is_following_tail(), |this| {
                 this.child(Self::render_jump_button(s, cx))
             })
+            .child(self.render_title_layer(window, cx))
             .when(
                 !matches!(
                     self.overlay,
@@ -1163,7 +1181,7 @@ impl Render for RinView {
                             .id("overlay-backdrop")
                             .occlude()
                             .absolute()
-                            .top(s.px(36.))
+                            .top(s.px(TITLE_BAR_HEIGHT))
                             .left_0()
                             .right_0()
                             .bottom_0()
@@ -1191,6 +1209,7 @@ impl Render for RinView {
         if let Some(dialog) = install_dialog {
             root = root.child(dialog);
         }
+        root = root.child(self.title_hover_canvas(cx));
         root.child(Self::zoom_canvas(cx))
     }
 }

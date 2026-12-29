@@ -363,6 +363,12 @@ impl RinView {
         self.context_list
             .set_offset_from_scrollbar(gpui::point(px(0.), before - step));
         let after = self.context_scroll_offset();
+        if after < before {
+            self.title_bar.hidden = true;
+        } else if after > before {
+            self.title_bar.hidden = false;
+        }
+        self.title_bar.last_offset = Some(after);
         let moved = after != before;
         let reached_edge = after == before
             || (step < px(0.) && after >= px(0.))
@@ -431,6 +437,21 @@ impl RinView {
     /// Records the share the user scrolled to, or restores the recorded share
     /// after content growth.
     pub(super) fn sync_follow_share(&mut self, cx: &mut Context<'_, Self>) {
+        if self.context_list.is_scrollbar_dragging() {
+            let offset = self.context_scroll_offset();
+            if let Some(previous) = self.title_bar.last_offset {
+                let was_hidden = self.title_bar.hidden;
+                if offset < previous - px(0.5) {
+                    self.title_bar.hidden = true;
+                } else if offset > previous + px(0.5) {
+                    self.title_bar.hidden = false;
+                }
+                if was_hidden != self.title_bar.hidden {
+                    cx.notify();
+                }
+            }
+            self.title_bar.last_offset = Some(offset);
+        }
         if self.context_list.is_following_tail() {
             self.follow_share = Some(1.0);
             return;
@@ -498,6 +519,7 @@ impl RinView {
     }
 
     pub(super) fn render_context(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
         let mono = theme::mono(cx);
         let inset = text_column_inset(
             window.viewport_size().width.as_f32(),
@@ -550,6 +572,7 @@ impl RinView {
                                     self.context_list.clone(),
                                     cx.processor(Self::render_context_item),
                                 )
+                                .pt(s.px(TITLE_BAR_HEIGHT))
                                 .flex_1()
                                 .min_h_0()
                                 .w_full(),

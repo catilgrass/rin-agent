@@ -55,13 +55,12 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(6.))
-            .h(s.px(36.))
+            .w_full()
+            .h(s.px(TITLE_BAR_HEIGHT))
             .flex_none()
             .pl(s.px(if mac { 10. } else { 8. }))
             .when(!windows, |this| this.pr(s.px(8.)))
-            .bg(rgb(theme::bg_chrome()))
-            .border_b_1()
-            .border_color(rgb(theme::line()))
+            .block_mouse_except_scroll()
             .when_some(start_controls, gpui::ParentElement::child)
             .child(
                 div()
@@ -90,6 +89,82 @@ impl RinView {
             )
             .when_some(end_controls, gpui::ParentElement::child)
             .into_any_element()
+    }
+
+    pub(super) fn render_title_layer(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let gradient_height = s.px(TITLE_GRADIENT_HEIGHT);
+        let hidden = self.title_bar.hidden && !self.title_bar.hovered;
+        let target = if hidden {
+            px(0.) - gradient_height
+        } else {
+            px(0.)
+        };
+        let gradient = gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.5), 0.0),
+            gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.0), 1.0),
+        );
+        let layer = div()
+            .absolute()
+            .top(px(0.))
+            .left_0()
+            .right_0()
+            .h(gradient_height)
+            .flex()
+            .flex_col()
+            .bg(gradient)
+            .child(self.render_top_bar(window, cx));
+        layer
+            .with_spring(
+                "title-layer-motion",
+                gpui::SpringAnimation::new(gpui::SpringConfig::new(
+                    TITLE_SPRING_STIFFNESS,
+                    TITLE_SPRING_DAMPING,
+                    1.0,
+                ))
+                .to(target),
+                move |this, offset: Pixels| this.top(offset),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn title_hover_canvas(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let view = cx.entity();
+        let threshold = Scale(self.zoom).px(TITLE_BAR_HEIGHT);
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let moves = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let hovered = event.position.y <= threshold;
+                    moves.update(cx, |this, cx| {
+                        if this.title_bar.hovered != hovered {
+                            this.title_bar.hovered = hovered;
+                            cx.notify();
+                        }
+                    });
+                });
+                let exits = view.clone();
+                window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    exits.update(cx, |this, cx| {
+                        if this.title_bar.hovered {
+                            this.title_bar.hovered = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
 
     pub(super) fn render_title_button(
@@ -141,7 +216,7 @@ impl RinView {
             .flex_1()
             .min_w_0()
             .items_center()
-            .h(s.px(36.))
+            .h(s.px(TITLE_BAR_HEIGHT))
             .when(drag_enabled, |this| {
                 this.window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
