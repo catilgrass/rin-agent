@@ -1053,6 +1053,7 @@ impl RinView {
                     .id(SharedString::from(format!("sec-hint-{}", section.name)))
                     .flex()
                     .flex_none()
+                    .size(s.px(22.))
                     .items_center()
                     .justify_center()
                     .child(

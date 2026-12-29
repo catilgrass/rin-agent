@@ -986,7 +986,7 @@ impl RinView {
             threshold,
             threshold_percent: 80,
             sessions_search,
-            collapsed_sections: BTreeSet::new(),
+            collapsed_sections: BTreeSet::from([SessionsSection::Directory, SessionsSection::Mcp]),
             sessions_closing: false,
             expanded_folders: BTreeSet::new(),
             folds: HashMap::new(),
