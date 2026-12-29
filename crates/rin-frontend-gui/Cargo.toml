@@ -14,3 +14,7 @@ serde_yaml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { workspace = true }
+windows-sys = { workspace = true }

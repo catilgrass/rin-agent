@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 - Append project and MCP load and unload hints at the context tail and rebuild opening instructions, MCP usage and recent context after compaction
 - Pause at any time with a context hint and play directly from context, bumping the protocol to version 25
 - Collapse session folders by default in the GUI
+- Replace the left session sidebar with a centered searchable tree overlay
 
 ### Removed
 

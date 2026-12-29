@@ -456,6 +456,65 @@ impl RinView {
         cx.notify();
     }
 
+    pub(super) fn on_sessions_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.overlay != Overlay::Sessions
+            || self.install_prompt.is_some()
+            || self.delete_confirm.is_some()
+            || self.model_picker.is_open()
+            || self.effort_menu.is_open()
+        {
+            return false;
+        }
+        if self.sessions_closing {
+            return true;
+        }
+        let raw_key = event.keystroke.key.as_str();
+        let key = raw_key.to_lowercase();
+        if key == "escape" {
+            self.close_overlay(window, cx);
+            return true;
+        }
+        if self.sheet_form.is_some() || self.mcp_form.is_some() {
+            return false;
+        }
+        if self
+            .sessions_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return matches!(key.as_str(), "enter" | "return");
+        }
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform
+        {
+            return false;
+        }
+        let text = event
+            .keystroke
+            .key_char
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or_else(|| (raw_key.chars().count() == 1).then_some(raw_key))
+            .or_else(|| (key == "space").then_some(" "))
+            .filter(|text| !text.chars().any(char::is_control));
+        let Some(text) = text else {
+            return false;
+        };
+        self.sessions_search.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.insert(text.to_string(), window, cx);
+        });
+        cx.notify();
+        true
+    }
+
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -489,9 +548,20 @@ impl RinView {
             cx.notify();
             return;
         }
+        if self.overlay == Overlay::Sessions && key == "escape" {
+            cx.stop_propagation();
+            self.close_overlay(window, cx);
+            return;
+        }
         if event.keystroke.modifiers.modified()
             || self.overlay != Overlay::Sessions
             || self.sheet_form.is_some()
+            || self.mcp_form.is_some()
+            || self
+                .sessions_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return;
         }

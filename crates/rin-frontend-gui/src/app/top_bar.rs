@@ -22,21 +22,6 @@ impl RinView {
         let s = Scale(self.zoom);
         let title = self.session_title();
         let (perm_icon, perm_color) = permission_icon(self.session.front.permission);
-        let tree = with_tooltip(
-            Self::icon_button(
-                s,
-                "top-tree",
-                icons::tree_structure(),
-                tone(theme::fg(), 0.6),
-            )
-            .when(self.overlay == Overlay::Sessions, |button| {
-                button.bg(rgb(theme::bg_hover()))
-            }),
-            "Sessions",
-        )
-        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-            this.toggle_overlay(Overlay::Sessions, window, cx);
-        }));
         let perm = with_tooltip(
             Self::icon_button(s, "top-perm", perm_icon(), perm_color)
                 .when(self.overlay == Overlay::Permissions, |button| {
@@ -62,7 +47,8 @@ impl RinView {
         let windows = show_controls && self.window_style == WindowStyle::Windows;
         let start_controls = mac.then(|| Self::render_mac_controls(s, cx));
         let end_controls = windows.then(|| Self::render_windows_controls(s, window, cx));
-        let drag = Self::render_title_drag(s, title, drag_enabled, cx);
+        let drag = Self::render_title_drag(s, drag_enabled, cx);
+        let title = self.render_title_button(s, title, drag_enabled, cx);
         div()
             .flex()
             .flex_row()
@@ -83,8 +69,9 @@ impl RinView {
                     .items_center()
                     .gap(s.px(2.))
                     .flex_1()
+                    .h_full()
                     .min_w_0()
-                    .child(tree)
+                    .child(title)
                     .child(drag),
             )
             .child(
@@ -103,9 +90,46 @@ impl RinView {
             .into_any_element()
     }
 
-    pub(super) fn render_title_drag(
+    pub(super) fn render_title_button(
+        &self,
         s: Scale,
         title: String,
+        drag_enabled: bool,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("top-title")
+            .flex()
+            .items_center()
+            .h_full()
+            .min_w_0()
+            .px(s.px(6.))
+            .rounded(s.px(4.))
+            .cursor_pointer()
+            .when(self.overlay == Overlay::Sessions, |this| {
+                this.bg(tone(theme::accent(), 0.12))
+            })
+            .hover(|style| style.bg(rgb(theme::bg_hover())))
+            .when(drag_enabled, |this| {
+                this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
+                    .on_mouse_down_out(cx.listener(Self::on_title_mouse_down_out))
+                    .on_mouse_move(cx.listener(Self::on_title_mouse_move))
+            })
+            .on_click(cx.listener(Self::on_title_click))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(s.px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::fg_strong()))
+                    .child(title),
+            )
+    }
+
+    pub(super) fn render_title_drag(
+        s: Scale,
         drag_enabled: bool,
         cx: &Context<'_, Self>,
     ) -> Stateful<Div> {
@@ -115,7 +139,7 @@ impl RinView {
             .flex_1()
             .min_w_0()
             .items_center()
-            .h_full()
+            .h(s.px(36.))
             .when(drag_enabled, |this| {
                 this.window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
@@ -126,15 +150,19 @@ impl RinView {
                         Self::toggle_titlebar_double_click(window);
                     })
             })
-            .child(
-                div()
-                    .text_size(s.px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::fg_strong()))
-                    .pl(s.px(2.))
-                    .truncate()
-                    .child(title),
-            )
+    }
+
+    pub(super) fn on_title_click(
+        &mut self,
+        _event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.window_drag.suppress_click {
+            self.window_drag.suppress_click = false;
+            return;
+        }
+        self.toggle_overlay(Overlay::Sessions, window, cx);
     }
 
     pub(super) fn on_title_mouse_down(
@@ -144,6 +172,7 @@ impl RinView {
         _cx: &mut Context<'_, Self>,
     ) {
         self.window_drag.should_move = !window.default_prevented();
+        self.window_drag.suppress_click = false;
     }
 
     pub(super) const fn on_title_mouse_up(
@@ -176,6 +205,35 @@ impl RinView {
         }
         if self.window_drag.should_move {
             self.window_drag.should_move = false;
+            self.window_drag.suppress_click = true;
+            Self::start_window_drag(window);
+        }
+    }
+
+    fn start_window_drag(window: &Window) {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::RawWindowHandle;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCLBUTTONDOWN,
+            };
+            let Ok(handle) = <Window as raw_window_handle::HasWindowHandle>::window_handle(window)
+            else {
+                return;
+            };
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                return;
+            };
+            let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+            // SAFETY: the handle belongs to the live window and the move loop ends when the button is released.
+            unsafe {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
             window.start_window_move();
         }
     }

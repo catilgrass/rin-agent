@@ -22,6 +22,107 @@ pub(super) fn open_directory(path: &Path) -> std::io::Result<()> {
     spawned.map(|_| ())
 }
 
+/// Which top-level category a search prefix targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchScope {
+    All,
+    Directory,
+    Mcp,
+    Session,
+}
+
+/// Parsed search box content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SheetSearch {
+    scope: SearchScope,
+    needle: String,
+}
+
+impl SheetSearch {
+    pub(super) fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self {
+                scope: SearchScope::All,
+                needle: String::new(),
+            };
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for (prefix, scope) in [
+            ("dir:", SearchScope::Directory),
+            ("mcp:", SearchScope::Mcp),
+            ("session:", SearchScope::Session),
+        ] {
+            if lower.starts_with(prefix) {
+                return Self {
+                    scope,
+                    needle: trimmed[prefix.len()..].trim().to_lowercase(),
+                };
+            }
+        }
+        Self {
+            scope: SearchScope::All,
+            needle: trimmed.to_lowercase(),
+        }
+    }
+
+    pub(super) const fn allows(&self, section: SessionsSection) -> bool {
+        match self.scope {
+            SearchScope::All => true,
+            SearchScope::Directory => matches!(section, SessionsSection::Directory),
+            SearchScope::Mcp => matches!(section, SessionsSection::Mcp),
+            SearchScope::Session => matches!(section, SessionsSection::Session),
+        }
+    }
+
+    pub(super) const fn is_active(&self) -> bool {
+        !self.needle.is_empty()
+    }
+
+    pub(super) fn matches(&self, text: &str) -> bool {
+        self.needle.is_empty() || text.to_lowercase().contains(&self.needle)
+    }
+}
+
+fn mcp_internal_matches(server: &InternalMcpSummary, search: &SheetSearch) -> bool {
+    search.matches(&server.name) || search.matches(&server.description)
+}
+
+fn mcp_config_matches(config: &McpConfig, search: &SheetSearch) -> bool {
+    search.matches(&config.name) || search.matches(&config.url)
+}
+
+pub(super) fn filter_session_nodes(
+    nodes: &[SessionNode],
+    search: &SheetSearch,
+) -> Vec<SessionNode> {
+    nodes
+        .iter()
+        .filter_map(|node| match node {
+            SessionNode::Session(file) => search
+                .matches(&file.name)
+                .then(|| SessionNode::Session(file.clone())),
+            SessionNode::Folder(folder) => {
+                let matched = search.matches(&folder.name);
+                let children = if matched {
+                    folder.children.clone()
+                } else {
+                    filter_session_nodes(&folder.children, search)
+                };
+                if matched || !children.is_empty() {
+                    Some(SessionNode::Folder(rin_core::SessionFolder {
+                        name: folder.name.clone(),
+                        path: folder.path.clone(),
+                        children,
+                    }))
+                } else {
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 impl RinView {
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<'_, Self>) {
         self.send_command(CommandBody::RefreshTree, cx);
@@ -30,14 +131,11 @@ impl RinView {
     pub(super) fn open_session(
         &mut self,
         path: PathBuf,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.current_session.as_deref() == Some(path.as_path()) {
-            self.overlay = Overlay::None;
-            self.sheet_form = None;
-            self.mcp_form = None;
-            cx.notify();
+            self.close_overlay(window, cx);
             return;
         }
         self.commit_edit(cx);
@@ -46,14 +144,20 @@ impl RinView {
         self.editing = None;
         self.folds.clear();
         self.selected_options.clear();
-        self.sheet_form = None;
-        self.mcp_form = None;
         self.delete_confirm = None;
-        self.multi_select = false;
-        self.checked_sessions.clear();
-        self.overlay = Overlay::None;
         self.follow_share = Some(1.0);
         self.send_command(CommandBody::SelectSession { path }, cx);
+        self.close_overlay(window, cx);
+    }
+
+    pub(super) fn on_toggle_section(
+        &mut self,
+        section: SessionsSection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.collapsed_sections.remove(&section) {
+            self.collapsed_sections.insert(section);
+        }
         cx.notify();
     }
 
@@ -93,6 +197,12 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let section = match kind {
+            SheetFormKind::NewDirectory => SessionsSection::Directory,
+            SheetFormKind::NewMcp => SessionsSection::Mcp,
+            SheetFormKind::NewSession | SheetFormKind::RenameSession => SessionsSection::Session,
+        };
+        self.collapsed_sections.remove(&section);
         if kind == SheetFormKind::NewMcp {
             if self.mcp_form.is_some() {
                 self.mcp_form = None;
@@ -176,7 +286,7 @@ impl RinView {
     pub(super) fn create_named_session(
         &mut self,
         name: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.send_command(
@@ -187,8 +297,7 @@ impl RinView {
         );
         self.sheet_form = None;
         self.mcp_form = None;
-        self.overlay = Overlay::None;
-        cx.notify();
+        self.close_overlay(window, cx);
     }
 
     pub(super) fn create_pinned_directory(&mut self, raw: &str, cx: &mut Context<'_, Self>) {
@@ -456,84 +565,404 @@ impl RinView {
 
     pub(super) fn render_sessions_sheet(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
+        let raw = self.sessions_search.read(cx).value().to_string();
+        let search = SheetSearch::parse(&raw);
+        let active = search.is_active();
+        let directory_indices = if search.allows(SessionsSection::Directory) {
+            self.pinned_dirs
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| {
+                    search.matches(path) || search.matches(&display_path_label(path))
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let session_tree = if search.allows(SessionsSection::Session) {
+            filter_session_nodes(&self.session_tree, &search)
+        } else {
+            Vec::new()
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(s.px(1.))
+            .px(s.px(6.))
+            .pt(s.px(6.))
+            .pb(s.px(10.));
+        let mut any_section = false;
+        if let Some(section) =
+            self.render_directory_section(s, &search, active, &directory_indices, cx)
+        {
+            any_section = true;
+            body = body.child(section);
+        }
+        if let Some(section) = self.render_mcp_section(s, &search, active, cx) {
+            any_section = true;
+            body = body.child(section);
+        }
+        if let Some(section) = self.render_session_section(s, &search, active, &session_tree, cx) {
+            any_section = true;
+            body = body.child(section);
+        }
+        if !any_section && active {
+            body = body.child(
+                div()
+                    .px(s.px(10.))
+                    .py(s.px(18.))
+                    .text_size(s.px(11.))
+                    .text_color(rgb(theme::fg_faint()))
+                    .child("No matches"),
+            );
+        }
+        let body = div()
+            .id("sessions-overlay-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(body);
+        let head = self.render_sessions_search_head(s, &raw, cx);
+        self.render_sessions_overlay(s, head, body.into_any_element(), cx)
+    }
+
+    fn render_directory_section(
+        &self,
+        s: Scale,
+        search: &SheetSearch,
+        active: bool,
+        directory_indices: &[usize],
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
         let directory_form = self
             .sheet_form
             .as_ref()
             .is_some_and(|form| form.kind == SheetFormKind::NewDirectory);
-        let session_form = self
-            .sheet_form
-            .as_ref()
-            .is_some_and(|form| form.kind == SheetFormKind::NewSession);
-        let mut body = div().flex().flex_col().child(self.section_head(
+        let visible = directory_form
+            || (search.allows(SessionsSection::Directory)
+                && (!active || !directory_indices.is_empty()));
+        if !visible {
+            return None;
+        }
+        let collapsed = !active
+            && self
+                .collapsed_sections
+                .contains(&SessionsSection::Directory);
+        let mut section = div().flex().flex_col().child(self.section_head(
             s,
+            SessionsSection::Directory,
             SheetSection {
                 icon: icons::star(),
-                name: "Pinned directories",
+                name: "Directory",
                 hint: Some("Drag a row into the context to associate it as a project"),
                 new_tip: "New directory",
                 kind: SheetFormKind::NewDirectory,
                 multi: false,
             },
+            collapsed,
             cx,
         ));
-        if directory_form {
-            body = body.child(self.render_sheet_form(s, cx));
+        if !collapsed {
+            let mut inner = div().flex().flex_col().pl(s.px(12.));
+            if directory_form {
+                inner = inner.child(self.render_sheet_form(s, cx));
+            }
+            inner = inner.child(self.render_pinned_dirs(s, directory_indices, cx));
+            section = section.child(inner);
         }
-        body = body
-            .child(self.render_pinned_dirs(s, cx))
-            .child(self.section_head(
-                s,
-                SheetSection {
-                    icon: icons::hard_drives(),
-                    name: "MCP servers",
-                    hint: Some("Drag a row into the context to add its MCP usage"),
-                    new_tip: "New MCP server",
-                    kind: SheetFormKind::NewMcp,
-                    multi: false,
-                },
-                cx,
-            ));
-        if self.mcp_form.is_some() {
-            body = body.child(self.render_mcp_form(s, cx));
-        }
-        body = body
-            .child(self.render_mcp_servers(s, cx))
-            .child(self.section_head(
-                s,
-                SheetSection {
-                    icon: icons::chat_dots(),
-                    name: "Sessions",
-                    hint: None,
-                    new_tip: "New session",
-                    kind: SheetFormKind::NewSession,
-                    multi: true,
-                },
-                cx,
-            ));
-        if session_form {
-            body = body.child(self.render_sheet_form(s, cx));
-        }
-        let body = body
-            .child(self.render_session_tree(s, cx))
-            .into_any_element();
-        let footer = Some(self.render_sessions_footer(s, cx));
-        Self::sheet_frame(
-            s,
-            s.px(248.),
-            icons::tree_structure(),
-            "Sessions",
-            body,
-            footer,
-            cx,
-        )
+        Some(section.into_any_element())
     }
 
-    pub(super) fn section_head(
+    fn render_mcp_section(
         &self,
         s: Scale,
-        section: SheetSection,
+        search: &SheetSearch,
+        active: bool,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let mcp_form_active = self.mcp_form.is_some();
+        let mcp_matches = if search.allows(SessionsSection::Mcp) {
+            self.mcp_internal
+                .iter()
+                .filter(|server| mcp_internal_matches(server, search))
+                .count()
+                + self
+                    .mcp_configs
+                    .iter()
+                    .filter(|config| mcp_config_matches(config, search))
+                    .count()
+        } else {
+            0
+        };
+        let visible = mcp_form_active
+            || (search.allows(SessionsSection::Mcp) && (!active || mcp_matches > 0));
+        if !visible {
+            return None;
+        }
+        let collapsed = !active && self.collapsed_sections.contains(&SessionsSection::Mcp);
+        let mut section = div().flex().flex_col().child(self.section_head(
+            s,
+            SessionsSection::Mcp,
+            SheetSection {
+                icon: icons::hard_drives(),
+                name: "MCP",
+                hint: Some("Drag a row into the context to add its MCP usage"),
+                new_tip: "New MCP server",
+                kind: SheetFormKind::NewMcp,
+                multi: false,
+            },
+            collapsed,
+            cx,
+        ));
+        if !collapsed {
+            let mut inner = div().flex().flex_col().pl(s.px(12.));
+            if mcp_form_active {
+                inner = inner.child(self.render_mcp_form(s, cx));
+            }
+            inner = inner.child(self.render_mcp_servers(s, search, cx));
+            section = section.child(inner);
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_session_section(
+        &self,
+        s: Scale,
+        search: &SheetSearch,
+        active: bool,
+        session_tree: &[SessionNode],
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let session_form = self.sheet_form.as_ref().is_some_and(|form| {
+            matches!(
+                form.kind,
+                SheetFormKind::NewSession | SheetFormKind::RenameSession
+            )
+        });
+        let visible = session_form
+            || (search.allows(SessionsSection::Session) && (!active || !session_tree.is_empty()));
+        if !visible {
+            return None;
+        }
+        let collapsed = !active && self.collapsed_sections.contains(&SessionsSection::Session);
+        let mut section = div().flex().flex_col().child(self.section_head(
+            s,
+            SessionsSection::Session,
+            SheetSection {
+                icon: icons::chat_dots(),
+                name: "Session",
+                hint: None,
+                new_tip: "New session",
+                kind: SheetFormKind::NewSession,
+                multi: true,
+            },
+            collapsed,
+            cx,
+        ));
+        if !collapsed {
+            let mut inner = div().flex().flex_col().pl(s.px(12.));
+            if session_form {
+                inner = inner.child(self.render_sheet_form(s, cx));
+            }
+            inner = inner.child(self.render_session_tree(s, session_tree, active, cx));
+            section = section.child(inner);
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_sessions_search_head(
+        &self,
+        s: Scale,
+        raw: &str,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
+        let clear_color = if raw.is_empty() {
+            tone(theme::fg(), 0.25)
+        } else {
+            tone(theme::fg(), 0.55)
+        };
+        let clear = with_tooltip(
+            Self::small_icon_button(s, "sessions-search-clear", icons::x(), clear_color),
+            "Clear search",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.sessions_search.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+        }));
+        let search_box = div()
+            .id("sessions-search-box")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .flex_1()
+            .min_w_0()
+            .h(s.px(30.))
+            .px(s.px(8.))
+            .bg(rgb(theme::bg_editor()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.sessions_search.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                });
+            }))
+            .child(
+                icons::magnifying_glass()
+                    .size(s.px(13.))
+                    .text_color(tone(theme::fg(), 0.55)),
+            )
+            .child(
+                Textarea::new(&self.sessions_search)
+                    .appearance(false)
+                    .bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(theme::mono(cx))
+                    .text_size(s.px(11.5))
+                    .line_height(s.px(20.))
+                    .text_color(rgb(theme::fg_strong())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(s.px(9.5))
+                    .text_color(rgb(theme::fg_faint()))
+                    .child("mcp: session: dir:"),
+            )
+            .child(clear);
+        let close = with_tooltip(
+            Self::small_icon_button(
+                s,
+                "sessions-overlay-close",
+                icons::x(),
+                tone(theme::fg(), 0.6),
+            ),
+            "Close (Esc)",
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+            this.close_overlay(window, cx);
+        }));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(6.))
+            .h(s.px(46.))
+            .flex_none()
+            .px(s.px(8.))
+            .border_b_1()
+            .border_color(rgb(theme::line()))
+            .child(search_box)
+            .child(close)
+            .into_any_element()
+    }
+
+    fn render_sessions_overlay(
+        &self,
+        s: Scale,
+        head: AnyElement,
+        body: AnyElement,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let card = div()
+            .id("sessions-overlay-card")
+            .occlude()
+            .relative()
+            .w(s.px(SESSIONS_OVERLAY_WIDTH))
+            .max_w(relative(0.92))
+            .h(s.px(SESSIONS_OVERLAY_HEIGHT))
+            .max_h(relative(0.86))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::bg_chrome()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .child(head)
+            .child(body)
+            .child(self.render_sessions_footer(s, cx));
+        let backdrop = Self::render_sessions_backdrop(cx);
+        let closing = self.sessions_closing;
+        let backdrop = backdrop.with_animation(
+            if closing {
+                "sessions-overlay-backdrop-exit"
+            } else {
+                "sessions-overlay-backdrop-enter"
+            },
+            Animation::new(SESSIONS_OVERLAY_FADE).with_easing(ease_out_quint()),
+            move |this, delta| {
+                if closing {
+                    this.opacity(1. - delta)
+                } else {
+                    this.opacity(delta)
+                }
+            },
+        );
+        let card = card.with_animation(
+            if closing {
+                "sessions-overlay-card-exit"
+            } else {
+                "sessions-overlay-card-enter"
+            },
+            Animation::new(SESSIONS_OVERLAY_FADE).with_easing(ease_out_quint()),
+            move |this, delta| {
+                if closing {
+                    this.opacity(1. - delta)
+                        .top(s.px(-SESSIONS_OVERLAY_TRAVEL) * delta)
+                } else {
+                    this.opacity(delta)
+                        .top(s.px(SESSIONS_OVERLAY_TRAVEL) * (delta - 1.))
+                }
+            },
+        );
+        div()
+            .id("sessions-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(backdrop)
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_sessions_backdrop(cx: &Context<'_, Self>) -> Stateful<Div> {
+        div()
+            .id("sessions-overlay-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(tone(0x00_0000, 0.45))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.close_overlay(window, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                this.on_add_project(&drag.path, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
+                this.on_add_mcp(&drag.name, cx);
+            }))
+    }
+
+    fn section_new_button(
+        &self,
+        s: Scale,
+        section: &SheetSection,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
         let active = match section.kind {
             SheetFormKind::NewMcp => self.mcp_form.is_some(),
             kind => self
@@ -542,7 +971,7 @@ impl RinView {
                 .is_some_and(|form| form.kind == kind),
         };
         let kind = section.kind;
-        let new_button = with_tooltip(
+        with_tooltip(
             div()
                 .id(SharedString::from(format!("sec-new-{}", section.name)))
                 .size(s.px(20.))
@@ -563,24 +992,61 @@ impl RinView {
                         .text_color(tone(theme::fg(), 0.55)),
                 ),
             section.new_tip,
-        );
-        let mut row = div()
+        )
+    }
+
+    pub(super) fn section_head(
+        &self,
+        s: Scale,
+        section_id: SessionsSection,
+        section: SheetSection,
+        collapsed: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let new_button = self.section_new_button(s, &section, cx);
+        let caret = if collapsed {
+            icons::caret_right()
+        } else {
+            icons::caret_down()
+        };
+        let toggle = div()
+            .id(SharedString::from(format!("sec-toggle-{}", section.name)))
             .flex()
             .flex_row()
             .items_center()
             .gap(s.px(5.))
-            .pt(s.px(4.))
-            .pb(s.px(3.))
-            .pl(s.px(8.))
-            .pr(s.px(6.))
-            .text_color(rgb(theme::fg_dim()))
+            .flex_1()
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.on_toggle_section(section_id, cx);
+            }))
+            .child(caret.size(s.px(10.)).text_color(tone(theme::fg(), 0.55)))
             .child(
                 section
                     .icon
                     .size(s.px(10.))
                     .text_color(tone(theme::fg(), 0.55)),
             )
-            .child(div().flex_1().text_size(s.px(10.5)).child(section.name));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(s.px(10.5))
+                    .child(section.name),
+            );
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(s.px(4.))
+            .pt(s.px(4.))
+            .pb(s.px(3.))
+            .pl(s.px(4.))
+            .pr(s.px(4.))
+            .text_color(rgb(theme::fg_dim()))
+            .child(toggle);
         if let Some(hint) = section.hint {
             row = row.child(with_tooltip(
                 div()
@@ -789,21 +1255,33 @@ impl RinView {
         column.into_any_element()
     }
 
-    pub(super) fn render_mcp_servers(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn render_mcp_servers(
+        &self,
+        s: Scale,
+        search: &SheetSearch,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
         let mut rows: Vec<AnyElement> = self
             .mcp_internal
             .iter()
             .enumerate()
+            .filter(|(_, server)| mcp_internal_matches(server, search))
             .map(|(index, server)| Self::render_internal_mcp_row(s, index, server, cx))
             .collect();
-        rows.extend(self.mcp_configs.iter().enumerate().map(|(index, config)| {
-            let status = self
-                .mcp_status
-                .get(&config.name)
-                .copied()
-                .unwrap_or(McpStatus::Starting);
-            Self::render_mcp_config_row(s, index, config, status, cx)
-        }));
+        rows.extend(
+            self.mcp_configs
+                .iter()
+                .enumerate()
+                .filter(|(_, config)| mcp_config_matches(config, search))
+                .map(|(index, config)| {
+                    let status = self
+                        .mcp_status
+                        .get(&config.name)
+                        .copied()
+                        .unwrap_or(McpStatus::Starting);
+                    Self::render_mcp_config_row(s, index, config, status, cx)
+                }),
+        );
         div().flex().flex_col().children(rows).into_any_element()
     }
 
@@ -986,7 +1464,12 @@ impl RinView {
         with_tooltip(row, mcp_status_tip(status)).into_any_element()
     }
 
-    pub(super) fn render_pinned_dirs(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn render_pinned_dirs(
+        &self,
+        s: Scale,
+        indices: &[usize],
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
         if self.pinned_dirs.is_empty() {
             return div()
                 .px(s.px(14.))
@@ -997,7 +1480,8 @@ impl RinView {
                 .into_any_element();
         }
         let mono = theme::mono(cx);
-        let rows = self.pinned_dirs.iter().enumerate().map(|(index, path)| {
+        let rows = indices.iter().map(|&index| {
+            let path = &self.pinned_dirs[index];
             let icon = icons::desktop();
             let row_group = SharedString::from(format!("pinned-dir-{index}"));
             let click_area = div()
@@ -1063,8 +1547,14 @@ impl RinView {
         div().flex().flex_col().children(rows).into_any_element()
     }
 
-    pub(super) fn render_session_tree(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {
-        if self.session_tree.is_empty() {
+    pub(super) fn render_session_tree(
+        &self,
+        s: Scale,
+        nodes: &[SessionNode],
+        expand_all: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        if nodes.is_empty() {
             return div()
                 .px(s.px(14.))
                 .py(s.px(6.))
@@ -1074,7 +1564,7 @@ impl RinView {
                 .into_any_element();
         }
         let Some(root) = self.sessions_root.clone() else {
-            return self.render_session_nodes(s, &self.session_tree, cx);
+            return self.render_session_nodes(s, nodes, expand_all, cx);
         };
         div()
             .id("session-tree-drop")
@@ -1088,7 +1578,7 @@ impl RinView {
             .drag_over::<SessionDrag>(|style, _drag, _window, _cx| {
                 style.bg(tone(theme::accent(), 0.04))
             })
-            .child(self.render_session_nodes(s, &self.session_tree, cx))
+            .child(self.render_session_nodes(s, nodes, expand_all, cx))
             .into_any_element()
     }
 
@@ -1096,12 +1586,13 @@ impl RinView {
         &self,
         s: Scale,
         nodes: &[SessionNode],
+        expand_all: bool,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let items = nodes.iter().map(|node| match node {
             SessionNode::Session(file) => self.session_row(s, file, cx),
             SessionNode::Folder(folder) => {
-                let collapsed = !self.expanded_folders.contains(&folder.path);
+                let collapsed = !expand_all && !self.expanded_folders.contains(&folder.path);
                 let caret = if collapsed {
                     icons::caret_right()
                 } else {
@@ -1149,6 +1640,7 @@ impl RinView {
                     branch = branch.child(div().pl(s.px(14.)).child(self.render_session_nodes(
                         s,
                         &folder.children,
+                        expand_all,
                         cx,
                     )));
                 }
@@ -1510,7 +2002,7 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let close = with_tooltip(
-            Self::small_icon_button(s, "sheet-left-close", icons::x(), tone(theme::fg(), 0.6)),
+            Self::small_icon_button(s, "sheet-overlay-close", icons::x(), tone(theme::fg(), 0.6)),
             "Close",
         )
         .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
@@ -1521,7 +2013,7 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(6.))
-            .h(s.px(36.))
+            .h(s.px(38.))
             .flex_none()
             .pl(s.px(10.))
             .pr(s.px(6.))
@@ -1537,46 +2029,67 @@ impl RinView {
                     .child(title),
             )
             .child(close);
-        let frame = div()
-            .id("sheet-left")
+        let body = div()
+            .id("sheet-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt(s.px(6.))
+            .pb(s.px(10.))
+            .px(s.px(4.))
+            .child(body);
+        let mut card = div()
+            .id("sheet-overlay-card")
             .occlude()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
+            .relative()
             .w(width)
-            .max_w(relative(0.74))
+            .max_w(relative(0.92))
+            .h(s.px(SESSIONS_OVERLAY_HEIGHT))
+            .max_h(relative(0.86))
             .flex()
             .flex_col()
             .bg(rgb(theme::bg_chrome()))
             .border_1()
             .border_color(rgb(theme::line_strong()))
-            .shadow_2xl();
-        let frame = frame.child(head).child(
-            div()
-                .id("sheet-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pt(s.px(6.))
-                .pb(s.px(10.))
-                .px(s.px(4.))
-                .child(body),
+            .child(head)
+            .child(body);
+        if let Some(footer) = footer {
+            card = card.child(footer);
+        }
+        let backdrop = div()
+            .id("sheet-overlay-backdrop")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(tone(0x00_0000, 0.45))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.close_overlay(window, cx);
+            }));
+        let card = card.with_animation(
+            "sheet-overlay-enter",
+            Animation::new(SESSIONS_OVERLAY_FADE).with_easing(ease_out_quint()),
+            move |this, delta| {
+                this.opacity(delta)
+                    .top(s.px(SESSIONS_OVERLAY_TRAVEL) * (delta - 1.))
+            },
         );
-        let frame = match footer {
-            Some(footer) => frame.child(footer),
-            None => frame,
-        };
-        // The sheet fades in while sliding out of the left edge, so opening reads as a
-        // surface arriving instead of the layout snapping.
-        frame
-            .with_animation(
-                "sheet-left-enter",
-                Animation::new(SURFACE_FADE).with_easing(ease_out_quint()),
-                move |this, delta| this.opacity(delta).left(s.px(SURFACE_RISE) * (delta - 1.)),
-            )
+        div()
+            .id("sheet-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(backdrop)
+            .child(card)
             .into_any_element()
     }
 }

@@ -7,22 +7,98 @@ use super::context::{
 use super::elements::ansi_highlight_lines;
 use super::input::{clipboard_paths, map_cursor_position, slash_candidates};
 use super::overlays::{build_index_tree, format_index_bytes};
+use super::sessions::{SheetSearch, filter_session_nodes};
 use super::sync::skills_from_summaries;
 use super::window::{drag_text_width, initial_window_state, near_handle, zoom_after};
 use super::{
-    FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, WindowMetrics, ZOOM_MAX,
-    ZOOM_MIN, format_elapsed,
+    FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, SessionsSection,
+    WindowMetrics, ZOOM_MAX, ZOOM_MIN, format_elapsed,
 };
 use crate::theme;
 use gpui::{px, rgb};
 use rin_core::{
-    Element, ElementKind, Session, Skill, SkillSummary, UiState, WindowStyle, tool_result_body,
+    Element, ElementKind, Session, SessionFile, SessionFolder, SessionNode, Skill, SkillSummary,
+    UiState, WindowStyle, tool_result_body,
 };
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
+
+#[test]
+fn parses_sheet_search_prefixes_and_empty_input() {
+    let empty = SheetSearch::parse("   ");
+    assert!(!empty.is_active());
+    assert!(empty.allows(SessionsSection::Directory));
+    assert!(empty.allows(SessionsSection::Mcp));
+    assert!(empty.allows(SessionsSection::Session));
+    let dir = SheetSearch::parse(" DIR:  Src ");
+    assert!(dir.is_active());
+    assert!(dir.allows(SessionsSection::Directory));
+    assert!(!dir.allows(SessionsSection::Mcp));
+    assert!(!dir.allows(SessionsSection::Session));
+    assert!(dir.matches("/project/src"));
+    let mcp = SheetSearch::parse("mcp: server");
+    assert!(mcp.allows(SessionsSection::Mcp));
+    assert!(!mcp.allows(SessionsSection::Directory));
+    assert!(mcp.matches("My Server"));
+    let session = SheetSearch::parse("session: Fix");
+    assert!(session.allows(SessionsSection::Session));
+    assert!(!session.allows(SessionsSection::Mcp));
+    assert!(session.matches("fix-bug"));
+    let all = SheetSearch::parse("foo: bar");
+    assert!(all.allows(SessionsSection::Directory));
+    assert!(all.allows(SessionsSection::Mcp));
+    assert!(all.allows(SessionsSection::Session));
+    assert!(all.matches("prefix foo: bar suffix"));
+}
+
+#[test]
+fn filters_session_tree_while_keeping_matching_ancestors() {
+    let tree = vec![
+        SessionNode::Folder(SessionFolder {
+            name: "parser".to_string(),
+            path: PathBuf::from("parser"),
+            children: vec![
+                SessionNode::Session(SessionFile {
+                    name: "fix-bug".to_string(),
+                    path: PathBuf::from("parser/fix-bug.md"),
+                }),
+                SessionNode::Session(SessionFile {
+                    name: "other".to_string(),
+                    path: PathBuf::from("parser/other.md"),
+                }),
+            ],
+        }),
+        SessionNode::Folder(SessionFolder {
+            name: "docs".to_string(),
+            path: PathBuf::from("docs"),
+            children: vec![SessionNode::Session(SessionFile {
+                name: "needle-note".to_string(),
+                path: PathBuf::from("docs/needle-note.md"),
+            })],
+        }),
+        SessionNode::Session(SessionFile {
+            name: "needle-top".to_string(),
+            path: PathBuf::from("needle-top.md"),
+        }),
+    ];
+    let filtered = filter_session_nodes(&tree, &SheetSearch::parse("needle"));
+    assert_eq!(filtered.len(), 2);
+    let SessionNode::Folder(docs) = &filtered[0] else {
+        panic!("expected docs folder");
+    };
+    assert_eq!(docs.name, "docs");
+    assert_eq!(docs.children.len(), 1);
+    assert!(matches!(&filtered[1], SessionNode::Session(file) if file.name == "needle-top"));
+    let folder_match = filter_session_nodes(&tree, &SheetSearch::parse("parser"));
+    assert_eq!(folder_match.len(), 1);
+    let SessionNode::Folder(parser) = &folder_match[0] else {
+        panic!("expected parser folder");
+    };
+    assert_eq!(parser.children.len(), 2);
+}
 
 #[test]
 fn tiling_wm_ignores_saved_window_placement() {

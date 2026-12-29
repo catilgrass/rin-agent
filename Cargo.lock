@@ -5895,9 +5895,11 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "raw-window-handle",
  "rin-core",
  "serde_yaml",
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

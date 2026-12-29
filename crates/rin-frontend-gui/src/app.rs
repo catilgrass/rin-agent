@@ -123,6 +123,14 @@ const RESIZE_FADE: Duration = Duration::from_millis(150);
 const SURFACE_FADE: Duration = Duration::from_millis(120);
 /// How far a popover travels up while it fades in, in logical pixels.
 const SURFACE_RISE: f32 = 4.;
+/// Width of the centered session management overlay.
+const SESSIONS_OVERLAY_WIDTH: f32 = 640.;
+/// Height of the centered session management overlay.
+const SESSIONS_OVERLAY_HEIGHT: f32 = 560.;
+/// Distance the session overlay travels down while fading in.
+const SESSIONS_OVERLAY_TRAVEL: f32 = 24.;
+/// Fade and slide duration of the session overlay.
+const SESSIONS_OVERLAY_FADE: Duration = Duration::from_millis(140);
 /// Time constant of the eased wheel scroll in the context list.
 const SMOOTH_SCROLL_TAU: f32 = 0.06;
 /// Remaining distance that snaps to the wheel scroll target to stop animating.
@@ -401,6 +409,14 @@ enum SheetFormKind {
     RenameSession,
 }
 
+/// One expandable root of the session management tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SessionsSection {
+    Directory,
+    Mcp,
+    Session,
+}
+
 /// Inline form in the sessions sheet for a session name or directory path.
 struct SheetForm {
     kind: SheetFormKind,
@@ -520,6 +536,7 @@ impl SlashCompletion {
 #[derive(Default)]
 struct WindowDrag {
     should_move: bool,
+    suppress_click: bool,
 }
 
 /// One action of a self-drawn window control.
@@ -752,6 +769,9 @@ pub struct RinView {
     settings: Settings,
     threshold: Entity<SliderState>,
     threshold_percent: u8,
+    sessions_search: Entity<TextareaState>,
+    collapsed_sections: BTreeSet<SessionsSection>,
+    sessions_closing: bool,
     expanded_folders: BTreeSet<PathBuf>,
     folds: HashMap<usize, FoldState>,
     selected_options: BTreeSet<OptionKey>,
@@ -771,6 +791,18 @@ impl RinView {
         cx.intercept_keystrokes(move |event, window, cx| {
             let handled = view
                 .update(cx, |view, cx| view.on_completion_key(event, window, cx))
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+    }
+
+    fn subscribe_sessions_keys(cx: &mut Context<'_, Self>) -> Subscription {
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let handled = view
+                .update(cx, |view, cx| view.on_sessions_key(event, window, cx))
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
@@ -818,6 +850,27 @@ impl RinView {
         (input, subscription)
     }
 
+    fn new_sessions_overlay_state(
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> (Entity<TextareaState>, Subscription) {
+        let search = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 1)
+                .placeholder("Search...")
+        });
+        let subscription = cx.subscribe_in(
+            &search,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        (search, subscription)
+    }
+
     fn new_threshold_state(cx: &mut Context<'_, Self>) -> (Entity<SliderState>, Subscription) {
         let threshold = cx.new(|_| {
             SliderState::new()
@@ -839,6 +892,8 @@ impl RinView {
         })
     }
 
+    // The constructor wires every view field and startup subscription in one place.
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         window: &mut Window,
         host: IpAddr,
@@ -853,14 +908,15 @@ impl RinView {
         let text_width_percent = ui_state.text_width_percent;
         let metrics = window_metrics(window, cx);
         let start_minimized = ui_state.window_minimized && window_style != WindowStyle::TilingWm;
-        let initial_queue = snapshot.session.input.clone();
-        let (input, subscription) = Self::new_input_state(window, &initial_queue, cx);
+        let (input, subscription) = Self::new_input_state(window, &snapshot.session.input, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
+        let sessions_key_subscription = Self::subscribe_sessions_keys(cx);
+        let (sessions_search, sessions_search_subscription) =
+            Self::new_sessions_overlay_state(window, cx);
         let (threshold, threshold_subscription) = Self::new_threshold_state(cx);
         let quit_subscription = Self::quit_subscription(cx);
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
-        let show_install_prompt = crate::state::install_prompt_needed();
         let focus = cx.focus_handle();
         let context_rows = context_rows_for(&snapshot.session, &HashMap::new(), None);
         let context_list = context_list_for(context_rows.len());
@@ -925,10 +981,13 @@ impl RinView {
             index_report: None,
             index_error: None,
             overlay: Overlay::None,
-            install_prompt: show_install_prompt.then(InstallPrompt::new),
+            install_prompt: crate::state::install_prompt_needed().then(InstallPrompt::new),
             settings: Settings { auto_compact: true },
             threshold,
             threshold_percent: 80,
+            sessions_search,
+            collapsed_sections: BTreeSet::new(),
+            sessions_closing: false,
             expanded_folders: BTreeSet::new(),
             folds: HashMap::new(),
             selected_options: BTreeSet::new(),
@@ -942,6 +1001,8 @@ impl RinView {
                 appearance_subscription,
                 activation_subscription,
                 slash_subscription,
+                sessions_key_subscription,
+                sessions_search_subscription,
             ],
         };
         view.finish_new(host, port, window, cx);
@@ -1092,33 +1153,39 @@ impl Render for RinView {
             .when(!self.context_list.is_following_tail(), |this| {
                 this.child(Self::render_jump_button(s, cx))
             })
-            .when(self.overlay != Overlay::None, |this| {
-                this.child(
-                    div()
-                        .id("overlay-backdrop")
-                        .occlude()
-                        .absolute()
-                        .top(s.px(36.))
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
-                            this.on_add_project(&drag.path, cx);
-                        }))
-                        .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
-                            style.bg(tone(theme::accent(), 0.04))
-                        })
-                        .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
-                            this.on_add_mcp(&drag.name, cx);
-                        }))
-                        .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
-                            style.bg(tone(theme::accent(), 0.04))
-                        })
-                        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                            this.close_overlay(window, cx);
-                        })),
-                )
-            });
+            .when(
+                !matches!(
+                    self.overlay,
+                    Overlay::None | Overlay::Sessions | Overlay::Models
+                ),
+                |this| {
+                    this.child(
+                        div()
+                            .id("overlay-backdrop")
+                            .occlude()
+                            .absolute()
+                            .top(s.px(36.))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .on_drop(cx.listener(|this, drag: &DirectoryDrag, _window, cx| {
+                                this.on_add_project(&drag.path, cx);
+                            }))
+                            .drag_over::<DirectoryDrag>(|style, _drag, _window, _cx| {
+                                style.bg(tone(theme::accent(), 0.04))
+                            })
+                            .on_drop(cx.listener(|this, drag: &McpDrag, _window, cx| {
+                                this.on_add_mcp(&drag.name, cx);
+                            }))
+                            .drag_over::<McpDrag>(|style, _drag, _window, _cx| {
+                                style.bg(tone(theme::accent(), 0.04))
+                            })
+                            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                                this.close_overlay(window, cx);
+                            })),
+                    )
+                },
+            );
         if let Some(overlay) = overlay {
             root = root.child(overlay);
         }

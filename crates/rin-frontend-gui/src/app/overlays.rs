@@ -289,11 +289,12 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.overlay = if self.overlay == overlay {
-            Overlay::None
-        } else {
-            overlay
-        };
+        if self.overlay == overlay {
+            self.close_overlay(window, cx);
+            return;
+        }
+        self.sessions_closing = false;
+        self.overlay = overlay;
         self.model_picker = MenuState::Closed;
         self.effort_menu = MenuState::Closed;
         if self.overlay != Overlay::Sessions {
@@ -308,6 +309,9 @@ impl RinView {
             self.provider_refresh = None;
         }
         if self.overlay == Overlay::Sessions {
+            self.sessions_search.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
             self.refresh_sessions(cx);
             self.refresh_mcps(cx);
             self.start_mcp_status_poll(cx);
@@ -324,8 +328,30 @@ impl RinView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.overlay == Overlay::Sessions {
+            if self.sessions_closing {
+                return;
+            }
+            self.sessions_closing = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(SESSIONS_OVERLAY_FADE).await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.overlay == Overlay::Sessions && view.sessions_closing {
+                        view.finish_close_overlay(window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.finish_close_overlay(window, cx);
+    }
+
+    fn finish_close_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
+            self.sessions_closing = false;
             self.sheet_form = None;
             self.mcp_form = None;
             self.provider_form = None;
