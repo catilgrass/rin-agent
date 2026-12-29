@@ -228,7 +228,11 @@ fn rgb_to_hsl(color: u32) -> (f32, f32, f32) {
     } else {
         (r - g) / delta + 4.
     } / 6.;
-    (hue.rem_euclid(1.), saturation.clamp(0., 1.), lightness.clamp(0., 1.))
+    (
+        hue.rem_euclid(1.),
+        saturation.clamp(0., 1.),
+        lightness.clamp(0., 1.),
+    )
 }
 
 fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> u32 {

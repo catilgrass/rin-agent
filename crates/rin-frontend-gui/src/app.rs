@@ -37,8 +37,7 @@ use rin_core::{
     Permission, ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange,
     SessionFile, SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
     ThemeColor, ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN,
-    format_since_ms,
-    parse_ansi, session_relative_path, split_hint_body, validate_config,
+    format_since_ms, parse_ansi, session_relative_path, split_hint_body, validate_config,
 };
 
 use crate::client;
@@ -1011,12 +1010,10 @@ impl RinView {
                 .step(1.)
                 .default_value(ui_state.background_opacity * 100.)
         });
-        let opacity_subscription = cx.subscribe(
-            &opacity_slider,
-            |this, _state, event: &SliderEvent, cx| {
+        let opacity_subscription =
+            cx.subscribe(&opacity_slider, |this, _state, event: &SliderEvent, cx| {
                 this.on_opacity_slider_event(event, cx);
-            },
-        );
+            });
         let color_light_input = Self::new_color_input(window, cx, ui_state.custom_light_bg);
         let color_dark_input = Self::new_color_input(window, cx, ui_state.custom_dark_bg);
         let color_primary_input = Self::new_color_input(window, cx, ui_state.custom_primary);

@@ -2,8 +2,8 @@
 
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{BackgroundExecutor, Context, RenderImage};
@@ -117,11 +117,7 @@ async fn load_stages(
         return Ok(());
     }
     let format = image::guess_format(&bytes).map_err(|error| error.to_string())?;
-    if format == ImageFormat::Jpeg
-        && load_jpeg(&bytes, &cancel, &executor, &sender)
-            .await
-            .is_ok()
-    {
+    if format == ImageFormat::Jpeg && load_jpeg(&bytes, &cancel, &executor, &sender).await.is_ok() {
         return Ok(());
     }
     load_static(bytes, cancel, executor, sender).await
@@ -328,8 +324,8 @@ fn fitted_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
         return (width.max(1), height.max(1));
     }
     let scale = |side: u32| -> u32 {
-        let value = (u64::from(side) * u64::from(max_edge) + u64::from(longest) / 2)
-            / u64::from(longest);
+        let value =
+            (u64::from(side) * u64::from(max_edge) + u64::from(longest) / 2) / u64::from(longest);
         u32::try_from(value.max(1)).unwrap_or(1)
     };
     (scale(width), scale(height))
@@ -341,10 +337,10 @@ mod tests {
 
     use image::metadata::Orientation;
     use image::{DynamicImage, ImageFormat};
+    use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
-    use zune_jpeg::JpegDecoder;
 
     use super::{fitted_dimensions, jpeg_frame, stage_targets};
 
@@ -380,8 +376,13 @@ mod tests {
             .expect("decodes scaled JPEG");
         assert!(scaled.width().max(scaled.height()) >= 64);
         assert!(scaled.width().max(scaled.height()) < 400);
-        let full = jpeg_frame(&mut decoder, 400, ColorSpace::RGB, Orientation::NoTransforms)
-            .expect("decodes full JPEG");
+        let full = jpeg_frame(
+            &mut decoder,
+            400,
+            ColorSpace::RGB,
+            Orientation::NoTransforms,
+        )
+        .expect("decodes full JPEG");
         assert_eq!((full.width(), full.height()), (400, 300));
     }
 

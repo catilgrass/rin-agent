@@ -74,15 +74,7 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
                 window.set_native_titlebar_visibility(false);
                 let snapshot = snapshot.clone();
                 let view = cx.new(|cx| {
-                    app::RinView::new(
-                        window,
-                        host,
-                        port,
-                        &snapshot,
-                        &ui_state,
-                        window_style,
-                        cx,
-                    )
+                    app::RinView::new(window, host, port, &snapshot, &ui_state, window_style, cx)
                 });
                 cx.new(|cx| Root::new(view, window, cx))
             },

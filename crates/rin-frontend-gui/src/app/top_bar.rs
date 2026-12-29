@@ -569,10 +569,7 @@ impl RinView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        icon.size(s.px(15.))
-                            .text_color(tone(theme::fg(), 0.55)),
-                    )
+                    .child(icon.size(s.px(15.)).text_color(tone(theme::fg(), 0.55)))
                     .child(badge),
             );
         with_tooltip(button, "Associated directories").into_any_element()
@@ -593,10 +590,15 @@ impl RinView {
 
     pub(super) fn settings_button(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let button = Self::icon_button(s, "top-settings", icons::gear_six(), tone(theme::fg(), 0.55))
-            .when(self.overlay == Overlay::Settings, |button| {
-                button.bg(tone(theme::fg(), 0.14))
-            });
+        let button = Self::icon_button(
+            s,
+            "top-settings",
+            icons::gear_six(),
+            tone(theme::fg(), 0.55),
+        )
+        .when(self.overlay == Overlay::Settings, |button| {
+            button.bg(tone(theme::fg(), 0.14))
+        });
         with_tooltip(button, "Settings")
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
                 this.toggle_overlay(Overlay::Settings, window, cx);

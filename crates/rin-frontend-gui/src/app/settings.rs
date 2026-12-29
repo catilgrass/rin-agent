@@ -146,11 +146,7 @@ impl RinView {
         .detach();
     }
 
-    pub(super) fn set_background_image(
-        &mut self,
-        path: PathBuf,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(super) fn set_background_image(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
         self.appearance.background_accent = None;
         self.appearance.background_image = Some(path.clone());
         self.start_background_load(path, cx);
@@ -311,14 +307,11 @@ impl RinView {
                     .when(active, |button| button.bg(tone(theme::accent(), 0.16)))
                     .cursor_pointer()
                     .hover(|style| style.bg(tone(theme::fg(), 0.08)))
-                    .child(
-                        icon.size(s.px(11.))
-                            .text_color(rgb(if active {
-                                theme::fg_strong()
-                            } else {
-                                theme::fg_dim()
-                            })),
-                    )
+                    .child(icon.size(s.px(11.)).text_color(rgb(if active {
+                        theme::fg_strong()
+                    } else {
+                        theme::fg_dim()
+                    })))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                         this.set_theme_preference(preference, window, cx);
                     }));
@@ -402,24 +395,22 @@ impl RinView {
             .background_image
             .as_deref()
             .and_then(Path::file_name)
-            .map_or_else(|| "None".to_string(), |name| {
-                name.to_string_lossy().into_owned()
-            });
+            .map_or_else(
+                || "None".to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
         let choose = Self::settings_icon_button(s, "settings-bg-choose", icons::folder_open())
-            .on_click(cx.listener(
-                |_this, _event: &ClickEvent, window, cx| {
-                    Self::pick_background_image(window, cx);
-                },
-            ));
+            .on_click(cx.listener(|_this, _event: &ClickEvent, window, cx| {
+                Self::pick_background_image(window, cx);
+            }));
         let choose = with_tooltip(choose, "Background image").into_any_element();
         let mut buttons = vec![choose];
         if self.appearance.background_image.is_some() {
-            let clear =
-                Self::settings_icon_button(s, "settings-bg-clear", icons::x()).on_click(
-                    cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                        this.clear_background_image(cx);
-                    }),
-                );
+            let clear = Self::settings_icon_button(s, "settings-bg-clear", icons::x()).on_click(
+                cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                    this.clear_background_image(cx);
+                }),
+            );
             buttons.push(with_tooltip(clear, "Clear image").into_any_element());
         }
         div()
@@ -455,10 +446,7 @@ impl RinView {
             .border_color(rgb(theme::line()))
             .cursor_pointer()
             .hover(|style| style.bg(tone(theme::fg(), 0.08)))
-            .child(
-                icon.size(s.px(10.))
-                    .text_color(rgb(theme::fg_dim())),
-            )
+            .child(icon.size(s.px(10.)).text_color(rgb(theme::fg_dim())))
     }
 
     fn settings_custom_rows(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {

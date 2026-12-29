@@ -338,11 +338,7 @@ impl RinView {
         self.browse_directory_for(window, cx, DirectoryPickTarget::PinnedDirectory);
     }
 
-    pub(super) fn browse_project_directory(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(super) fn browse_project_directory(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         self.browse_directory_for(window, cx, DirectoryPickTarget::ProjectDirectory);
     }
 

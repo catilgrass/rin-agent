@@ -1416,11 +1416,8 @@ fn reload_compacted_opening(
         if !mcp::server_exists(storage, &name) {
             continue;
         }
-        let body = match mcp::usage_for_server_without_start(
-            storage,
-            &name,
-            control.cancel_token(),
-        ) {
+        let body = match mcp::usage_for_server_without_start(storage, &name, control.cancel_token())
+        {
             Ok(body) => body,
             Err(error) => {
                 if control.is_cancelled() {
@@ -2211,7 +2208,8 @@ mod tests {
     use super::{
         COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, CONTINUE_HINT_BODY, CONTINUE_HINT_TITLE,
         EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp, PAUSED_HINT_BODY, PAUSED_HINT_TITLE,
-        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening, stop,
+        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening,
+        stop,
     };
     use crate::agent::StreamControl;
     use crate::state::AppState;
@@ -2397,10 +2395,12 @@ mod tests {
         let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
             panic!("expected stream follow-up");
         };
-        assert!(!request
-            .messages
-            .iter()
-            .any(|message| message.text.contains(CONTINUE_HINT_BODY)));
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|message| message.text.contains(CONTINUE_HINT_BODY))
+        );
     }
 
     #[test]

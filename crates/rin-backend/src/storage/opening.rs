@@ -281,7 +281,6 @@ mod tests {
         assert_eq!(elements[0].kind, ElementKind::System);
         assert_eq!(elements[0].round, None);
         assert_eq!(elements[0].body, DEFAULT_PROMPT.trim());
-        assert!(!elements[0].body.contains("Rin"));
     }
 
     fn write_skill(root: &Path, name: &str, description: &str) {

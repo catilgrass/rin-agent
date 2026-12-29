@@ -80,8 +80,8 @@ pub use timing::{
 };
 pub use tooling::{ToolSpec, definitions, init_shell, workspace_note};
 pub use ui_state::{
-    SESSION_STATE_FILE, SessionMemory, TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN, ThemeColor,
-    ThemePreference, UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, ZOOM_DEFAULT,
-    ZOOM_MAX, ZOOM_MIN,
+    SESSION_STATE_FILE, SessionMemory, TEXT_WIDTH_DEFAULT, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
+    ThemeColor, ThemePreference, UI_STATE_FILE, UiState, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
+    ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN,
 };
 pub use window::WindowStyle;
