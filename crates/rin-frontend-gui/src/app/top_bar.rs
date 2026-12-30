@@ -3,6 +3,16 @@
 use super::overlays::permission_icon;
 use super::*;
 
+/// Whether title bar dragging is driven by mouse listeners instead of the
+/// platform caption hit test.
+///
+/// On Windows the hit test answers `HTCAPTION` for `WindowControlArea::Drag`,
+/// and the system starts its modal move loop after GPUI's dispatch returns.
+/// Starting that loop from a mouse listener would run it while GPUI still
+/// borrows the app, so the moving pointer re-enters GPUI and panics. The other
+/// platforms have no hit test hook and start the move from the drag itself.
+const MANUAL_TITLE_DRAG: bool = !cfg!(target_os = "windows");
+
 impl RinView {
     pub(super) fn session_title(&self) -> String {
         self.session
@@ -188,7 +198,10 @@ impl RinView {
                 this.bg(tone(theme::fg(), 0.14))
             })
             .hover(|style| style.bg(tone(theme::fg(), 0.1)))
-            .when(drag_enabled, |this| {
+            .when(drag_enabled && !MANUAL_TITLE_DRAG, |this| {
+                this.window_control_area(WindowControlArea::Drag)
+            })
+            .when(drag_enabled && MANUAL_TITLE_DRAG, |this| {
                 this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
                     .on_mouse_down_out(cx.listener(Self::on_title_mouse_down_out))
@@ -218,9 +231,11 @@ impl RinView {
             .min_w_0()
             .items_center()
             .h(s.px(TITLE_BAR_HEIGHT))
-            .when(drag_enabled, |this| {
+            .when(drag_enabled && !MANUAL_TITLE_DRAG, |this| {
                 this.window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
+            })
+            .when(drag_enabled && MANUAL_TITLE_DRAG, |this| {
+                this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
                     .on_mouse_down_out(cx.listener(Self::on_title_mouse_down_out))
                     .on_mouse_move(cx.listener(Self::on_title_mouse_move))
@@ -289,31 +304,7 @@ impl RinView {
     }
 
     fn start_window_drag(window: &Window) {
-        #[cfg(target_os = "windows")]
-        {
-            use raw_window_handle::RawWindowHandle;
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                HTCAPTION, SendMessageW, WM_NCLBUTTONDOWN,
-            };
-            let Ok(handle) = <Window as raw_window_handle::HasWindowHandle>::window_handle(window)
-            else {
-                return;
-            };
-            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                return;
-            };
-            let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
-            // SAFETY: the handle belongs to the live window and the move loop ends when the button is released.
-            unsafe {
-                ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            window.start_window_move();
-        }
+        window.start_window_move();
     }
 
     pub(super) fn toggle_titlebar_double_click(window: &Window) {

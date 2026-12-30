@@ -5896,11 +5896,9 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "image",
- "raw-window-handle",
  "rin-core",
  "serde_yaml",
  "tempfile",
- "windows-sys 0.59.0",
  "zune-jpeg",
 ]
 
