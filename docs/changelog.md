@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Insert an `@id` attachment inline at the caret when a file, image or text is attached
+
 ### Fixed
 
 - Stop the input box from snapping back to its top when scrolling a long draft
