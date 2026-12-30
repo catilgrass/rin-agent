@@ -151,6 +151,8 @@ const SMOOTH_SCROLL_MAX_STEP: f32 = 300.;
 const SMOOTH_SCROLL_TAIL_GUARD: f32 = 1.5;
 /// Exposed input box distance below which the follow share stops scrolling.
 const FOLLOW_SHARE_SLACK: f32 = 0.5;
+/// Viewport clearance kept beside the input caret line when a cursor move reveals it.
+const INPUT_CARET_MARGIN: f32 = 8.;
 /// Interval between eased wheel scroll updates, kept near one 60 Hz frame so
 /// the timer does not wake the executor at twice the display rate.
 const SMOOTH_SCROLL_TICK: Duration = Duration::from_millis(16);
@@ -792,6 +794,8 @@ pub struct RinView {
     multi_select: bool,
     checked_sessions: BTreeSet<PathBuf>,
     input: Entity<TextareaState>,
+    /// Byte offset of the input cursor at the last render, to notice caret moves.
+    last_input_cursor: Option<usize>,
     pending_attachments: Vec<Attachment>,
     preview: PreviewCache,
     models: ModelsConfig,
@@ -869,6 +873,18 @@ impl RinView {
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
+            }
+        })
+    }
+
+    fn subscribe_caret_keys(cx: &mut Context<'_, Self>) -> Subscription {
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if view
+                .update(cx, |view, cx| view.on_caret_key(event, window, cx))
+                .is_err()
+            {
+                eprintln!("rin: caret key update skipped: view closed");
             }
         })
     }
@@ -985,6 +1001,7 @@ impl RinView {
         let start_minimized = ui_state.window_minimized && window_style != WindowStyle::TilingWm;
         let (input, subscription) = Self::new_input_state(window, &snapshot.session.input, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
+        let caret_key_subscription = Self::subscribe_caret_keys(cx);
         let sessions_key_subscription = Self::subscribe_sessions_keys(cx);
         let (sessions_search, sessions_search_subscription) =
             Self::new_sessions_overlay_state(window, cx);
@@ -1078,6 +1095,7 @@ impl RinView {
             multi_select: false,
             checked_sessions: BTreeSet::new(),
             input,
+            last_input_cursor: None,
             pending_attachments: snapshot.pending_attachments.clone(),
             preview: PreviewCache::default(),
             models: snapshot.models.config.clone(),
@@ -1152,6 +1170,7 @@ impl RinView {
                 appearance_subscription,
                 activation_subscription,
                 slash_subscription,
+                caret_key_subscription,
                 sessions_key_subscription,
                 sessions_search_subscription,
             ],
@@ -1279,6 +1298,7 @@ impl Render for RinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_context_rows();
         self.sync_follow_state(window, cx);
+        self.track_input_cursor(window, cx);
         let s = Scale(self.zoom);
         let overlay = self.render_overlay(window, cx);
         let install_dialog = self.render_install_dialog(cx);

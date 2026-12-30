@@ -306,6 +306,30 @@ pub(super) fn share_scroll(
     }
 }
 
+/// Scroll distance that brings the input caret line back into the viewport.
+///
+/// The caret bounds cover one line's glyphs; the line itself spans
+/// `line_height` around them, and `margin` keeps the line clear of the
+/// viewport edge. Positive values scroll toward the end of the list, zero
+/// means the caret line is already in view.
+pub(super) fn caret_scroll(
+    viewport: gpui::Bounds<Pixels>,
+    caret: gpui::Bounds<Pixels>,
+    line_height: Pixels,
+    margin: Pixels,
+) -> Pixels {
+    let padding = ((line_height - caret.size.height) / 2.).max(px(0.));
+    let line_top = caret.top() - padding;
+    let line_bottom = line_top + line_height;
+    if line_top - margin < viewport.top() {
+        line_top - margin - viewport.top()
+    } else if line_bottom + margin > viewport.bottom() {
+        line_bottom + margin - viewport.bottom()
+    } else {
+        px(0.)
+    }
+}
+
 impl RinView {
     pub(super) fn queue_smooth_scroll(&mut self, distance: Pixels, cx: &mut Context<'_, Self>) {
         if distance == px(0.) {
@@ -409,7 +433,7 @@ impl RinView {
     /// A bottom-aligned list pinned to the tail reports the item count as its
     /// logical top, so that sentinel resolves through the maximum offset
     /// instead of the content height.
-    fn context_scroll_offset(&self) -> Pixels {
+    pub(super) fn context_scroll_offset(&self) -> Pixels {
         let logical = self.context_list.logical_scroll_top();
         if logical.item_ix >= self.context_list.item_count() {
             px(0.) - self.context_list.max_offset_for_scrollbar().y
@@ -490,7 +514,7 @@ impl RinView {
         cx.notify();
     }
 
-    fn input_box_bounds(&self) -> Option<(gpui::Bounds<Pixels>, gpui::Bounds<Pixels>)> {
+    pub(super) fn input_box_bounds(&self) -> Option<(gpui::Bounds<Pixels>, gpui::Bounds<Pixels>)> {
         let viewport = self.context_list.viewport_bounds();
         if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) {
             return None;

@@ -1,7 +1,7 @@
 //! Unit tests for the main window view.
 
 use super::context::{
-    ContextRow, context_rows_for, default_fold, exposed_share, markdown_chunk_ranges,
+    ContextRow, caret_scroll, context_rows_for, default_fold, exposed_share, markdown_chunk_ranges,
     pinned_element_index, preparing_label, preview_fills_area, share_scroll, smooth_scroll_step,
 };
 use super::elements::ansi_highlight_lines;
@@ -652,6 +652,17 @@ fn restores_the_share_from_the_bottom_edge_when_the_box_top_is_cut() {
         gpui::size(px(300.), px(420.)),
     );
     assert_eq!(share_scroll(viewport, grown, share), px(5.));
+}
+
+#[test]
+fn scrolls_to_reveal_the_input_caret_line() {
+    let viewport = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(500.)));
+    let inside = gpui::Bounds::new(gpui::point(px(10.), px(200.)), gpui::size(px(1.), px(14.)));
+    assert_eq!(caret_scroll(viewport, inside, px(20.), px(8.)), px(0.));
+    let below = gpui::Bounds::new(gpui::point(px(10.), px(496.)), gpui::size(px(1.), px(14.)));
+    assert_eq!(caret_scroll(viewport, below, px(20.), px(8.)), px(21.));
+    let above = gpui::Bounds::new(gpui::point(px(10.), px(2.)), gpui::size(px(1.), px(14.)));
+    assert_eq!(caret_scroll(viewport, above, px(20.), px(8.)), px(-9.));
 }
 
 #[cfg(target_os = "linux")]

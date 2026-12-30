@@ -1,5 +1,6 @@
 //! Queue input, editor, slash completion and attachment submission.
 
+use super::context::{caret_scroll, exposed_share};
 use super::*;
 
 pub(super) fn slash_candidates(skills: &[Skill], query: &str) -> Vec<SlashCandidate> {
@@ -322,6 +323,74 @@ impl RinView {
                 self.slash.dismissed = false;
                 cx.notify();
             }
+        }
+    }
+
+    /// Remembers the input cursor and reveals the caret after it moves.
+    ///
+    /// The caret geometry the input stashes at prepaint is one frame behind a
+    /// cursor move, so the reveal waits for the frame callback after the moved
+    /// caret has been laid out.
+    pub(super) fn track_input_cursor(&mut self, window: &mut Window, cx: &Context<'_, Self>) {
+        let cursor = self.input.read(cx).cursor();
+        if self.last_input_cursor == Some(cursor) {
+            return;
+        }
+        self.last_input_cursor = Some(cursor);
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        cx.on_next_frame(window, |this, _window, cx| this.reveal_input_cursor(cx));
+    }
+
+    /// Scrolls the context just enough to bring the input caret line back in view.
+    pub(super) fn reveal_input_cursor(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(geometry) = self.input.read(cx).prepaint_caret_geometry() else {
+            return;
+        };
+        let viewport = self.context_list.viewport_bounds();
+        let delta = caret_scroll(
+            viewport,
+            geometry.cursor_bounds(),
+            geometry.line_height(),
+            px(INPUT_CARET_MARGIN),
+        );
+        if delta == px(0.) {
+            return;
+        }
+        let offset = self.context_scroll_offset() - delta;
+        self.context_list
+            .set_offset_from_scrollbar(gpui::point(px(0.), offset));
+        // This scroll is manual as far as the follow share goes: keep the share
+        // it leaves visible so the restore after the next growth holds it.
+        if self.context_list.is_following_tail() {
+            self.follow_share = Some(1.0);
+        } else if let Some((viewport, input)) = self.input_box_bounds() {
+            let share = exposed_share(viewport, input);
+            self.follow_share = (share > 0.).then_some(share);
+        }
+        cx.notify();
+    }
+
+    /// Redraws the window after a caret-moving keystroke in the focused input box.
+    ///
+    /// A bare cursor move notifies only the input state, so without a refresh a
+    /// cached view subtree could keep painting the caret at its old row.
+    pub(super) fn on_caret_key(
+        &self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &Context<'_, Self>,
+    ) {
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let key = event.keystroke.key.to_lowercase();
+        if matches!(
+            key.as_str(),
+            "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
+        ) {
+            window.refresh();
         }
     }
 
