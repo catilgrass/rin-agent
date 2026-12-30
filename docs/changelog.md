@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Stop the input box from snapping back to its top when scrolling a long draft
+- Scroll the context to follow the input caret when cursor movement leaves the viewport
 
 ## [0.4.0] - 2026-12-29
 
