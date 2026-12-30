@@ -272,6 +272,13 @@ pub(super) fn exposed_share(viewport: gpui::Bounds<Pixels>, input: gpui::Bounds<
 /// Positive values scroll toward the end of the list. A zero value means the
 /// input box already shows that share. With a full share the list only scrolls
 /// down, so an input box fully visible above the bottom edge stays put.
+///
+/// A partial share locates the visible part only while one of the box's edges
+/// sits inside the viewport: the visible strip then runs from the box's top to
+/// the viewport bottom, or from the viewport top to the box's bottom. A box
+/// taller than the viewport covers it completely, and the viewport height caps
+/// the visible share without saying where the box sits, so restoring that
+/// share would yank the box to its top edge.
 pub(super) fn share_scroll(
     viewport: gpui::Bounds<Pixels>,
     input: gpui::Bounds<Pixels>,
@@ -283,8 +290,14 @@ pub(super) fn share_scroll(
     }
     let scroll = if share >= 1.0 {
         (input.bottom() - viewport.bottom()).max(px(0.))
+    } else if input.top() >= viewport.top() {
+        let visible = viewport.bottom() - input.top();
+        share * height - visible
+    } else if input.bottom() <= viewport.bottom() {
+        let visible = input.bottom() - viewport.top();
+        visible - share * height
     } else {
-        input.bottom() - viewport.bottom() - height * (1.0 - share)
+        return px(0.);
     };
     if scroll.abs() < px(FOLLOW_SHARE_SLACK) {
         px(0.)

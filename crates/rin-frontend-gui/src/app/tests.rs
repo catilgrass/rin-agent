@@ -620,6 +620,40 @@ fn scrolls_to_keep_the_input_box_share() {
     assert_eq!(share_scroll(viewport, full, 0.5), px(-70.));
 }
 
+#[test]
+fn keeps_the_view_when_the_input_box_covers_the_viewport() {
+    let viewport = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(500.)));
+    let covering = gpui::Bounds::new(
+        gpui::point(px(0.), px(-200.)),
+        gpui::size(px(300.), px(900.)),
+    );
+    let share = exposed_share(viewport, covering);
+    assert!((share - 500. / 900.).abs() < f32::EPSILON);
+    assert_eq!(share_scroll(viewport, covering, share), px(0.));
+    let grown = gpui::Bounds::new(
+        gpui::point(px(0.), px(-200.)),
+        gpui::size(px(300.), px(920.)),
+    );
+    assert_eq!(share_scroll(viewport, grown, share), px(0.));
+}
+
+#[test]
+fn restores_the_share_from_the_bottom_edge_when_the_box_top_is_cut() {
+    let viewport = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(500.)));
+    let cut = gpui::Bounds::new(
+        gpui::point(px(0.), px(-100.)),
+        gpui::size(px(300.), px(400.)),
+    );
+    let share = exposed_share(viewport, cut);
+    assert!((share - 0.75).abs() < f32::EPSILON);
+    assert_eq!(share_scroll(viewport, cut, share), px(0.));
+    let grown = gpui::Bounds::new(
+        gpui::point(px(0.), px(-100.)),
+        gpui::size(px(300.), px(420.)),
+    );
+    assert_eq!(share_scroll(viewport, grown, share), px(5.));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn shortens_home_prefix_in_directory_labels() {
