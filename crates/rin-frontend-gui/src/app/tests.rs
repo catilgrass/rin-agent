@@ -5,7 +5,10 @@ use super::context::{
     pinned_element_index, preparing_label, preview_fills_area, share_scroll, smooth_scroll_step,
 };
 use super::elements::ansi_highlight_lines;
-use super::input::{build_queue_content, clipboard_paths, map_cursor_position, slash_candidates};
+use super::input::{
+    build_queue_content, clipboard_paths, is_paste_as_attachment_key, map_cursor_position,
+    slash_candidates,
+};
 use super::overlays::{build_index_tree, format_index_bytes};
 use super::sessions::{SheetSearch, filter_session_nodes};
 use super::sync::skills_from_summaries;
@@ -519,6 +522,18 @@ fn marks_attachment_references_as_inline_tokens() {
             (26..28, "breakpoint".to_string(), ";;".to_string()),
         ]
     );
+}
+
+#[test]
+fn recognizes_the_paste_as_attachment_keystroke() {
+    let v = gpui::Keystroke::parse("ctrl-shift-v").expect("valid keystroke");
+    assert!(is_paste_as_attachment_key(&v));
+    let plain = gpui::Keystroke::parse("ctrl-v").expect("valid keystroke");
+    assert!(!is_paste_as_attachment_key(&plain));
+    let copy = gpui::Keystroke::parse("ctrl-shift-c").expect("valid keystroke");
+    assert!(!is_paste_as_attachment_key(&copy));
+    let extra = gpui::Keystroke::parse("ctrl-alt-shift-v").expect("valid keystroke");
+    assert!(!is_paste_as_attachment_key(&extra));
 }
 
 #[test]

@@ -213,6 +213,16 @@ pub(super) fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> An
     chip.into_any_element()
 }
 
+/// Returns whether a keystroke is the Ctrl+Shift+V paste-as-attachment gesture.
+pub(super) fn is_paste_as_attachment_key(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    modifiers.control
+        && modifiers.shift
+        && !modifiers.alt
+        && !modifiers.platform
+        && keystroke.key.eq_ignore_ascii_case("v")
+}
+
 pub(super) fn clipboard_paths(text: &str) -> Option<Vec<PathBuf>> {
     let mut tokens = Vec::new();
     for line in text.lines() {
@@ -335,6 +345,46 @@ impl RinView {
                 cx.notify();
             }
         }
+    }
+
+    /// Turns a Ctrl+Shift+V paste over the input box into a text attachment.
+    ///
+    /// Queue text that contains `;;` would be split into segments by a plain
+    /// paste; attaching keeps the text together in one CAS file, and sending a
+    /// message that references its `@id` attaches the file to the request.
+    pub(super) fn on_paste_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !is_paste_as_attachment_key(&event.keystroke) {
+            return false;
+        }
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut attached = false;
+        for entry in item.entries() {
+            if let ClipboardEntry::String(text) = entry
+                && !text.text().is_empty()
+            {
+                self.send_command(
+                    CommandBody::AttachText {
+                        text: text.text().clone(),
+                    },
+                    cx,
+                );
+                attached = true;
+            }
+        }
+        if attached {
+            return true;
+        }
+        self.paste_clipboard(&item, cx)
     }
 
     /// Inserts an `@id ` inline for each newly attached attachment at the caret.

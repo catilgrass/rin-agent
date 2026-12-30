@@ -994,6 +994,12 @@ mod tests {
                 path: "cache/image.png".to_string(),
             },
         }));
+        round_trip(&Message::Command(Command {
+            id: 12,
+            body: CommandBody::AttachText {
+                text: "notes with ;; inside".to_string(),
+            },
+        }));
     }
 
     #[test]

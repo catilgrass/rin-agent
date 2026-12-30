@@ -889,6 +889,18 @@ impl RinView {
         })
     }
 
+    fn subscribe_paste_keys(cx: &mut Context<'_, Self>) -> Subscription {
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let handled = view
+                .update(cx, |view, cx| view.on_paste_key(event, window, cx))
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+    }
+
     fn subscribe_sessions_keys(cx: &mut Context<'_, Self>) -> Subscription {
         let view = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
@@ -1002,6 +1014,7 @@ impl RinView {
         let (input, subscription) = Self::new_input_state(window, &snapshot.session.input, cx);
         let slash_subscription = Self::subscribe_completion_keys(cx);
         let caret_key_subscription = Self::subscribe_caret_keys(cx);
+        let paste_key_subscription = Self::subscribe_paste_keys(cx);
         let sessions_key_subscription = Self::subscribe_sessions_keys(cx);
         let (sessions_search, sessions_search_subscription) =
             Self::new_sessions_overlay_state(window, cx);
@@ -1171,6 +1184,7 @@ impl RinView {
                 activation_subscription,
                 slash_subscription,
                 caret_key_subscription,
+                paste_key_subscription,
                 sessions_key_subscription,
                 sessions_search_subscription,
             ],
