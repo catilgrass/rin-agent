@@ -1035,12 +1035,14 @@ First one.
     fn round_trips_element_attachments() {
         let attachments = vec![
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::Image,
                 name: "shot.png".to_string(),
                 path: r"C:\Users\me\.rin\cas\ab\hash.png".to_string(),
                 media_type: Some("image/png".to_string()),
             },
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::File,
                 name: "notes.txt".to_string(),
                 path: r"D:\outside\notes.txt".to_string(),
@@ -1168,6 +1170,7 @@ read
         let mut session = Session::default();
         session.elements.push(
             Element::new(ElementKind::User, Some(1), "Hi").with_attachments(vec![Attachment {
+                id: String::new(),
                 kind: AttachmentKind::File,
                 name: "a.txt".to_string(),
                 path: "D:\\a.txt".to_string(),

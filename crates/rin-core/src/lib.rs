@@ -28,8 +28,9 @@ pub use ansi::{
     AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, parse_ansi, strip_ansi, tail_ansi,
 };
 pub use attachments::{
-    ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment, AttachmentKind,
-    AttachmentPreview, image_media_type,
+    ATTACHMENT_CAS_LIMIT, ATTACHMENT_ID_LEN, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment,
+    AttachmentKind, AttachmentPreview, AttachmentRef, attachment_refs, image_media_type,
+    referenced_attachment_ids,
 };
 pub use auth::{TOKEN_FILE, load_or_create_token, read_token, token_path};
 pub use directories::is_ssh_directory;

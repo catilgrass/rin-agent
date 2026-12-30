@@ -203,6 +203,25 @@ impl App {
             && self.runtime.pending_question.is_none()
     }
 
+    /// Adopts the pending attachment table and inserts an `@id ` inline for
+    /// each newly attached attachment at the input cursor.
+    fn apply_attachments(&mut self, items: Vec<Attachment>) {
+        let added: Vec<String> = items
+            .iter()
+            .filter(|item| !self.pending_attachments.iter().any(|old| old.id == item.id))
+            .map(|item| item.id.clone())
+            .collect();
+        self.pending_attachments = items;
+        if !added.is_empty() {
+            for id in added {
+                self.input.insert_str(&format!("@{id} "));
+            }
+            self.sync_queue();
+        }
+        self.clamp_attachment_selection();
+        self.request_missing_previews();
+    }
+
     /// Applies one connection event to the local view state.
     pub(crate) fn on_connection_event(&mut self, event: ConnectionEvent) {
         match event {
@@ -271,9 +290,7 @@ impl App {
                 self.skills = skills;
             }
             ConnectionEvent::Event(EventBody::Attachments(items)) => {
-                self.pending_attachments = items;
-                self.clamp_attachment_selection();
-                self.request_missing_previews();
+                self.apply_attachments(items);
             }
             ConnectionEvent::Event(EventBody::Runtime { path, view }) => {
                 if path.as_deref() == self.current_session.as_deref() || path.is_none() {

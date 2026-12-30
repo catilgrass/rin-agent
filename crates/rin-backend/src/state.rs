@@ -23,7 +23,8 @@ use crate::mcp;
 use crate::models as model_store;
 use crate::storage::Storage;
 use crate::storage::attachments::{
-    attach_file, attach_image_bytes, attach_upload as upload_attachment,
+    attach_file, attach_image_bytes, attach_text as text_attachment,
+    attach_upload as upload_attachment,
 };
 use crate::storage::directories::{self, add as add_pinned_directory};
 use crate::storage::opening::{build_opening, build_project_opening, list_skills};
@@ -496,6 +497,7 @@ impl AppState {
             CommandBody::AttachFile { path } => self.attach_file_path(&path),
             CommandBody::AttachImage { bytes } => self.attach_image(&bytes),
             CommandBody::AttachBytes { name, bytes } => self.attach_upload(&name, &bytes),
+            CommandBody::AttachText { text } => self.attach_text(&text),
             CommandBody::RemoveAttachment { index } => self.remove_attachment(index),
             CommandBody::RefreshSkills => Ok(vec![self.refresh_skills()]),
             CommandBody::SetModelSelection { selection } => self.set_model_selection(selection),
@@ -934,11 +936,17 @@ impl AppState {
         Ok(vec![self.attachments_event()])
     }
 
+    fn attach_text(&mut self, text: &str) -> Result<Vec<EventBody>, String> {
+        let attachment = text_attachment(&self.storage, text)?;
+        self.push_attachment(attachment);
+        Ok(vec![self.attachments_event()])
+    }
+
     fn push_attachment(&mut self, attachment: Attachment) {
         if !self
             .pending_attachments
             .iter()
-            .any(|existing| existing.path == attachment.path)
+            .any(|existing| existing.id == attachment.id)
         {
             self.pending_attachments.push(attachment);
         }
@@ -1483,6 +1491,7 @@ mod tests {
     fn apply_adds_and_removes_pending_attachments() {
         let mut state = AppState::default();
         state.pending_attachments.push(rin_core::Attachment {
+            id: "a1b2c3d".to_string(),
             kind: rin_core::AttachmentKind::File,
             name: "notes.txt".to_string(),
             path: "/cas/a.txt".to_string(),

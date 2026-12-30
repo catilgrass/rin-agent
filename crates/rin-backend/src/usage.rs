@@ -448,12 +448,14 @@ mod tests {
             UsageCache::new(&session).slices(1_000_000)[usage_index(UsageKind::Chat)].tokens;
         session.elements[0].attachments = vec![
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::Image,
                 name: "shot.png".to_string(),
                 path: "/cas/ab/hash.png".to_string(),
                 media_type: Some("image/png".to_string()),
             },
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::File,
                 name: "notes.txt".to_string(),
                 path: "/cas/cd/hash.txt".to_string(),

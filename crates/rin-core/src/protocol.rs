@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -183,6 +183,11 @@ pub enum CommandBody {
         name: String,
         /// File bytes.
         bytes: Vec<u8>,
+    },
+    /// Store pasted text as a pending text attachment.
+    AttachText {
+        /// Pasted text.
+        text: String,
     },
     /// Remove one pending attachment.
     RemoveAttachment {

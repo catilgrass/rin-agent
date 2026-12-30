@@ -302,7 +302,7 @@ impl App {
     }
 
     /// Sends the queue text after an editor change and resets slash completion.
-    fn sync_queue(&mut self) {
+    pub(crate) fn sync_queue(&mut self) {
         let text = self.input.value();
         self.session.input.clone_from(&text);
         self.slash_selected = 0;

@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 
 use rin_core::queue::{should_auto_send, take_lead};
 use rin_core::{
-    COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, CommandBody, CompactRequest,
+    Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, CommandBody, CompactRequest,
     CompleteRequest, DeltaKind, Element, ElementKind, EventBody, ForkInfo, MCP_LOADED_HINT_PREFIX,
     MCP_UNLOADED_HINT_PREFIX, McpRef, Message, PROJECT_LOADED_HINT_PREFIX,
     PROJECT_UNLOADED_HINT_PREFIX, READ_BEFORE_WRITE_HINT, Session, SessionChange, Timing,
-    hint_body, is_read_before_write_failure, now_ms, split_hint_body, strip_ansi,
-    strip_dsml_markup, tool_result_body,
+    hint_body, is_read_before_write_failure, now_ms, referenced_attachment_ids, split_hint_body,
+    strip_ansi, strip_dsml_markup, tool_result_body,
 };
 
 use crate::agent::{self, RunOutcome, StreamControl};
@@ -320,6 +320,21 @@ fn last_terminal_command_ms(session: &Session) -> Option<u64> {
         .and_then(|element| element.timing.map(|timing| timing.at_ms))
 }
 
+/// Removes and returns the pending attachments that `text` references as `@id`.
+fn take_referenced_attachments(state: &mut AppState, text: &str) -> Vec<Attachment> {
+    let mut attachments = Vec::new();
+    for id in referenced_attachment_ids(text) {
+        if let Some(index) = state
+            .pending_attachments
+            .iter()
+            .position(|attachment| attachment.id == id)
+        {
+            attachments.push(state.pending_attachments.remove(index));
+        }
+    }
+    attachments
+}
+
 fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> RuntimeOutcome {
     let mut state = lock(state);
     let path = match current_path(&state) {
@@ -524,7 +539,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
             events.push(current_usage_event(&state));
             return RuntimeOutcome::ok(events);
         }
-        let attachments = state.pending_attachments.clone();
+        let attachments = take_referenced_attachments(&mut state, &message);
         let timing = next_user_timing(&state.session);
         let gap_hint = time_gap_hint(timing);
         let mut messages = rin_core::build_chat_messages(&state.session);
@@ -571,7 +586,6 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
                 element: user_el,
             },
         });
-        state.pending_attachments.clear();
         state.session.input.clone_from(&rest);
         let _ = save_session(&state.session, &path);
         let control = Arc::new(StreamControl::new());
@@ -584,7 +598,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
             path: Some(path.clone()),
             change: SessionChange::SetInput { text: rest.clone() },
         });
-        events.push(EventBody::Attachments(Vec::new()));
+        events.push(EventBody::Attachments(state.pending_attachments.clone()));
         events.push(current_runtime_event(&state));
         events.push(current_usage_event(&state));
         return RuntimeOutcome {
@@ -599,7 +613,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
         };
     }
     let round = state.session.next_round();
-    let attachments = state.pending_attachments.clone();
+    let attachments = take_referenced_attachments(&mut state, &text);
     let timing = next_user_timing(&state.session);
     let gap_hint = time_gap_hint(timing);
     let mut messages = rin_core::build_chat_messages(&state.session);
@@ -632,7 +646,6 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
             element: user_el,
         },
     });
-    state.pending_attachments.clear();
     state.session.input.clone_from(&rest);
     let _ = save_session(&state.session, &path);
     let control = Arc::new(StreamControl::new());
@@ -644,7 +657,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
         path: Some(path.clone()),
         change: SessionChange::SetInput { text: rest.clone() },
     });
-    events.push(EventBody::Attachments(Vec::new()));
+    events.push(EventBody::Attachments(state.pending_attachments.clone()));
     events.push(current_runtime_event(&state));
     events.push(current_usage_event(&state));
     RuntimeOutcome {
@@ -2215,9 +2228,9 @@ mod tests {
     use crate::state::AppState;
     use crate::storage::Storage;
     use rin_core::{
-        COMPACTED_CONTEXT_TITLE, ChatRole, ConfirmView, Element, ElementKind, EventBody,
-        MCP_LOADED_HINT_PREFIX, MCP_MANAGER_NAME, McpRef, PROJECT_LOADED_HINT_PREFIX, Session,
-        SessionChange, hint_body, split_hint_body,
+        Attachment, AttachmentKind, COMPACTED_CONTEXT_TITLE, ChatRole, ConfirmView, Element,
+        ElementKind, EventBody, MCP_LOADED_HINT_PREFIX, MCP_MANAGER_NAME, McpRef,
+        PROJECT_LOADED_HINT_PREFIX, Session, SessionChange, hint_body, split_hint_body,
     };
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -2350,6 +2363,55 @@ mod tests {
         let context = request.messages.last().expect("context");
         assert_eq!(context.role, ChatRole::System);
         assert!(context.text.contains(CONTINUE_HINT_BODY));
+    }
+
+    #[test]
+    fn sends_only_the_attachments_the_message_references() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("attach.md");
+        let session = Session {
+            input: "look at @a1b2c3d please".to_string(),
+            ..Session::default()
+        };
+        let state = Arc::new(Mutex::new(AppState {
+            pending_attachments: vec![
+                Attachment {
+                    id: "a1b2c3d".to_string(),
+                    kind: AttachmentKind::File,
+                    name: "notes.txt".to_string(),
+                    path: "/cas/a.txt".to_string(),
+                    media_type: None,
+                },
+                Attachment {
+                    id: "0123456".to_string(),
+                    kind: AttachmentKind::File,
+                    name: "other.txt".to_string(),
+                    path: "/cas/b.txt".to_string(),
+                    media_type: None,
+                },
+            ],
+            ..paused_app(&path, session)
+        }));
+        let outcome = prepare_send(&state, false, false);
+        let events = outcome.result.expect("sends");
+        let guard = state.lock().expect("state");
+        let user = guard
+            .session
+            .elements
+            .iter()
+            .find(|element| element.kind == ElementKind::User)
+            .expect("user element");
+        assert_eq!(user.body, "look at @a1b2c3d please");
+        assert_eq!(user.attachments.len(), 1);
+        assert_eq!(user.attachments[0].id, "a1b2c3d");
+        assert_eq!(guard.pending_attachments.len(), 1);
+        assert_eq!(guard.pending_attachments[0].id, "0123456");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Attachments(items) if items.len() == 1 && items[0].id == "0123456"
+        )));
     }
 
     #[test]

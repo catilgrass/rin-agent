@@ -683,6 +683,7 @@ mod tests {
         assert!(one_line_text(&rendered).contains("hello world"));
         let mut element = Element::new(ElementKind::Assistant, None, "reply");
         element.attachments.push(rin_core::Attachment {
+            id: String::new(),
             kind: rin_core::AttachmentKind::Image,
             name: "image.png".to_string(),
             path: "/tmp/image.png".to_string(),

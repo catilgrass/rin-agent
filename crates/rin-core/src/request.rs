@@ -508,12 +508,14 @@ mod tests {
 
         let attachments = vec![
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::Image,
                 name: "shot.png".to_string(),
                 path: "/cas/ab/hash.png".to_string(),
                 media_type: Some("image/png".to_string()),
             },
             Attachment {
+                id: String::new(),
                 kind: AttachmentKind::File,
                 name: "notes.txt".to_string(),
                 path: "/cas/cd/hash.txt".to_string(),

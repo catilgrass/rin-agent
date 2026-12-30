@@ -79,7 +79,13 @@ impl RinView {
                 cx.notify();
             }
             client::ConnectionEvent::Event(EventBody::Attachments(items)) => {
+                let added: Vec<String> = items
+                    .iter()
+                    .filter(|item| !self.pending_attachments.iter().any(|old| old.id == item.id))
+                    .map(|item| item.id.clone())
+                    .collect();
                 self.pending_attachments = items;
+                self.insert_attachment_refs(&added, window, cx);
                 self.request_missing_previews(cx);
                 self.refresh_tail_item(CONTEXT_INPUT_ITEM);
                 self.follow_tail();

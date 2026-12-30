@@ -6,8 +6,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use rin_core::attachments::{
-    ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment, AttachmentKind,
-    AttachmentPreview, image_media_type,
+    ATTACHMENT_CAS_LIMIT, ATTACHMENT_ID_LEN, ATTACHMENT_PREVIEW_MAX_BYTES, Attachment,
+    AttachmentKind, AttachmentPreview, image_media_type,
 };
 use sha2::{Digest, Sha256};
 
@@ -34,6 +34,26 @@ pub fn attach_image_bytes(storage: &Storage, bytes: &[u8]) -> Result<Attachment,
 /// Returns a message when the CAS directory is unknown or writing fails.
 pub fn attach_upload(storage: &Storage, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
     attach_upload_in(name, bytes, storage.cas_dir())
+}
+
+/// Captures pasted text as a text attachment stored in the CAS.
+///
+/// # Errors
+///
+/// Returns a message when the CAS directory is unknown or writing fails.
+pub fn attach_text(storage: &Storage, text: &str) -> Result<Attachment, String> {
+    let cas = storage
+        .cas_dir()
+        .ok_or_else(|| "Cannot locate the attachment cache directory.".to_string())?;
+    let (digest, path) = store_bytes_in_cas(text.as_bytes(), "md", cas)?;
+    let short = digest.get(..8).unwrap_or(&digest);
+    Ok(Attachment {
+        id: short_id(&digest),
+        kind: AttachmentKind::File,
+        name: format!("clipboard-{short}.md"),
+        path,
+        media_type: None,
+    })
 }
 
 /// Reads one cached attachment inside the backend CAS for a frontend preview.
@@ -83,15 +103,17 @@ fn attach_file_in(source: &Path, cas: Option<&Path>) -> Result<Attachment, Strin
     let kind = media_type
         .as_ref()
         .map_or(AttachmentKind::File, |_| AttachmentKind::Image);
-    let path = if metadata.len() < ATTACHMENT_CAS_LIMIT {
+    let (id, path) = if metadata.len() < ATTACHMENT_CAS_LIMIT {
         let cas = cas.ok_or_else(|| "Cannot locate the attachment cache directory.".to_string())?;
         store_in_cas(source, cas)?
     } else {
         let canonical = fs::canonicalize(source)
             .map_err(|error| format!("Cannot resolve `{}`: {error}", source.display()))?;
-        plain_path(&canonical)
+        let path = plain_path(&canonical);
+        (short_id(&hex_digest(path.as_bytes())), path)
     };
     Ok(Attachment {
+        id,
         kind,
         name,
         path,
@@ -105,6 +127,7 @@ fn attach_image_bytes_in(bytes: &[u8], cas: Option<&Path>) -> Result<Attachment,
     let (digest, path) = store_bytes_in_cas(&bytes, extension, cas)?;
     let short = digest.get(..8).unwrap_or(&digest);
     Ok(Attachment {
+        id: short_id(&digest),
         kind: AttachmentKind::Image,
         name: format!("clipboard-{short}.{extension}"),
         path,
@@ -119,12 +142,13 @@ fn attach_upload_in(name: &str, bytes: &[u8], cas: Option<&Path>) -> Result<Atta
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let (_, path) = store_bytes_in_cas(bytes, extension, cas)?;
+    let (digest, path) = store_bytes_in_cas(bytes, extension, cas)?;
     let media_type = image_media_type(Path::new(&name)).map(str::to_string);
     let kind = media_type
         .as_ref()
         .map_or(AttachmentKind::File, |_| AttachmentKind::Image);
     Ok(Attachment {
+        id: short_id(&digest),
         kind,
         name,
         path,
@@ -161,15 +185,22 @@ fn normalize_image_bytes(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, &'stati
     }
 }
 
-fn store_in_cas(source: &Path, cas: &Path) -> Result<String, String> {
+fn store_in_cas(source: &Path, cas: &Path) -> Result<(String, String), String> {
     let bytes =
         fs::read(source).map_err(|error| format!("Cannot read `{}`: {error}", source.display()))?;
     let extension = source
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let (_, path) = store_bytes_in_cas(&bytes, extension, cas)?;
-    Ok(path)
+    let (digest, path) = store_bytes_in_cas(&bytes, extension, cas)?;
+    Ok((short_id(&digest), path))
+}
+
+fn short_id(digest: &str) -> String {
+    digest
+        .get(..ATTACHMENT_ID_LEN)
+        .unwrap_or(digest)
+        .to_string()
 }
 
 fn store_bytes_in_cas(
@@ -227,12 +258,14 @@ fn plain_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        attach_file_in, attach_image_bytes_in, attach_upload, attach_upload_in, plain_path,
-        preview_attachment,
+        attach_file_in, attach_image_bytes_in, attach_text, attach_upload, attach_upload_in,
+        plain_path, preview_attachment,
     };
     use crate::storage::Storage;
     use rin_core::AttachmentKind;
-    use rin_core::attachments::{ATTACHMENT_CAS_LIMIT, ATTACHMENT_PREVIEW_MAX_BYTES};
+    use rin_core::attachments::{
+        ATTACHMENT_CAS_LIMIT, ATTACHMENT_ID_LEN, ATTACHMENT_PREVIEW_MAX_BYTES,
+    };
     use std::fs;
     use std::io::Cursor;
     use std::path::Path;
@@ -251,6 +284,8 @@ mod tests {
         assert_eq!(first.kind, AttachmentKind::Image);
         assert_eq!(first.media_type.as_deref(), Some("image/png"));
         assert_eq!(first.name, "shot.png");
+        assert_eq!(first.id.len(), ATTACHMENT_ID_LEN);
+        assert_eq!(first.id, second.id);
         assert_eq!(first.path, second.path);
         assert!(Path::new(&first.path).starts_with(&cas));
         assert!(
@@ -284,6 +319,36 @@ mod tests {
                 .name,
             "upload"
         );
+    }
+
+    #[test]
+    fn stores_pasted_text_as_a_cas_attachment() {
+        let root = tempdir().expect("temp dir");
+        let storage = Storage::from_home(root.path().to_path_buf());
+        let attachment = attach_text(&storage, "notes with ;; inside").expect("attaches text");
+        assert_eq!(attachment.kind, AttachmentKind::File);
+        assert_eq!(attachment.media_type, None);
+        assert_eq!(attachment.id.len(), ATTACHMENT_ID_LEN);
+        assert!(
+            attachment.name.starts_with("clipboard-"),
+            "{}",
+            attachment.name
+        );
+        assert!(
+            Path::new(&attachment.name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md")),
+            "{}",
+            attachment.name
+        );
+        let cas = storage.cas_dir().expect("cas dir");
+        assert!(Path::new(&attachment.path).starts_with(cas));
+        assert_eq!(
+            fs::read(&attachment.path).expect("reads cas"),
+            b"notes with ;; inside"
+        );
+        let again = attach_text(&storage, "notes with ;; inside").expect("attaches again");
+        assert_eq!(attachment, again);
     }
 
     #[test]

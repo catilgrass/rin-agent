@@ -77,6 +77,10 @@ pub(super) fn build_queue_content(text: &str) -> Result<InputContent, InlineToke
         };
         content = content.with_token(token.range, InlineToken::new(id, token.text))?;
     }
+    for reference in rin_core::attachment_refs(text) {
+        let label = &text[reference.range.clone()];
+        content = content.with_token(reference.range, InlineToken::new(reference.id, label))?;
+    }
     Ok(content)
 }
 
@@ -169,12 +173,19 @@ fn common_suffix_bytes(old: &str, new: &str) -> usize {
 
 pub(super) fn token_chip(context: &InlineTokenContext, cx: &App, s: Scale) -> AnyElement {
     let mono = theme::mono(cx);
-    let keep = context.token().id().as_ref() == "keep";
+    let id = context.token().id().as_ref();
+    let keep = id == "keep";
+    let attachment = !keep && id != "breakpoint";
     let selected = context.is_selected();
     let (fg, bg): (Hsla, Hsla) = if keep {
         (
             rgb(theme::amber()).into(),
             tone(theme::amber(), if selected { 0.22 } else { 0.1 }),
+        )
+    } else if attachment {
+        (
+            rgb(theme::green()).into(),
+            tone(theme::green(), if selected { 0.22 } else { 0.1 }),
         )
     } else {
         (
@@ -324,6 +335,26 @@ impl RinView {
                 cx.notify();
             }
         }
+    }
+
+    /// Inserts an `@id ` inline for each newly attached attachment at the caret.
+    ///
+    /// The editor's change event carries the new queue text to the backend, so
+    /// the text and the attachment tokens stay in sync.
+    pub(super) fn insert_attachment_refs(
+        &self,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        self.input.update(cx, |state, cx| {
+            for id in ids {
+                state.insert(format!("@{id} "), window, cx);
+            }
+        });
     }
 
     /// Remembers the input cursor and reveals the caret after it moves.

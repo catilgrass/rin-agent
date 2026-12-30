@@ -5,7 +5,7 @@ use super::context::{
     pinned_element_index, preparing_label, preview_fills_area, share_scroll, smooth_scroll_step,
 };
 use super::elements::ansi_highlight_lines;
-use super::input::{clipboard_paths, map_cursor_position, slash_candidates};
+use super::input::{build_queue_content, clipboard_paths, map_cursor_position, slash_candidates};
 use super::overlays::{build_index_tree, format_index_bytes};
 use super::sessions::{SheetSearch, filter_session_nodes};
 use super::sync::skills_from_summaries;
@@ -495,6 +495,30 @@ fn reads_clipboard_path_text() {
     assert_eq!(clipboard_paths("not a path"), None);
     assert_eq!(clipboard_paths("relative/file.txt"), None);
     assert_eq!(clipboard_paths(&root.path().display().to_string()), None);
+}
+
+#[test]
+fn marks_attachment_references_as_inline_tokens() {
+    let content = build_queue_content("see @a1b2c3d and @a1b2c3d ;; next").expect("tokens build");
+    let tokens: Vec<_> = content
+        .tokens()
+        .iter()
+        .map(|span| {
+            (
+                span.range(),
+                span.token().id().to_string(),
+                span.token().label().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        vec![
+            (4..12, "a1b2c3d".to_string(), "@a1b2c3d".to_string()),
+            (17..25, "a1b2c3d".to_string(), "@a1b2c3d".to_string()),
+            (26..28, "breakpoint".to_string(), ";;".to_string()),
+        ]
+    );
 }
 
 #[test]

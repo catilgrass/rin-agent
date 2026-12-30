@@ -987,6 +987,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: vec![Attachment {
+                id: String::new(),
                 kind: AttachmentKind::Image,
                 name: "shot.png".to_string(),
                 path: image.display().to_string(),
@@ -1008,6 +1009,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: vec![Attachment {
+                id: String::new(),
                 kind: AttachmentKind::Image,
                 name: "gone.png".to_string(),
                 path: dir.path().join("gone.png").display().to_string(),
