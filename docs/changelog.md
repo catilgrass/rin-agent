@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - Insert an `@id` attachment inline at the caret when a file, image or text is attached
 - Add the `AttachText` command that stores pasted text as a text attachment in the CAS
+- Paste clipboard text as a text attachment with Ctrl+Shift+V in the input box
 
 ### Changed
 
