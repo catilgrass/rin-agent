@@ -9,6 +9,10 @@ All notable changes to this project will be documented in this file.
 - Insert an `@id` attachment inline at the caret when a file, image or text is attached
 - Add the `AttachText` command that stores pasted text as a text attachment in the CAS
 
+### Changed
+
+- Send only the pending attachments a message references as `@id` inlines, bumping the protocol to version 26
+
 ### Fixed
 
 - Stop the input box from snapping back to its top when scrolling a long draft
