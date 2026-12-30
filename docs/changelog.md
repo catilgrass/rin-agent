@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Insert an `@id` attachment inline at the caret when a file, image or text is attached
+- Add the `AttachText` command that stores pasted text as a text attachment in the CAS
 
 ### Fixed
 
