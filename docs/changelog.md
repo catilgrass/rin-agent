@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Send only the pending attachments a message references as `@id` inlines, bumping the protocol to version 26
+- Make the play button continue from the session context instead of sending the input box text, bumping the protocol to version 27
 
 ### Fixed
 
