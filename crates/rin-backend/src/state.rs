@@ -524,6 +524,7 @@ impl AppState {
             | CommandBody::RefreshCustomProvider { .. }
             | CommandBody::SaveBuiltinProvider { .. }
             | CommandBody::Send
+            | CommandBody::Continue
             | CommandBody::Stop
             | CommandBody::Retry
             | CommandBody::AddRetries

@@ -349,6 +349,7 @@ fn dispatch_command(
     if matches!(
         &body,
         CommandBody::Send
+            | CommandBody::Continue
             | CommandBody::Stop
             | CommandBody::Retry
             | CommandBody::AddRetries

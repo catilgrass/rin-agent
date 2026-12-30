@@ -116,7 +116,8 @@ pub fn handle_command(
     connections: &SharedConnections,
 ) -> Option<RuntimeOutcome> {
     match body {
-        CommandBody::Send => Some(prepare_send(state, false, false)),
+        CommandBody::Send => Some(prepare_send(state, SendMode::Queue)),
+        CommandBody::Continue => Some(prepare_send(state, SendMode::Continue)),
         CommandBody::Retry => Some(prepare_retry(state)),
         CommandBody::AddRetries => Some(add_retries(state)),
         CommandBody::Stop => Some(stop(state)),
@@ -335,7 +336,18 @@ fn take_referenced_attachments(state: &mut AppState, text: &str) -> Vec<Attachme
     attachments
 }
 
-fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> RuntimeOutcome {
+/// What one send request acts on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendMode {
+    /// Send the queue lead, or continue when the queue has no lead.
+    Queue,
+    /// Continue from the existing context without touching the queue.
+    Continue,
+    /// Retry the failed request from the existing context.
+    Retry,
+}
+
+fn prepare_send(state: &SharedState, mode: SendMode) -> RuntimeOutcome {
     let mut state = lock(state);
     let path = match current_path(&state) {
         Ok(path) => path,
@@ -348,7 +360,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
         return RuntimeOutcome::err("Waiting for a question answer");
     }
     state.runtime.error = None;
-    if !keep_retry {
+    if mode != SendMode::Retry {
         state.runtime.retry = None;
     }
     state.runtime.preparing = None;
@@ -357,8 +369,11 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
     state.runtime.assistant_index = None;
     state.runtime.terminal_index = None;
     let mut events = Vec::new();
-    if context_only {
+    if mode == SendMode::Retry {
         return prepare_context_send(&mut state, path, events);
+    }
+    if mode == SendMode::Continue {
+        return continue_from_context(&mut state, path, events);
     }
     let input = state.session.input.clone();
     let Some((segment, rest)) = take_lead(&input) else {
@@ -423,23 +438,7 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
                 follow_up: Some(follow),
             };
         }
-        if conversation_len(&state.session) > 0 {
-            let index = state.session.elements.len();
-            let mut element = Element::new(
-                ElementKind::Hint,
-                None,
-                hint_body(CONTINUE_HINT_TITLE, CONTINUE_HINT_BODY),
-            );
-            stamp_element(&state.session, &mut element);
-            state.session.elements.push(element.clone());
-            state.usage.insert(index, &element);
-            let _ = save_session(&state.session, &path);
-            events.push(EventBody::Session {
-                path: Some(path.clone()),
-                change: SessionChange::InsertElement { index, element },
-            });
-        }
-        return prepare_context_send(&mut state, path, events);
+        return continue_from_context(&mut state, path, events);
     };
     let text = segment.text.trim().to_string();
     if text == "/quit" {
@@ -672,6 +671,31 @@ fn prepare_send(state: &SharedState, context_only: bool, keep_retry: bool) -> Ru
     }
 }
 
+/// Adds the continue hint when the context has content, then requests from context.
+fn continue_from_context(
+    state: &mut AppState,
+    path: PathBuf,
+    mut events: Vec<EventBody>,
+) -> RuntimeOutcome {
+    if conversation_len(&state.session) > 0 {
+        let index = state.session.elements.len();
+        let mut element = Element::new(
+            ElementKind::Hint,
+            None,
+            hint_body(CONTINUE_HINT_TITLE, CONTINUE_HINT_BODY),
+        );
+        stamp_element(&state.session, &mut element);
+        state.session.elements.push(element.clone());
+        state.usage.insert(index, &element);
+        let _ = save_session(&state.session, &path);
+        events.push(EventBody::Session {
+            path: Some(path.clone()),
+            change: SessionChange::InsertElement { index, element },
+        });
+    }
+    prepare_context_send(state, path, events)
+}
+
 fn prepare_context_send(
     state: &mut AppState,
     path: PathBuf,
@@ -714,7 +738,7 @@ fn split_slash_command(text: &str) -> Option<(String, &str)> {
 }
 
 fn prepare_retry(state: &SharedState) -> RuntimeOutcome {
-    prepare_send(state, true, true)
+    prepare_send(state, SendMode::Retry)
 }
 
 fn add_retries(state: &SharedState) -> RuntimeOutcome {
@@ -1102,7 +1126,7 @@ fn start_auto_send(state: &SharedState, connections: &SharedConnections, path: &
     if !is_current {
         return;
     }
-    let outcome = prepare_send(state, false, false);
+    let outcome = prepare_send(state, SendMode::Queue);
     complete_outcome(state, connections, outcome);
 }
 
@@ -2221,8 +2245,8 @@ mod tests {
     use super::{
         COMPACTED_NOTICE_BODY, COMPACTED_NOTICE_TITLE, CONTINUE_HINT_BODY, CONTINUE_HINT_TITLE,
         EARLIER_TERMINAL_OUTPUT_REMOVED, FollowUp, PAUSED_HINT_BODY, PAUSED_HINT_TITLE,
-        RECENT_TERMINAL_OUTPUT_CHARS, compacted_session, prepare_send, reload_compacted_opening,
-        stop,
+        RECENT_TERMINAL_OUTPUT_CHARS, SendMode, compacted_session, prepare_send,
+        reload_compacted_opening, stop,
     };
     use crate::agent::StreamControl;
     use crate::state::AppState;
@@ -2343,7 +2367,7 @@ mod tests {
         session.push(ElementKind::User, Some(1), "first task");
         session.push(ElementKind::Assistant, Some(1), "first answer");
         let state = Arc::new(Mutex::new(paused_app(&path, session)));
-        let outcome = prepare_send(&state, false, false);
+        let outcome = prepare_send(&state, SendMode::Queue);
         let guard = state.lock().expect("state");
         assert!(guard.runtime.live);
         assert!(guard.runtime.control.is_some());
@@ -2360,6 +2384,49 @@ mod tests {
             panic!("expected stream follow-up");
         };
         assert_ne!(request.messages.len(), 0);
+        let context = request.messages.last().expect("context");
+        assert_eq!(context.role, ChatRole::System);
+        assert!(context.text.contains(CONTINUE_HINT_BODY));
+    }
+
+    #[test]
+    fn continue_leaves_the_queue_alone_and_requests_from_context() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("continue.md");
+        let mut session = Session {
+            input: "queued follow-up".to_string(),
+            ..Session::default()
+        };
+        session.push(ElementKind::User, Some(1), "first task");
+        session.push(ElementKind::Assistant, Some(1), "first answer");
+        let state = Arc::new(Mutex::new(paused_app(&path, session)));
+        let outcome = prepare_send(&state, SendMode::Continue);
+        assert!(outcome.result.is_ok());
+        let Some(FollowUp::Stream { request, queue, .. }) = outcome.follow_up else {
+            panic!("expected stream follow-up");
+        };
+        assert_eq!(queue, "queued follow-up");
+        let guard = state.lock().expect("state");
+        assert!(guard.runtime.live);
+        assert_eq!(guard.session.input, "queued follow-up");
+        let hint = guard.session.elements.last().expect("continue hint");
+        assert_eq!(hint.kind, ElementKind::Hint);
+        assert_eq!(
+            split_hint_body(&hint.body),
+            (CONTINUE_HINT_TITLE, CONTINUE_HINT_BODY)
+        );
+        assert_eq!(
+            guard
+                .session
+                .elements
+                .iter()
+                .filter(|element| element.kind == ElementKind::User)
+                .count(),
+            1
+        );
+        drop(guard);
         let context = request.messages.last().expect("context");
         assert_eq!(context.role, ChatRole::System);
         assert!(context.text.contains(CONTINUE_HINT_BODY));
@@ -2394,7 +2461,7 @@ mod tests {
             ],
             ..paused_app(&path, session)
         }));
-        let outcome = prepare_send(&state, false, false);
+        let outcome = prepare_send(&state, SendMode::Queue);
         let events = outcome.result.expect("sends");
         let guard = state.lock().expect("state");
         let user = guard
@@ -2424,7 +2491,7 @@ mod tests {
         session.push(ElementKind::User, Some(1), "first task");
         let state = Arc::new(Mutex::new(paused_app(&path, session)));
         stop(&state);
-        let outcome = prepare_send(&state, false, false);
+        let outcome = prepare_send(&state, SendMode::Queue);
         let Some(FollowUp::Stream { request, .. }) = outcome.follow_up else {
             panic!("expected stream follow-up");
         };
@@ -2448,7 +2515,7 @@ mod tests {
         let mut session = Session::default();
         session.push(ElementKind::User, Some(1), "first task");
         let state = Arc::new(Mutex::new(paused_app(&path, session)));
-        let outcome = prepare_send(&state, true, true);
+        let outcome = prepare_send(&state, SendMode::Retry);
         let guard = state.lock().expect("state");
         assert!(!guard.session.elements.iter().any(|element| {
             element.kind == ElementKind::Hint && element.body.contains(CONTINUE_HINT_BODY)
@@ -2476,7 +2543,7 @@ mod tests {
         };
         state.session.input = "/quit;;next".to_string();
         let state = Arc::new(Mutex::new(state));
-        let outcome = prepare_send(&state, false, false);
+        let outcome = prepare_send(&state, SendMode::Queue);
         let events = outcome.result.expect("quit succeeds");
         assert!(events.iter().any(|event| matches!(event, EventBody::Quit)));
         assert!(events.iter().any(|event| matches!(
@@ -2501,7 +2568,7 @@ mod tests {
         };
         state.session.input = "/install-rin;;next".to_string();
         let state = Arc::new(Mutex::new(state));
-        let outcome = prepare_send(&state, false, false);
+        let outcome = prepare_send(&state, SendMode::Queue);
         let events = outcome.result.expect("install command succeeds");
         assert!(!events.iter().any(|event| matches!(event, EventBody::Quit)));
         assert!(events.iter().any(|event| matches!(

@@ -3,33 +3,55 @@
 use super::*;
 
 impl RinView {
+    /// Runs the request button's play and pause action.
+    ///
+    /// Playing is the continue request: it asks the model to continue from the
+    /// session context and leaves the input box text and attachments for Enter.
     pub(super) fn toggle_play(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
-        if self.install_prompt.is_some() {
+        if !self.prepare_request(window, cx) {
             return;
         }
-        if self.compact_stream.is_some() {
-            self.send_command(CommandBody::Stop, cx);
+        if self.conversation_len() > 0 {
+            self.send_command(CommandBody::Continue, cx);
+        }
+    }
+
+    /// Sends the input box content from the Enter key.
+    ///
+    /// A queue lead goes as a new user message; with an empty queue this falls
+    /// back to the context request.
+    pub(super) fn submit_input(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if !self.prepare_request(window, cx) {
             return;
         }
-        if self.live.is_some() {
-            self.stop_stream(cx);
-            return;
-        }
-        if self.is_retrying() {
-            self.stop_stream(cx);
-            return;
-        }
-        if self.pending_question.is_some() {
-            self.submit_pending_answer(window, cx);
-            return;
-        }
-        self.commit_edit(cx);
-        self.clear_error(cx);
         let queue = self.input.read(cx).value().trim().to_string();
         if !self.pending_attachments.is_empty() || !queue.is_empty() || self.conversation_len() > 0
         {
             self.send_command(CommandBody::Send, cx);
         }
+    }
+
+    /// Applies the preconditions both request actions share; returns whether a
+    /// request should be sent or the action already ran.
+    fn prepare_request(&mut self, window: &Window, cx: &mut Context<'_, Self>) -> bool {
+        if self.install_prompt.is_some() {
+            return false;
+        }
+        if self.compact_stream.is_some() {
+            self.send_command(CommandBody::Stop, cx);
+            return false;
+        }
+        if self.live.is_some() || self.is_retrying() {
+            self.stop_stream(cx);
+            return false;
+        }
+        if self.pending_question.is_some() {
+            self.submit_pending_answer(window, cx);
+            return false;
+        }
+        self.commit_edit(cx);
+        self.clear_error(cx);
+        true
     }
 
     pub(super) fn answer_text(&self, cx: &App) -> Option<String> {

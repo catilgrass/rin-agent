@@ -331,7 +331,7 @@ impl RinView {
             }
             InputEvent::PressEnter { secondary, shift } => {
                 if !secondary && !shift {
-                    self.toggle_play(window, cx);
+                    self.submit_input(window, cx);
                 } else {
                     cx.notify();
                 }

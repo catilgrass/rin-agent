@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 27;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -289,6 +289,8 @@ pub enum CommandBody {
     },
     /// Play the queue, or request from the session context when the queue is empty.
     Send,
+    /// Request a continuation from the session context, leaving the queue alone.
+    Continue,
     /// Pause any active or waiting task and leave a pause hint in the context.
     Stop,
     /// Retry the failed request immediately.
@@ -999,6 +1001,10 @@ mod tests {
             body: CommandBody::AttachText {
                 text: "notes with ;; inside".to_string(),
             },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 13,
+            body: CommandBody::Continue,
         }));
     }
 
