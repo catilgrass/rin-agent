@@ -60,6 +60,7 @@ impl RinView {
         let end_controls = windows.then(|| Self::render_windows_controls(s, window, cx));
         let drag = Self::render_title_drag(s, drag_enabled, cx);
         let title = self.render_title_button(s, title, drag_enabled, cx);
+        let pin = self.title_pin_button(cx);
         div()
             .flex()
             .flex_row()
@@ -82,6 +83,7 @@ impl RinView {
                     .h_full()
                     .min_w_0()
                     .child(title)
+                    .child(pin)
                     .child(drag),
             )
             .child(
@@ -104,7 +106,7 @@ impl RinView {
     pub(super) fn render_title_layer(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
         let gradient_height = s.px(TITLE_GRADIENT_HEIGHT);
-        let hidden = self.title_bar.hidden && !self.title_bar.hovered;
+        let hidden = self.title_bar.collapsed();
         let target = if hidden {
             px(0.) - gradient_height
         } else {
@@ -217,6 +219,32 @@ impl RinView {
                     .text_color(rgb(theme::fg_strong()))
                     .child(title),
             )
+    }
+
+    pub(super) fn title_pin_button(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let s = Scale(self.zoom);
+        let (icon, tip) = if self.title_bar.pinned {
+            (icons::push_pin_fill(), "Unpin the title bar")
+        } else {
+            (icons::push_pin(), "Pin the title bar")
+        };
+        let button = Self::icon_button(s, "top-pin", icon, tone(theme::fg(), 0.55))
+            .when(self.title_bar.pinned, |button| {
+                button.bg(tone(theme::fg(), 0.14))
+            })
+            .on_click(cx.listener(Self::on_title_pin_click));
+        with_tooltip(button, tip).into_any_element()
+    }
+
+    pub(super) fn on_title_pin_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.title_bar.pinned = !self.title_bar.pinned;
+        self.persist_ui_state();
+        cx.notify();
     }
 
     pub(super) fn render_title_drag(

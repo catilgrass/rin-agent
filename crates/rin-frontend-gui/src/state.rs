@@ -213,6 +213,7 @@ mod tests {
             window_minimized: false,
             zoom: 1.25,
             text_width_percent: 72.,
+            title_bar_pinned: true,
             theme: ThemePreference::Light,
             ..UiState::default()
         };

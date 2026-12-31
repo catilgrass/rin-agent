@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Add a pin button beside the title that keeps the title bar visible instead of auto-hiding on scroll
+
 ## [0.4.1] - 2026-12-30
 
 ### Added

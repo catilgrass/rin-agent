@@ -60,6 +60,7 @@ icon_set!("regular";
     plugs_connected => "plugs-connected",
     plus => "plus",
     power => "power",
+    push_pin => "push-pin",
     question => "question",
     sparkle => "sparkle",
     square => "square",
@@ -79,6 +80,7 @@ icon_set!("fill";
     lock_simple_fill => "lock-simple-fill",
     pause_fill => "pause-fill",
     play_fill => "play-fill",
+    push_pin_fill => "push-pin-fill",
     stop_fill => "stop-fill",
 );
 

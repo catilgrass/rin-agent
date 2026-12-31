@@ -566,7 +566,7 @@ impl RinView {
             self.render_resize_handle("width-handle-left", ResizeSide::Left, inset, cx);
         let right_handle =
             self.render_resize_handle("width-handle-right", ResizeSide::Right, inset, cx);
-        let hidden = self.title_bar.hidden && !self.title_bar.hovered;
+        let hidden = self.title_bar.collapsed();
         let title_margin = if hidden {
             px(0.)
         } else {

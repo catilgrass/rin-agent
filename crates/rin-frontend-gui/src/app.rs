@@ -263,12 +263,20 @@ impl Default for SmoothScroll {
     }
 }
 
-/// Auto-hide state of the title layer.
+/// Auto-hide and pin state of the title layer.
 #[derive(Default)]
 struct TitleBarState {
     hidden: bool,
     hovered: bool,
+    pinned: bool,
     last_offset: Option<Pixels>,
+}
+
+impl TitleBarState {
+    /// Whether the title layer is slid out of view.
+    const fn collapsed(&self) -> bool {
+        !self.pinned && self.hidden && !self.hovered
+    }
 }
 
 /// Which popover or drawer is open, if any.
@@ -1129,7 +1137,10 @@ impl RinView {
             backend_runtime: RuntimeView::default(),
             follow_share: Some(1.0),
             smooth_scroll: SmoothScroll::default(),
-            title_bar: TitleBarState::default(),
+            title_bar: TitleBarState {
+                pinned: ui_state.title_bar_pinned,
+                ..TitleBarState::default()
+            },
             live: None,
             compact_stream: None,
             pending_confirm: None,

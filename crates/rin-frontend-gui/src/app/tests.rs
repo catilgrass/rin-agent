@@ -15,7 +15,7 @@ use super::sync::skills_from_summaries;
 use super::window::{drag_text_width, initial_window_state, near_handle, zoom_after};
 use super::{
     FoldState, PREVIEW_CHARS, PREVIEW_LINES, ResizeDrag, ResizeSide, SessionsSection,
-    WindowMetrics, ZOOM_MAX, ZOOM_MIN, format_elapsed,
+    TitleBarState, WindowMetrics, ZOOM_MAX, ZOOM_MIN, format_elapsed,
 };
 use crate::theme;
 use gpui::{px, rgb};
@@ -135,6 +135,20 @@ fn tiling_wm_ignores_saved_window_placement() {
     assert_eq!(normal.display, Some("display".to_string()));
     assert!(normal.maximized);
     assert!(normal.minimized);
+}
+
+#[test]
+fn pinned_title_bar_stays_visible_while_scrolled_down() {
+    let mut title_bar = TitleBarState {
+        hidden: true,
+        ..TitleBarState::default()
+    };
+    assert!(title_bar.collapsed());
+    title_bar.pinned = true;
+    assert!(!title_bar.collapsed());
+    title_bar.pinned = false;
+    title_bar.hovered = true;
+    assert!(!title_bar.collapsed());
 }
 
 #[cfg(debug_assertions)]

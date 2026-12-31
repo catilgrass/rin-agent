@@ -84,7 +84,7 @@ impl ThemePreference {
     }
 }
 
-/// Last window size, position, display, maximized/minimized state, interface scale, text column width and theme persisted on the local device.
+/// Last window size, position, display, maximized/minimized state, interface scale, text column width, theme and title bar pin persisted on the local device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -106,6 +106,8 @@ pub struct UiState {
     pub zoom: f32,
     /// Text column width as a percentage of the window width.
     pub text_width_percent: f32,
+    /// Whether the title bar stays visible instead of auto-hiding on scroll.
+    pub title_bar_pinned: bool,
     /// Theme preference, following the system by default.
     pub theme: ThemePreference,
     /// Accent color choice.
@@ -155,6 +157,7 @@ impl Default for UiState {
             window_minimized: false,
             zoom: ZOOM_DEFAULT,
             text_width_percent: TEXT_WIDTH_DEFAULT,
+            title_bar_pinned: false,
             theme: ThemePreference::System,
             theme_color: ThemeColor::Cyan,
             background_image: None,
@@ -184,6 +187,7 @@ impl UiState {
             zoom: finite_positive(self.zoom, ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
             text_width_percent: finite_positive(self.text_width_percent, TEXT_WIDTH_DEFAULT)
                 .clamp(TEXT_WIDTH_MIN, TEXT_WIDTH_MAX),
+            title_bar_pinned: self.title_bar_pinned,
             theme: self.theme,
             theme_color: self.theme_color,
             background_image: self

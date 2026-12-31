@@ -285,6 +285,7 @@ impl RinView {
             window_minimized: self.window.minimized,
             zoom: self.zoom,
             text_width_percent: self.text_width_percent,
+            title_bar_pinned: self.title_bar.pinned,
             theme: self.appearance.theme,
             theme_color: self.appearance.theme_color,
             background_image: self.appearance.background_image.clone(),
