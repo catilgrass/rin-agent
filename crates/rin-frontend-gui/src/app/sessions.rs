@@ -130,6 +130,13 @@ pub(super) fn filter_session_nodes(
         .collect()
 }
 
+fn session_tree_contains(nodes: &[SessionNode], path: &Path) -> bool {
+    nodes.iter().any(|node| match node {
+        SessionNode::Session(file) => file.path == path,
+        SessionNode::Folder(folder) => session_tree_contains(&folder.children, path),
+    })
+}
+
 impl RinView {
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<'_, Self>) {
         self.send_command(CommandBody::RefreshTree, cx);
@@ -459,6 +466,27 @@ impl RinView {
         let Some(name) = name else {
             return;
         };
+        // Rename renders inline in the target row, so clear a filter that hides
+        // the row, open the Session section and every ancestor folder above it.
+        self.collapsed_sections.remove(&SessionsSection::Session);
+        let raw = self.sessions_search.read(cx).value().to_string();
+        let search = SheetSearch::parse(&raw);
+        if !search.allows(SessionsSection::Session)
+            || !session_tree_contains(&filter_session_nodes(&self.session_tree, &search), &path)
+        {
+            self.sessions_search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if let Some(root) = self.sessions_root.as_deref() {
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir == root || !dir.starts_with(root) {
+                    break;
+                }
+                self.expanded_folders.insert(dir.to_path_buf());
+                ancestor = dir.parent();
+            }
+        }
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 2)
@@ -772,13 +800,13 @@ impl RinView {
         session_tree: &[SessionNode],
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let session_form = self.sheet_form.as_ref().is_some_and(|form| {
-            matches!(
-                form.kind,
-                SheetFormKind::NewSession | SheetFormKind::RenameSession
-            )
-        });
-        let visible = session_form
+        // Rename renders inline in the target row, so only a new-session form
+        // belongs at the top of the section.
+        let new_session_form = self
+            .sheet_form
+            .as_ref()
+            .is_some_and(|form| form.kind == SheetFormKind::NewSession);
+        let visible = new_session_form
             || (search.allows(SessionsSection::Session) && (!active || !session_tree.is_empty()));
         if !visible {
             return None;
@@ -800,7 +828,7 @@ impl RinView {
         ));
         if !collapsed {
             let mut inner = div().flex().flex_col().pl(s.px(12.));
-            if session_form {
+            if new_session_form {
                 inner = inner.child(self.render_sheet_form(s, cx));
             }
             inner = inner.child(self.render_session_tree(s, session_tree, active, cx));
