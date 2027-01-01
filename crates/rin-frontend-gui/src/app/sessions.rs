@@ -159,7 +159,7 @@ impl RinView {
         self.commit_edit(cx);
         self.current_session = Some(path.clone());
         self.shared.set_session(self.window_id, Some(path.clone()), true);
-        self.shared.notify(cx);
+        self.shared.notify_except(self.window_id, cx);
         self.persist_ui_state();
         self.editing = None;
         self.folds.clear();
@@ -253,7 +253,7 @@ impl RinView {
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         });
         opened.detach_and_log_err(cx);
-        self.shared.notify(cx);
+        self.shared.notify_except(self.window_id, cx);
     }
 
     pub(super) fn on_toggle_section(

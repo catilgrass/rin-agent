@@ -80,7 +80,7 @@ impl RinView {
                     self.current_session.clone_from(&path);
                     self.shared
                         .set_session(self.window_id, path.clone(), true);
-                    self.shared.notify(cx);
+                    self.shared.notify_except(self.window_id, cx);
                     self.apply_session_change(change, window, cx);
                 }
             }

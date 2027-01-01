@@ -107,6 +107,21 @@ impl WindowRegistry {
             .any(|entry| entry.session.as_deref() == Some(session))
     }
 
+    /// Reminds every other open window that occupancy changed.
+    pub fn notify_except(&self, window: WindowId, cx: &mut App) {
+        let views: Vec<WeakEntity<RinView>> = self
+            .inner
+            .borrow()
+            .windows
+            .iter()
+            .filter(|entry| entry.window != window)
+            .map(|entry| entry.view.clone())
+            .collect();
+        for view in views {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     /// Reminds every open window that occupancy changed.
     pub fn notify(&self, cx: &mut App) {
         let views: Vec<WeakEntity<RinView>> = self

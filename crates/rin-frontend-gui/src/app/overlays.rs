@@ -1182,11 +1182,7 @@ impl RinView {
         let name = slice.kind.name();
         let color = slice.kind.color();
         let value = if slice.tiny {
-            if slice.items == 1 {
-                "1 item".to_string()
-            } else {
-                format!("{} items", slice.items)
-            }
+            format!("{}L", slice.items)
         } else {
             format!("{}%", slice.percent)
         };
