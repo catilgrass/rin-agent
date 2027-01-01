@@ -304,6 +304,7 @@ impl RinView {
             theme_color: self.appearance.theme_color,
             background_image: self.appearance.background_image.clone(),
             background_opacity: self.appearance.background_opacity,
+            background_blur: self.appearance.background_blur,
             custom_light_bg: self.appearance.custom_light_bg,
             custom_dark_bg: self.appearance.custom_dark_bg,
             custom_primary: self.appearance.custom_primary,

@@ -11,13 +11,13 @@ const THEME_OPTIONS: [(ThemePreference, &str); 3] = [
 ];
 
 const COLOR_OPTIONS: [(ThemeColor, &str); 7] = [
-    (ThemeColor::Cyan, "Cyan"),
     (ThemeColor::Blue, "Blue"),
+    (ThemeColor::Green, "Green"),
     (ThemeColor::Yellow, "Yellow"),
     (ThemeColor::Red, "Red"),
     (ThemeColor::Purple, "Purple"),
-    (ThemeColor::BackgroundImage, "Image"),
     (ThemeColor::Custom, "Custom"),
+    (ThemeColor::BackgroundImage, "From image"),
 ];
 
 impl RinView {
@@ -54,6 +54,38 @@ impl RinView {
         if let SliderEvent::Change(value) = event {
             self.appearance.background_opacity = (value.end() / 100.).clamp(0., 1.);
             self.persist_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_blur_slider_event(
+        &mut self,
+        event: &SliderEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let SliderEvent::Change(value) = event {
+            let blur = (value.end() / 100.).clamp(0., 1.);
+            if (blur - self.appearance.background_blur).abs() < f32::EPSILON {
+                return;
+            }
+            self.appearance.background_blur = blur;
+            self.persist_ui_state();
+            if self.appearance.background_image.is_some() {
+                let target = blur;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if (view.appearance.background_blur - target).abs() < f32::EPSILON
+                            && let Some(path) = view.appearance.background_image.clone()
+                        {
+                            view.reload_background(path, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
             cx.notify();
         }
     }
@@ -208,6 +240,13 @@ impl RinView {
                         "Alpha",
                         &self.opacity_slider,
                         format!("{:.0}%", self.appearance.background_opacity * 100.),
+                    ))
+                    .child(Self::settings_slider_row(
+                        s,
+                        &mono,
+                        "Blur",
+                        &self.blur_slider,
+                        format!("{:.0}%", self.appearance.background_blur * 100.),
                     ))
                     .child(self.settings_custom_rows(s, cx)),
             );
@@ -364,7 +403,7 @@ impl RinView {
                     .when(active, |button| button.bg(tone(theme::accent(), 0.14)))
                     .cursor_pointer()
                     .hover(|style| style.bg(tone(theme::fg(), 0.08)))
-                    .child(div().size(s.px(9.)).rounded_full().bg(rgb(swatch)))
+                    .child(Self::color_swatch(s, color, swatch))
                     .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                         this.set_theme_color(color, cx);
                     }));
@@ -386,6 +425,23 @@ impl RinView {
                     .children(items),
             )
             .into_any_element()
+    }
+
+    fn color_swatch(s: Scale, color: ThemeColor, swatch: u32) -> AnyElement {
+        let dot = div().size(s.px(9.)).rounded_full().overflow_hidden();
+        if color == ThemeColor::Custom {
+            return dot
+                .flex()
+                .flex_row()
+                .child(div().flex_1().h_full().bg(rgb(0xe5_4b4b)))
+                .child(div().flex_1().h_full().bg(rgb(0xf0_9a3e)))
+                .child(div().flex_1().h_full().bg(rgb(0xe8_d44b)))
+                .child(div().flex_1().h_full().bg(rgb(0x55_c46a)))
+                .child(div().flex_1().h_full().bg(rgb(0x4b_9b_e5)))
+                .child(div().flex_1().h_full().bg(rgb(0x9a_63_d9)))
+                .into_any_element();
+        }
+        dot.bg(rgb(swatch)).into_any_element()
     }
 
     fn settings_background_row(&self, s: Scale, cx: &Context<'_, Self>) -> AnyElement {

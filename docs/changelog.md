@@ -19,6 +19,8 @@ All notable changes to this project will be documented in this file.
 - Open sessions in additional GUI windows of the same process and disable sessions already occupied by another window, keeping the process alive until every window closes
 - Show the number of context elements with an `L` suffix instead of a percentage for usage legend entries below two percent
 - Show the GUI install prompt only once per process across all windows
+- Add a background image blur slider below the Alpha slider, using fast Gaussian blur and lowering the blur sampling resolution as blur increases
+- Change the Cyan accent to Green, default the accent to the background image, order the color options as Blue, Green, Yellow, Red, Purple, Custom and From image, and show Custom with a rainbow swatch and From image with a gray swatch
 
 ### Fixed
 

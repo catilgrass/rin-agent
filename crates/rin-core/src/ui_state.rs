@@ -45,11 +45,11 @@ pub enum ThemePreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeColor {
-    /// Default cyan accent.
-    #[default]
-    Cyan,
     /// Blue accent.
     Blue,
+    /// Green accent.
+    #[serde(alias = "cyan")]
+    Green,
     /// Yellow accent.
     Yellow,
     /// Red accent.
@@ -57,6 +57,7 @@ pub enum ThemeColor {
     /// Purple accent.
     Purple,
     /// Accent sampled from the background image.
+    #[default]
     BackgroundImage,
     /// Custom background and primary colors.
     Custom,
@@ -116,6 +117,8 @@ pub struct UiState {
     pub background_image: Option<PathBuf>,
     /// Opacity of the background image, from 0 to 1.
     pub background_opacity: f32,
+    /// Blur of the background image, from 0 to 1.
+    pub background_blur: f32,
     /// Custom light theme background color as `0xRRGGBB`.
     pub custom_light_bg: u32,
     /// Custom dark theme background color as `0xRRGGBB`.
@@ -159,9 +162,10 @@ impl Default for UiState {
             text_width_percent: TEXT_WIDTH_DEFAULT,
             title_bar_pinned: false,
             theme: ThemePreference::System,
-            theme_color: ThemeColor::Cyan,
+            theme_color: ThemeColor::BackgroundImage,
             background_image: None,
             background_opacity: 0.2,
+            background_blur: 0.,
             custom_light_bg: 0xff_ffff,
             custom_dark_bg: 0x1a_1d22,
             custom_primary: 0x6e_a0ec,
@@ -198,6 +202,11 @@ impl UiState {
                 self.background_opacity.clamp(0., 1.)
             } else {
                 0.2
+            },
+            background_blur: if self.background_blur.is_finite() {
+                self.background_blur.clamp(0., 1.)
+            } else {
+                0.
             },
             custom_light_bg: self.custom_light_bg & 0xff_ffff,
             custom_dark_bg: self.custom_dark_bg & 0xff_ffff,
@@ -291,6 +300,7 @@ mod tests {
             theme_color: super::ThemeColor::Purple,
             background_image: Some(PathBuf::new()),
             background_opacity: 4.,
+            background_blur: 4.,
             custom_light_bg: 0x12_34_56_78,
             custom_dark_bg: 0xab_cd_ef_01,
             custom_primary: 0xff_00_00_11,
@@ -300,15 +310,18 @@ mod tests {
         assert_eq!(state.theme_color, super::ThemeColor::Purple);
         assert_eq!(state.background_image, None);
         assert_eq!(state.background_opacity, 1.);
+        assert_eq!(state.background_blur, 1.);
         assert_eq!(state.custom_light_bg, 0x34_56_78);
         assert_eq!(state.custom_dark_bg, 0xcd_ef_01);
         assert_eq!(state.custom_primary, 0x00_00_11);
         let state = UiState {
             background_opacity: f32::NAN,
+            background_blur: f32::NAN,
             ..UiState::default()
         }
         .normalized();
         assert_eq!(state.background_opacity, 0.2);
+        assert_eq!(state.background_blur, 0.);
     }
 
     #[test]

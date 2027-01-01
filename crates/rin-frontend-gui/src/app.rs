@@ -733,6 +733,7 @@ struct Appearance {
     theme_color: ThemeColor,
     background_image: Option<PathBuf>,
     background_opacity: f32,
+    background_blur: f32,
     custom_light_bg: u32,
     custom_dark_bg: u32,
     custom_primary: u32,
@@ -747,6 +748,7 @@ impl Appearance {
             theme_color: state.theme_color,
             background_image: state.background_image.clone(),
             background_opacity: state.background_opacity,
+            background_blur: state.background_blur,
             custom_light_bg: state.custom_light_bg,
             custom_dark_bg: state.custom_dark_bg,
             custom_primary: state.custom_primary,
@@ -857,6 +859,7 @@ pub struct RinView {
     background: background::BackgroundState,
     zoom_slider: Entity<SliderState>,
     opacity_slider: Entity<SliderState>,
+    blur_slider: Entity<SliderState>,
     color_light_input: Entity<TextareaState>,
     color_dark_input: Entity<TextareaState>,
     color_primary_input: Entity<TextareaState>,
@@ -1071,6 +1074,17 @@ impl RinView {
             cx.subscribe(&opacity_slider, |this, _state, event: &SliderEvent, cx| {
                 this.on_opacity_slider_event(event, cx);
             });
+        let blur_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(ui_state.background_blur * 100.)
+        });
+        let blur_subscription =
+            cx.subscribe(&blur_slider, |this, _state, event: &SliderEvent, cx| {
+                this.on_blur_slider_event(event, cx);
+            });
         let color_light_input = Self::new_color_input(window, cx, ui_state.custom_light_bg);
         let color_dark_input = Self::new_color_input(window, cx, ui_state.custom_dark_bg);
         let color_primary_input = Self::new_color_input(window, cx, ui_state.custom_primary);
@@ -1185,6 +1199,7 @@ impl RinView {
             background: background::BackgroundState::default(),
             zoom_slider,
             opacity_slider,
+            blur_slider,
             color_light_input,
             color_dark_input,
             color_primary_input,
@@ -1213,6 +1228,7 @@ impl RinView {
                 threshold_subscription,
                 zoom_subscription,
                 opacity_subscription,
+                blur_subscription,
                 light_subscription,
                 dark_subscription,
                 primary_subscription,

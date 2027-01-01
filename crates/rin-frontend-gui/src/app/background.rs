@@ -48,7 +48,30 @@ pub(super) struct BackgroundState {
 
 impl RinView {
     pub(super) fn start_background_load(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
-        self.stop_background_load();
+        let blur = self.appearance.background_blur;
+        self.start_background_load_with(path, blur, false, cx);
+    }
+
+    /// Reloads the current background with its new blur while keeping the old image visible.
+    pub(super) fn reload_background(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        let blur = self.appearance.background_blur;
+        self.start_background_load_with(path, blur, true, cx);
+    }
+
+    fn start_background_load_with(
+        &mut self,
+        path: PathBuf,
+        blur: f32,
+        keep_current: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(cancel) = self.background.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if !keep_current {
+            self.background.current = None;
+        }
+        self.background.generation = self.background.generation.wrapping_add(1);
         let generation = self.background.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         self.background.cancel = Some(Arc::clone(&cancel));
@@ -57,7 +80,7 @@ impl RinView {
         executor
             .clone()
             .spawn(async move {
-                if let Err(error) = load_stages(path, cancel, executor, sender).await {
+                if let Err(error) = load_stages(path, blur, cancel, executor, sender).await {
                     eprintln!("rin: cannot load background image: {error}");
                 }
             })
@@ -108,6 +131,7 @@ impl RinView {
 
 async fn load_stages(
     path: PathBuf,
+    blur: f32,
     cancel: Arc<AtomicBool>,
     executor: BackgroundExecutor,
     sender: async_channel::Sender<BackgroundStage>,
@@ -117,14 +141,19 @@ async fn load_stages(
         return Ok(());
     }
     let format = image::guess_format(&bytes).map_err(|error| error.to_string())?;
-    if format == ImageFormat::Jpeg && load_jpeg(&bytes, &cancel, &executor, &sender).await.is_ok() {
+    if format == ImageFormat::Jpeg
+        && load_jpeg(&bytes, blur, &cancel, &executor, &sender)
+            .await
+            .is_ok()
+    {
         return Ok(());
     }
-    load_static(bytes, cancel, executor, sender).await
+    load_static(bytes, blur, cancel, executor, sender).await
 }
 
 async fn load_jpeg(
     bytes: &[u8],
+    blur: f32,
     cancel: &Arc<AtomicBool>,
     executor: &BackgroundExecutor,
     sender: &async_channel::Sender<BackgroundStage>,
@@ -180,7 +209,7 @@ async fn load_jpeg(
             None
         };
         let stage = BackgroundStage {
-            image: build_render_image(image, edge),
+            image: build_render_image(image, edge, blur),
             accent,
             first,
         };
@@ -250,6 +279,7 @@ fn jpeg_frame(
 
 async fn load_static(
     bytes: Vec<u8>,
+    blur: f32,
     cancel: Arc<AtomicBool>,
     executor: BackgroundExecutor,
     sender: async_channel::Sender<BackgroundStage>,
@@ -277,7 +307,7 @@ async fn load_static(
         let first = index == 0;
         let last = index + 1 == count;
         let stage = BackgroundStage {
-            image: build_render_image(&image, edge),
+            image: build_render_image(&image, edge, blur),
             accent: if first { accent } else { None },
             first,
         };
@@ -291,18 +321,47 @@ async fn load_static(
     Ok(())
 }
 
-fn build_render_image(image: &DynamicImage, edge: u32) -> Arc<RenderImage> {
+fn build_render_image(image: &DynamicImage, edge: u32, blur: f32) -> Arc<RenderImage> {
+    let edge = blur_sample_edge(edge, blur);
     let (width, height) = fitted_dimensions(image.width(), image.height(), edge);
     let mut rgba = if width == image.width() && height == image.height() {
         image.to_rgba8()
     } else {
         image.thumbnail_exact(width, height).to_rgba8()
     };
+    let sigma = blur_sigma(width.max(height), blur);
+    if sigma > 0. {
+        rgba = image::imageops::fast_blur(&rgba, sigma);
+    }
     for pixel in rgba.pixels_mut() {
-        let [red, green, blue, alpha] = pixel.0;
-        pixel.0 = [blue, green, red, alpha];
+        let [r, g, b, a] = pixel.0;
+        pixel.0 = [b, g, r, a];
     }
     Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
+}
+
+fn blur_sample_edge(edge: u32, blur: f32) -> u32 {
+    if blur <= 0. {
+        return edge.max(1);
+    }
+    let factor = blur.mul_add(3., 1.);
+    // The sampled edge stays inside the blur phase range before conversion.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let reduced = (edge as f32 / factor).round() as u32;
+    let max_edge = edge.max(1);
+    reduced.clamp(max_edge.clamp(1, 16), max_edge)
+}
+
+fn blur_sigma(longest: u32, blur: f32) -> f32 {
+    if blur <= 0. {
+        return 0.;
+    }
+    let longest = f32::from(u16::try_from(longest).unwrap_or(u16::MAX));
+    longest * blur * 0.04
 }
 
 fn stage_targets(width: u32, height: u32) -> Vec<u32> {
@@ -342,7 +401,7 @@ mod tests {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
-    use super::{fitted_dimensions, jpeg_frame, stage_targets};
+    use super::{blur_sample_edge, blur_sigma, fitted_dimensions, jpeg_frame, stage_targets};
 
     #[test]
     fn stage_targets_grow_from_blurred_to_capped_final() {
@@ -350,6 +409,15 @@ mod tests {
         assert_eq!(stage_targets(4000, 3000), vec![64, 256, 1024, 3840]);
         assert_eq!(stage_targets(200, 100), vec![64, 200]);
         assert_eq!(stage_targets(64, 64), vec![64]);
+    }
+
+    #[test]
+    fn blur_lowers_sampling_resolution() {
+        assert_eq!(blur_sample_edge(1024, 0.), 1024);
+        assert_eq!(blur_sample_edge(1024, 1.), 256);
+        assert_eq!(blur_sample_edge(64, 1.), 16);
+        assert_eq!(blur_sigma(256, 0.), 0.);
+        assert!(blur_sigma(256, 1.) > 0.);
     }
 
     #[test]

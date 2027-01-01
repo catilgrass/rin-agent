@@ -169,8 +169,8 @@ fn preset_color(
     custom_primary: u32,
 ) -> Option<u32> {
     match color {
-        ThemeColor::Cyan => Some(if dark { 0x6e_a0ec } else { 0x3f_72c4 }),
         ThemeColor::Blue => Some(if dark { 0x5b_8ff0 } else { 0x2a_5fd0 }),
+        ThemeColor::Green => Some(if dark { 0x6a_cf8a } else { 0x2f_8f5a }),
         ThemeColor::Yellow => Some(if dark { 0xd6_b15e } else { 0xa8_7a1f }),
         ThemeColor::Red => Some(if dark { 0xd9_7c7c } else { 0xc6_4b4b }),
         ThemeColor::Purple => Some(if dark { 0xb0_86d6 } else { 0x7b_55b5 }),
@@ -189,6 +189,9 @@ pub fn option_color(
     background_accent: Option<BackgroundAccent>,
     custom_primary: u32,
 ) -> u32 {
+    if color == ThemeColor::BackgroundImage {
+        return if dark { 0x88_8c92 } else { 0x9a_9ea6 };
+    }
     let base = if dark {
         DARK_PALETTE.accent
     } else {
