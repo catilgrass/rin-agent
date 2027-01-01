@@ -367,7 +367,9 @@ impl RinView {
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                PostMessageW, SC_MOVE, WM_SYSCOMMAND,
+            };
 
             let Ok(handle) = HasWindowHandle::window_handle(window) else {
                 return;
