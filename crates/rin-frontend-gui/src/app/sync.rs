@@ -286,10 +286,7 @@ impl RinView {
         let Some(screen) = self.terminal.as_mut() else {
             return;
         };
-        if screen.index != index
-            || (screen.view.columns == columns && screen.view.rows == rows)
-            || screen.requested == Some((columns, rows))
-        {
+        if screen.index != index || screen.requested == Some((columns, rows)) {
             return;
         }
         screen.requested = Some((columns, rows));

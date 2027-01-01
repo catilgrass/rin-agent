@@ -14,7 +14,7 @@ use alacritty_terminal::event::{OnResize, VoidListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Config as TerminalConfig, Osc52, Term};
+use alacritty_terminal::term::{Config as TerminalConfig, Osc52, Term, TermMode};
 use alacritty_terminal::tty::{
     self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
 };
@@ -1413,12 +1413,17 @@ fn screen_ansi<T>(term: &Term<T>) -> String {
         .join("\n")
 }
 
-/// Snapshots the visible screen grid for live terminal rendering.
+/// Snapshots the screen rows shown in the live terminal view.
+///
+/// Normal output is cut after the cursor line so the view height follows the
+/// content. Full-screen programs on the alternate screen keep the whole grid,
+/// because trimming them to the cursor line would hide their frame and status.
 fn terminal_view(term: &Term<VoidListener>) -> TerminalView {
     let columns = term.columns().max(1);
     let rows = term.screen_lines().max(1);
     let content = term.renderable_content();
     let cursor = content.cursor;
+    let alternate = content.mode.contains(TermMode::ALT_SCREEN);
     let cursor_visible = cursor.shape != CursorShape::Hidden;
     let cursor_row = u16::try_from(cursor.point.line.0.max(0))
         .unwrap_or(0)
@@ -1426,8 +1431,14 @@ fn terminal_view(term: &Term<VoidListener>) -> TerminalView {
     let cursor_column = u16::try_from(cursor.point.column.0)
         .unwrap_or(0)
         .min(u16::try_from(columns - 1).unwrap_or(u16::MAX));
-    let mut lines = Vec::with_capacity(rows);
-    for row in 0..rows {
+    let visible_rows = if alternate {
+        rows
+    } else {
+        usize::from(cursor_row) + 1
+    }
+    .min(rows);
+    let mut lines = Vec::with_capacity(visible_rows);
+    for row in 0..visible_rows {
         let grid_row = &term.grid()[Line(i32::try_from(row).unwrap_or(i32::MAX))];
         let mut spans: Vec<AnsiSpan> = Vec::new();
         for column in 0..columns {
@@ -1476,7 +1487,7 @@ fn terminal_view(term: &Term<VoidListener>) -> TerminalView {
     }
     TerminalView {
         columns: u16::try_from(columns).unwrap_or(u16::MAX),
-        rows: u16::try_from(rows).unwrap_or(u16::MAX),
+        rows: u16::try_from(visible_rows).unwrap_or(u16::MAX),
         lines,
         cursor_column,
         cursor_row,
@@ -2099,8 +2110,8 @@ mod tests {
         let mut processor: Processor = Processor::default();
         processor.advance(&mut term, b"\x1b[31mhi\x1b[0m\nnext");
         let view = terminal_view(&term);
-        assert_eq!((view.columns, view.rows), (20, 4));
-        assert_eq!(view.lines.len(), 4);
+        assert_eq!((view.columns, view.rows), (20, 2));
+        assert_eq!(view.lines.len(), 2);
         assert!(view.cursor_visible);
         assert_eq!((view.cursor_column, view.cursor_row), (6, 1));
         assert!(view.lines[0].contains('\x1b'), "{view:?}");
@@ -2113,6 +2124,10 @@ mod tests {
             columns: 10,
             screen_lines: 3,
         });
+        let view = terminal_view(&term);
+        assert_eq!((view.columns, view.rows), (10, 2));
+        assert_eq!(view.lines.len(), 2);
+        processor.advance(&mut term, b"\x1b[?1049h");
         let view = terminal_view(&term);
         assert_eq!((view.columns, view.rows), (10, 3));
         assert_eq!(view.lines.len(), 3);
@@ -2153,8 +2168,8 @@ mod tests {
             emitter
                 .views
                 .iter()
-                .any(|view| view.columns == 80 && view.rows == 24),
-            "views never resized: {}",
+                .any(|view| view.columns == 80 && usize::from(view.rows) < 24),
+            "views never resized or not trimmed to the cursor line: {}",
             emitter.views.len()
         );
     }

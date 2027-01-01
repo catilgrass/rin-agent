@@ -606,9 +606,9 @@ pub struct RuntimeView {
 pub struct TerminalView {
     /// Screen width in columns.
     pub columns: u16,
-    /// Screen height in rows.
+    /// Number of rows carried by this snapshot.
     pub rows: u16,
-    /// ANSI-styled text of every visible screen row, top to bottom.
+    /// ANSI-styled rows of this snapshot, top to bottom.
     pub lines: Vec<String>,
     /// Cursor column, zero based.
     pub cursor_column: u16,

@@ -7,8 +7,8 @@ use super::*;
 const TERMINAL_CELL_WIDTH: f32 = 6.9;
 /// Rendered terminal line height in unscaled pixels.
 const TERMINAL_LINE_HEIGHT: f32 = 16.0;
-/// Rendered terminal view height in unscaled pixels.
-const TERMINAL_VIEW_HEIGHT: f32 = 272.0;
+/// Rows kept in the terminal buffer; the view only shows through the cursor line.
+const TERMINAL_BUFFER_ROWS: u16 = 40;
 /// Horizontal padding of the terminal view in unscaled pixels.
 const TERMINAL_PAD_X: f32 = 8.0;
 /// Vertical padding of the terminal view in unscaled pixels.
@@ -82,14 +82,13 @@ pub(super) fn span_highlight(span: &AnsiSpan, base: Hsla) -> Option<HighlightSty
     })
 }
 
-/// Converts a measured terminal viewport into grid columns and rows.
-fn terminal_grid_size(width: f32, height: f32, cell_width: f32, line_height: f32) -> (u16, u16) {
+/// Converts a measured terminal view width into grid columns.
+fn terminal_columns(width: f32, cell_width: f32) -> u16 {
     let columns = (width / cell_width).floor().clamp(1., 400.);
-    let rows = (height / line_height).floor().clamp(1., 200.);
-    // The values are clamped to the supported grid range before conversion.
+    // The value is clamped to the supported grid range before conversion.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let size = (columns as u16, rows as u16);
-    size
+    let columns = columns as u16;
+    columns
 }
 
 impl RinView {
@@ -486,9 +485,7 @@ impl RinView {
     ) -> AnyElement {
         let line_height = s.px(TERMINAL_LINE_HEIGHT);
         let cell_width = TERMINAL_CELL_WIDTH * self.zoom;
-        let line_height_px = TERMINAL_LINE_HEIGHT * self.zoom;
         let pad_x = TERMINAL_PAD_X * self.zoom;
-        let pad_y = TERMINAL_PAD_Y * self.zoom;
         let base: Hsla = rgb(theme::code_block_fg()).into();
         let rows = view
             .lines
@@ -524,7 +521,6 @@ impl RinView {
             .id(("terminal", index))
             .mt(s.px(6.))
             .w_full()
-            .h(s.px(TERMINAL_VIEW_HEIGHT))
             .relative()
             .overflow_hidden()
             .bg(rgb(theme::code_block_bg()))
@@ -547,11 +543,9 @@ impl RinView {
                 canvas(
                     move |bounds, _window, cx| {
                         let width = 2.0_f32.mul_add(-pad_x, bounds.size.width.as_f32());
-                        let height = 2.0_f32.mul_add(-pad_y, bounds.size.height.as_f32());
-                        let (columns, rows) =
-                            terminal_grid_size(width, height, cell_width, line_height_px);
+                        let columns = terminal_columns(width, cell_width);
                         entity.update(cx, |this, cx| {
-                            this.report_terminal_size(index, columns, rows, cx);
+                            this.report_terminal_size(index, columns, TERMINAL_BUFFER_ROWS, cx);
                         });
                     },
                     |_, (), _, _| {},
