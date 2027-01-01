@@ -17,3 +17,7 @@ zune-jpeg = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = { workspace = true }
+windows-sys = { workspace = true }
+

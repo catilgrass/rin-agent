@@ -3,14 +3,15 @@
 use super::overlays::permission_icon;
 use super::*;
 
-/// Whether title bar dragging is driven by mouse listeners instead of the
-/// platform caption hit test.
+/// Whether the drag spacer starts window moves from mouse listeners instead
+/// of the platform caption hit test.
 ///
-/// On Windows the hit test answers `HTCAPTION` for `WindowControlArea::Drag`,
-/// and the system starts its modal move loop after GPUI's dispatch returns.
-/// Starting that loop from a mouse listener would run it while GPUI still
-/// borrows the app, so the moving pointer re-enters GPUI and panics. The other
-/// platforms have no hit test hook and start the move from the drag itself.
+/// On Windows the hit test answers `HTCAPTION` for
+/// `WindowControlArea::Drag`, and the system starts its modal move loop after
+/// GPUI's dispatch returns. The title button cannot rely on that hit test
+/// because caption handling drops clicks, so it tracks press and drag itself
+/// and posts the move command once the pointer moves. The other platforms have
+/// no hit test hook and start the move from the drag itself.
 const MANUAL_TITLE_DRAG: bool = !cfg!(target_os = "windows");
 
 impl RinView {
@@ -200,10 +201,7 @@ impl RinView {
                 this.bg(tone(theme::fg(), 0.14))
             })
             .hover(|style| style.bg(tone(theme::fg(), 0.1)))
-            .when(drag_enabled && !MANUAL_TITLE_DRAG, |this| {
-                this.window_control_area(WindowControlArea::Drag)
-            })
-            .when(drag_enabled && MANUAL_TITLE_DRAG, |this| {
+            .when(drag_enabled, |this| {
                 this.on_mouse_down(MouseButton::Left, cx.listener(Self::on_title_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_title_mouse_up))
                     .on_mouse_down_out(cx.listener(Self::on_title_mouse_down_out))
@@ -332,7 +330,33 @@ impl RinView {
     }
 
     fn start_window_drag(window: &Window) {
-        window.start_window_move();
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND};
+
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return;
+            };
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                return;
+            };
+            let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+            // Posting the command lets DefWindowProc run its modal move loop from
+            // the message queue after this input dispatch releases GPUI's borrow;
+            // sending it from the listener re-enters GPUI while the app is borrowed.
+            // SAFETY: the handle belongs to the live window, and the posted command
+            // ends when the left button is released.
+            unsafe {
+                ReleaseCapture();
+                PostMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | 0x0002) as usize, 0);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            window.start_window_move();
+        }
     }
 
     pub(super) fn toggle_titlebar_double_click(window: &Window) {

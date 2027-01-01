@@ -43,7 +43,8 @@ sha2 = "0.11"
 tempfile = "3"
 unicode-width = "0.2"
 vte = { version = "0.15", features = ["ansi"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 zune-jpeg = "0.5"
 
 [profile.release]
