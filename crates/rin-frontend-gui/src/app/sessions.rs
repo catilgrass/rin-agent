@@ -158,7 +158,8 @@ impl RinView {
         }
         self.commit_edit(cx);
         self.current_session = Some(path.clone());
-        self.shared.set_session(self.window_id, Some(path.clone()), true);
+        self.shared
+            .set_session(self.window_id, Some(path.clone()), true);
         self.shared.notify_except(self.window_id, cx);
         self.persist_ui_state();
         self.editing = None;
@@ -171,11 +172,7 @@ impl RinView {
     }
 
     /// Opens an unoccupied session in a new window of this process.
-    pub(super) fn open_session_in_new_window(
-        &mut self,
-        path: PathBuf,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(super) fn open_session_in_new_window(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
         if self.shared.occupied(&path) {
             return;
         }
@@ -1911,9 +1908,7 @@ impl RinView {
             return self.render_rename_row(s, cx);
         }
         let active = self.current_session.as_deref() == Some(file.path.as_path());
-        let occupied = self
-            .shared
-            .occupied_by_other(&file.path, self.window_id);
+        let occupied = self.shared.occupied_by_other(&file.path, self.window_id);
         let checked = self.checked_sessions.contains(&file.path);
         let path = file.path.clone();
         let open_path = file.path.clone();
@@ -1943,9 +1938,10 @@ impl RinView {
             .when(!self.multi_select && active, |row| {
                 row.bg(tone(theme::accent(), 0.13))
             })
-            .when(!(occupied || active || (self.multi_select && checked)), |row| {
-                row.hover(|style| style.bg(rgb(theme::bg_hover())))
-            })
+            .when(
+                !(occupied || active || (self.multi_select && checked)),
+                |row| row.hover(|style| style.bg(rgb(theme::bg_hover()))),
+            )
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                 if occupied {
                     return;
@@ -2048,10 +2044,7 @@ impl RinView {
         group: SharedString,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        if self
-            .shared
-            .occupied_by_other(&file.path, self.window_id)
-        {
+        if self.shared.occupied_by_other(&file.path, self.window_id) {
             return div().into_any_element();
         }
         let rename_path = file.path.clone();

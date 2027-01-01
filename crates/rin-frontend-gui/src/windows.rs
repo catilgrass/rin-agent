@@ -39,12 +39,7 @@ impl WindowRegistry {
     }
 
     /// Records a newly opened window and the session the backend has selected for it.
-    pub fn register(
-        &self,
-        window: WindowId,
-        session: Option<PathBuf>,
-        view: WeakEntity<RinView>,
-    ) {
+    pub fn register(&self, window: WindowId, session: Option<PathBuf>, view: WeakEntity<RinView>) {
         let mut inner = self.inner.borrow_mut();
         inner.windows.retain(|entry| entry.window != window);
         inner.windows.push(WindowEntry {
@@ -64,14 +59,13 @@ impl WindowRegistry {
     }
 
     /// Updates the session occupied by one window and, when it drove the backend, the active one.
-    pub fn set_session(
-        &self,
-        window: WindowId,
-        session: Option<PathBuf>,
-        make_active: bool,
-    ) {
+    pub fn set_session(&self, window: WindowId, session: Option<PathBuf>, make_active: bool) {
         let mut inner = self.inner.borrow_mut();
-        if let Some(entry) = inner.windows.iter_mut().find(|entry| entry.window == window) {
+        if let Some(entry) = inner
+            .windows
+            .iter_mut()
+            .find(|entry| entry.window == window)
+        {
             entry.session.clone_from(&session);
         }
         if make_active {

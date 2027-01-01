@@ -58,11 +58,7 @@ impl RinView {
         }
     }
 
-    pub(super) fn on_blur_slider_event(
-        &mut self,
-        event: &SliderEvent,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(super) fn on_blur_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<'_, Self>) {
         if let SliderEvent::Change(value) = event {
             let blur = (value.end() / 100.).clamp(0., 1.);
             if (blur - self.appearance.background_blur).abs() < f32::EPSILON {

@@ -21,10 +21,7 @@ impl RinView {
             && self.shared.backend_session().as_deref() != Some(path.as_path())
         {
             self.shared.set_backend_session(Some(path.clone()));
-            if let Err(error) = self
-                .backend
-                .send(CommandBody::SelectSession { path })
-            {
+            if let Err(error) = self.backend.send(CommandBody::SelectSession { path }) {
                 self.show_error(error, cx);
                 return;
             }
@@ -73,13 +70,10 @@ impl RinView {
                         return;
                     }
                     self.apply_session_change(change, window, cx);
-                } else if self.accept_new_session
-                    && matches!(change, SessionChange::Replace(_))
-                {
+                } else if self.accept_new_session && matches!(change, SessionChange::Replace(_)) {
                     self.accept_new_session = false;
                     self.current_session.clone_from(&path);
-                    self.shared
-                        .set_session(self.window_id, path.clone(), true);
+                    self.shared.set_session(self.window_id, path.clone(), true);
                     self.shared.notify_except(self.window_id, cx);
                     self.apply_session_change(change, window, cx);
                 }

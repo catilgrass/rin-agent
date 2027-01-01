@@ -14,9 +14,9 @@ use gpui::{
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
-    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window, WindowControlArea,
-    WindowId, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px, relative, rgb,
-    svg,
+    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
+    WindowControlArea, WindowId, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px,
+    relative, rgb, svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -43,10 +43,10 @@ use rin_core::{
 use crate::client;
 use crate::content::{self, QueueTokenKind};
 use crate::icons;
-use crate::windows::WindowRegistry;
 use crate::sample;
 use crate::theme;
 use crate::theme::tone;
+use crate::windows::WindowRegistry;
 
 mod background;
 mod compact;

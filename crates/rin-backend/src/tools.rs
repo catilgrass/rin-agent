@@ -1949,8 +1949,8 @@ mod tests {
     use super::{
         Decision, Emitter, MAX_OUTPUT_CHARS, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS,
         TerminalControl, ToolContext, ToolOutcome, call_summary, content_hash, edit_file,
-        format_question, read_file, resolve_read_path_with, screen_ansi,
-        terminal, terminal_config, terminal_dirs, terminal_view, truncate_output, write_file,
+        format_question, read_file, resolve_read_path_with, screen_ansi, terminal, terminal_config,
+        terminal_dirs, terminal_view, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
     use crate::storage::Storage;
