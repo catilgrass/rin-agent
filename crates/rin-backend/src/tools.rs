@@ -20,7 +20,6 @@ use alacritty_terminal::tty::{
 };
 use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor};
 use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
-use rin_core::queue::{is_keep_segment, segments};
 use rin_core::tooling::{Shell, shell};
 use rin_core::{
     DeltaKind, FileStamp, InputLock, McpBinding, Permission, TerminalView, Timing, is_ssh_directory,
@@ -992,13 +991,6 @@ fn queue_write(
             "queue_write requires `content`.".to_string(),
         ));
     };
-    if ctx.input_lock == InputLock::HalfOpen && !only_keep_changed(ctx.queue, &content) {
-        return Ok(failure(
-            "queue_write",
-            "queue",
-            "The half-open input lock only allows adding or removing /keep segments.".to_string(),
-        ));
-    }
     emitter.queue(&content)?;
     *ctx.queue = content;
     Ok(ToolOutcome {
@@ -1007,17 +999,6 @@ fn queue_write(
         output: "Input queue updated.".to_string(),
         file: None,
     })
-}
-
-fn only_keep_changed(old: &str, new: &str) -> bool {
-    keep_free_segments(old) == keep_free_segments(new)
-}
-
-fn keep_free_segments(text: &str) -> Vec<&str> {
-    segments(text)
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty() && !is_keep_segment(segment))
-        .collect()
 }
 
 fn project_roots(projects: &[String]) -> Vec<PathBuf> {
@@ -1968,7 +1949,7 @@ mod tests {
     use super::{
         Decision, Emitter, MAX_OUTPUT_CHARS, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS,
         TerminalControl, ToolContext, ToolOutcome, call_summary, content_hash, edit_file,
-        format_question, only_keep_changed, read_file, resolve_read_path_with, screen_ansi,
+        format_question, read_file, resolve_read_path_with, screen_ansi,
         terminal, terminal_config, terminal_dirs, terminal_view, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
@@ -2578,22 +2559,6 @@ mod tests {
             body,
             "Question 1: Pick one\nA. First (recommended)\nB. Second\nOther:\nQuestion 2: Pick many (multiple)\nA. A"
         );
-    }
-
-    #[test]
-    fn keeps_non_keep_segments_under_half_open_lock() {
-        assert!(only_keep_changed(
-            "first;;second",
-            "first;;/keep goal;;second"
-        ));
-        assert!(only_keep_changed("/keep goal;;first", "first"));
-        assert!(!only_keep_changed("first;;second", "first changed;;second"));
-        assert!(!only_keep_changed("first", "first;;added"));
-        assert!(only_keep_changed(
-            "first\\;;second",
-            "/keep goal;;first\\;;second"
-        ));
-        assert!(!only_keep_changed("first\\;;second", "first;;second"));
     }
 
     #[test]

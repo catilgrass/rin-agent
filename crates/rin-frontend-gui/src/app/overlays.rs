@@ -1180,8 +1180,16 @@ impl RinView {
         slice: &sample::UsageSlice,
     ) -> AnyElement {
         let name = slice.kind.name();
-        let percent = slice.percent;
         let color = slice.kind.color();
+        let value = if slice.tiny {
+            if slice.items == 1 {
+                "1 item".to_string()
+            } else {
+                format!("{} items", slice.items)
+            }
+        } else {
+            format!("{}%", slice.percent)
+        };
         let row = div()
             .id(("legend", index))
             .flex()
@@ -1203,7 +1211,7 @@ impl RinView {
                     .size(s.px(10.))
                     .text_color(tone(theme::fg(), 0.55)),
             )
-            .child(format!("{percent}%"));
+            .child(value);
         with_tooltip(row, name).into_any_element()
     }
 

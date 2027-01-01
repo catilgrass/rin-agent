@@ -469,7 +469,6 @@ const fn permission_label(permission: Permission) -> &'static str {
 const fn input_lock_label(lock: InputLock) -> &'static str {
     match lock {
         InputLock::Open => "Open",
-        InputLock::HalfOpen => "HalfOpen",
         InputLock::Closed => "Closed",
     }
 }

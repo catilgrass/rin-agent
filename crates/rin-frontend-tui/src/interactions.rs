@@ -660,8 +660,7 @@ impl App {
     /// Cycles the session input lock and persists it through the backend.
     fn cycle_input_lock(&mut self) {
         let input_lock = match self.session.front.input_lock {
-            InputLock::Open => InputLock::HalfOpen,
-            InputLock::HalfOpen => InputLock::Closed,
+            InputLock::Open => InputLock::Closed,
             InputLock::Closed => InputLock::Open,
         };
         self.session.front.input_lock = input_lock;

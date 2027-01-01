@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
 - Collapse terminal tool calls and show the resolved cwd before the command when expanded
 - Show terminal output in an interactive terminal emulator that expands by default, follows the cursor line for its height, accepts keyboard input and resizes the PTY to the view width, bumping the protocol to version 28
 - Derive the attachment row from `@id` references in the input text and resolve typed ids from the attachments known to the session
+- Remove the half-open input lock so the lock toggles between open and locked, migrating legacy half-open sessions to open and bumping the protocol to version 29
+- Open sessions in additional GUI windows of the same process and disable sessions already occupied by another window, keeping the process alive until every window closes
+- Show the number of context elements instead of a percentage for usage legend entries below two percent
 
 ### Fixed
 

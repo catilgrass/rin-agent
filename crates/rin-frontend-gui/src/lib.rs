@@ -13,6 +13,7 @@ mod picker;
 mod sample;
 mod state;
 mod theme;
+mod windows;
 
 use std::net::IpAddr;
 
@@ -53,6 +54,13 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
         } else {
             None
         };
+        let shared = windows::WindowRegistry::new();
+        let closed_shared = shared.clone();
+        let window_closed = cx.on_window_closed(move |cx, window| {
+            closed_shared.unregister(window);
+            closed_shared.notify(cx);
+        });
+        shared.hold_closed_subscription(window_closed);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
@@ -73,9 +81,24 @@ pub fn run(host: IpAddr, port: u16, window_style: WindowStyle) {
                 #[cfg(target_os = "macos")]
                 window.set_native_titlebar_visibility(false);
                 let snapshot = snapshot.clone();
+                let view_shared = shared.clone();
                 let view = cx.new(|cx| {
-                    app::RinView::new(window, host, port, &snapshot, &ui_state, window_style, cx)
+                    app::RinView::new(
+                        window,
+                        host,
+                        port,
+                        &snapshot,
+                        &ui_state,
+                        window_style,
+                        view_shared,
+                        cx,
+                    )
                 });
+                shared.register(
+                    window.window_handle().window_id(),
+                    snapshot.session_path.clone(),
+                    view.downgrade(),
+                );
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

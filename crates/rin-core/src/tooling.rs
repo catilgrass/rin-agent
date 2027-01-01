@@ -207,7 +207,7 @@ fn queue_read_spec() -> ToolSpec {
 fn queue_write_spec() -> ToolSpec {
     ToolSpec {
         name: "queue_write".to_string(),
-        description: "Replace the user input queue text. The input lock controls whether the change is allowed, restricted to `/keep` segments, or requires confirmation. A backslash before `;;` or `/keep` escapes the token so it is sent as literal text. An unescaped `;;` separates queued messages. After a round finishes, the next segment is sent automatically only while another non-empty segment follows or when the queue ends with `;;`, so end the queue with `;;` to ensure the last message is sent automatically.".to_string(),
+        description: "Replace the user input queue text. The input lock decides whether the change is immediate or requires confirmation. A backslash before `;;` or `/keep` escapes the token so it is sent as literal text. An unescaped `;;` separates queued messages. After a round finishes, the next segment is sent automatically only while another non-empty segment follows or when the queue ends with `;;`, so end the queue with `;;` to ensure the last message is sent automatically.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {

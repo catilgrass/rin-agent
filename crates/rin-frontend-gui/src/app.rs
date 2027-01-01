@@ -14,9 +14,9 @@ use gpui::{
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText,
-    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window,
-    WindowControlArea, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px, relative,
-    rgb, svg,
+    Subscription, Svg, TimedTransformation, Transformation, UnderlineStyle, Window, WindowControlArea,
+    WindowId, canvas, div, ease_out_quint, img, prelude::FluentBuilder as _, px, relative, rgb,
+    svg,
 };
 use gpui_component::InteractiveElementExt as _;
 use gpui_component::Sizable as _;
@@ -43,6 +43,7 @@ use rin_core::{
 use crate::client;
 use crate::content::{self, QueueTokenKind};
 use crate::icons;
+use crate::windows::WindowRegistry;
 use crate::sample;
 use crate::theme;
 use crate::theme::tone;
@@ -794,6 +795,8 @@ struct ViewRuntime {
     ui_state_save_running: bool,
 }
 
+// The view tracks independent one-shot UI flags from overlays, editing and window state.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RinView {
     session: Session,
     sessions_root: Option<PathBuf>,
@@ -827,6 +830,7 @@ pub struct RinView {
     context_rows: Vec<ContextRow>,
     backend: client::BackendClient,
     host: IpAddr,
+    port: u16,
     picker: Option<gpui::WeakEntity<crate::picker::PickerView>>,
     backend_snapshot: Option<Snapshot>,
     backend_runtime: RuntimeView,
@@ -874,6 +878,10 @@ pub struct RinView {
     terminal_focus: FocusHandle,
     terminal: Option<TerminalScreen>,
     markdown: gpui_component::text::TextViewStyle,
+    window_id: WindowId,
+    shared: WindowRegistry,
+    window_active: bool,
+    accept_new_session: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -941,8 +949,8 @@ impl RinView {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.on_window_appearance_changed(window, cx);
         });
-        let activation = cx.observe_window_activation(window, |this, window, _cx| {
-            this.on_window_activation_changed(window);
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_activation_changed(window, cx);
         });
         (bounds, appearance, activation)
     }
@@ -1022,6 +1030,7 @@ impl RinView {
         snapshot: &Snapshot,
         ui_state: &UiState,
         window_style: WindowStyle,
+        shared: WindowRegistry,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let skills = self::sync::skills_from_summaries(snapshot.skills.iter().cloned());
@@ -1143,6 +1152,7 @@ impl RinView {
             context_rows,
             backend: client::BackendClient::new(),
             host,
+            port,
             picker: None,
             backend_snapshot: None,
             backend_runtime: RuntimeView::default(),
@@ -1194,6 +1204,10 @@ impl RinView {
             selected_options: BTreeSet::new(),
             focus,
             markdown: theme::markdown_style(zoom),
+            window_id: window.window_handle().window_id(),
+            shared,
+            window_active: window.is_window_active(),
+            accept_new_session: false,
             _subscriptions: vec![
                 subscription,
                 threshold_subscription,

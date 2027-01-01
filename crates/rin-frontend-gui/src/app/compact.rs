@@ -67,6 +67,7 @@ impl RinView {
             return;
         }
         self.commit_edit(cx);
+        self.accept_new_session = true;
         self.send_command(CommandBody::ForkSession { index }, cx);
         self.overlay = Overlay::None;
         cx.notify();

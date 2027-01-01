@@ -55,16 +55,28 @@ pub enum Permission {
 }
 
 /// How far the model may edit the input queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputLock {
     /// The model edits the queue freely.
-    Open,
-    /// The model only adds or removes `/keep` segments.
     #[default]
-    HalfOpen,
+    Open,
     /// The model asks before editing the queue.
     Closed,
+}
+
+impl<'de> Deserialize<'de> for InputLock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<String>::deserialize(deserializer)?;
+        Ok(match value.as_deref() {
+            Some("closed") => Self::Closed,
+            // Unknown values, including the retired `half-open` lock, fall back to unlocked.
+            _ => Self::Open,
+        })
+    }
 }
 
 /// Fork origin recorded when a session is compressed or copied.
@@ -1281,11 +1293,19 @@ read
         let session =
             Session::parse("```input\nhello\n```\n\n<!-- rin:user 1 -->\n\nHi\n").expect("parses");
         assert_eq!(session.front.permission, Permission::AskTerminal);
-        assert_eq!(session.front.input_lock, InputLock::HalfOpen);
+        assert_eq!(session.front.input_lock, InputLock::Open);
         assert_eq!(
             session.elements,
             vec![Element::new(ElementKind::User, Some(1), "Hi")]
         );
+    }
+
+    #[test]
+    fn migrates_the_retired_half_open_input_lock_to_open() {
+        let text = "---\ninput_lock: half-open\n---\n\n```input\nhello\n```\n";
+        let session = Session::parse(text).expect("parses legacy lock");
+        assert_eq!(session.front.input_lock, InputLock::Open);
+        assert!(session.render().contains("input_lock: open"));
     }
 
     #[test]

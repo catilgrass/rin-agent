@@ -62,6 +62,10 @@ pub struct UsageSlice {
     pub tokens: u64,
     /// Share of the context window, rounded and capped at 100.
     pub percent: u8,
+    /// Number of context elements in this group.
+    pub items: u32,
+    /// Whether the exact share is below two percent.
+    pub tiny: bool,
 }
 
 /// Builds the seven display slices from a backend usage view.
@@ -71,6 +75,8 @@ pub fn display_slices(view: &UsageView) -> [UsageSlice; 7] {
         kind: UsageKind::Knowledge,
         tokens: 0,
         percent: 0,
+        items: 0,
+        tiny: true,
     }; 7];
     let kinds = [
         UsageKind::Knowledge,
@@ -90,6 +96,9 @@ pub fn display_slices(view: &UsageView) -> [UsageSlice; 7] {
         {
             slot.tokens = found.tokens;
             slot.percent = found.percent;
+            slot.items = found.items;
+            slot.tiny = view.window_tokens == 0
+                || u128::from(found.tokens) * 100 < u128::from(view.window_tokens) * 2;
         }
     }
     slices

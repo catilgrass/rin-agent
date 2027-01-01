@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 28;
+pub const PROTOCOL_VERSION: u16 = 29;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -660,6 +660,8 @@ pub struct UsageSlice {
     pub tokens: u64,
     /// Share of the context window, rounded and capped at 100.
     pub percent: u8,
+    /// Number of context elements in this group.
+    pub items: u32,
 }
 
 /// Complete context usage view sent to frontends.
@@ -1132,6 +1134,7 @@ mod tests {
                 kind: UsageKind::Chat,
                 tokens: 5,
                 percent: 1,
+                items: 1,
             }],
             percent: 1,
             window_tokens: 1_000_000,

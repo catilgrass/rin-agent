@@ -809,8 +809,7 @@ impl RinView {
         cx: &mut Context<'_, Self>,
     ) {
         let input_lock = match self.session.front.input_lock {
-            InputLock::Open => InputLock::HalfOpen,
-            InputLock::HalfOpen => InputLock::Closed,
+            InputLock::Open => InputLock::Closed,
             InputLock::Closed => InputLock::Open,
         };
         self.session.front.input_lock = input_lock;
@@ -1353,10 +1352,6 @@ impl RinView {
             InputLock::Open => (
                 icons::lock_simple_open,
                 "Input lock: open, the model edits the queue freely",
-            ),
-            InputLock::HalfOpen => (
-                icons::lock_simple,
-                "Input lock: half open, the model edits only /keep segments",
             ),
             InputLock::Closed => (
                 icons::lock_simple_fill,

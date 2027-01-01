@@ -148,12 +148,18 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.shared.occupied_by_other(&path, self.window_id) {
+            self.close_overlay(window, cx);
+            return;
+        }
         if self.current_session.as_deref() == Some(path.as_path()) {
             self.close_overlay(window, cx);
             return;
         }
         self.commit_edit(cx);
         self.current_session = Some(path.clone());
+        self.shared.set_session(self.window_id, Some(path.clone()), true);
+        self.shared.notify(cx);
         self.persist_ui_state();
         self.editing = None;
         self.folds.clear();
@@ -162,6 +168,92 @@ impl RinView {
         self.follow_share = Some(1.0);
         self.send_command(CommandBody::SelectSession { path }, cx);
         self.close_overlay(window, cx);
+    }
+
+    /// Opens an unoccupied session in a new window of this process.
+    pub(super) fn open_session_in_new_window(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.shared.occupied(&path) {
+            return;
+        }
+        if let Err(error) = client::select_session(self.host, self.port, &path) {
+            self.show_error(error, cx);
+            return;
+        }
+        self.shared.set_backend_session(Some(path));
+        let snapshot = match client::fetch_snapshot(self.host, self.port) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let previous = self.current_session.clone();
+                self.shared.set_backend_session(previous.clone());
+                if let Some(previous) = previous {
+                    let _ = client::select_session(self.host, self.port, &previous);
+                }
+                self.show_error(error, cx);
+                return;
+            }
+        };
+        let ui_state = crate::state::load().normalized();
+        let host = self.host;
+        let port = self.port;
+        let window_style = self.window_style;
+        let shared = self.shared.clone();
+        let window_decorations = if cfg!(target_os = "linux") {
+            Some(match window_style {
+                WindowStyle::TilingWm => gpui::WindowDecorations::Server,
+                WindowStyle::Windows | WindowStyle::Mac => gpui::WindowDecorations::Client,
+            })
+        } else {
+            None
+        };
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::centered(
+                None,
+                gpui::size(gpui::px(ui_state.width), gpui::px(ui_state.height)),
+                cx,
+            )),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Rin".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            app_owns_titlebar_drag: true,
+            window_decorations,
+            window_min_size: Some(gpui::size(
+                gpui::px(rin_core::WINDOW_MIN_WIDTH),
+                gpui::px(rin_core::WINDOW_MIN_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            window.set_native_titlebar_visibility(false);
+            let view_ui_state = ui_state;
+            let view_shared = shared.clone();
+            let view = cx.new(|cx| {
+                Self::new(
+                    window,
+                    host,
+                    port,
+                    &snapshot,
+                    &view_ui_state,
+                    window_style,
+                    view_shared,
+                    cx,
+                )
+            });
+            shared.register(
+                window.window_handle().window_id(),
+                snapshot.session_path.clone(),
+                view.downgrade(),
+            );
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        });
+        opened.detach_and_log_err(cx);
+        self.shared.notify(cx);
     }
 
     pub(super) fn on_toggle_section(
@@ -303,6 +395,7 @@ impl RinView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.accept_new_session = true;
         self.send_command(
             CommandBody::CreateSession {
                 name: name.trim().to_string(),
@@ -1818,6 +1911,9 @@ impl RinView {
             return self.render_rename_row(s, cx);
         }
         let active = self.current_session.as_deref() == Some(file.path.as_path());
+        let occupied = self
+            .shared
+            .occupied_by_other(&file.path, self.window_id);
         let checked = self.checked_sessions.contains(&file.path);
         let path = file.path.clone();
         let open_path = file.path.clone();
@@ -1836,20 +1932,24 @@ impl RinView {
             .pl(s.px(4.))
             .pr(s.px(4.))
             .rounded(s.px(4.))
-            .cursor_pointer()
+            .when(!occupied, gpui::Styled::cursor_pointer)
             .font_family(theme::mono(cx))
             .text_size(s.px(10.5))
             .text_color(rgb(theme::fg_dim()))
+            .when(occupied, |row| row.opacity(0.45))
             .when(self.multi_select && checked, |row| {
                 row.bg(tone(theme::accent(), 0.16))
             })
             .when(!self.multi_select && active, |row| {
                 row.bg(tone(theme::accent(), 0.13))
             })
-            .when(!(active || (self.multi_select && checked)), |row| {
+            .when(!(occupied || active || (self.multi_select && checked)), |row| {
                 row.hover(|style| style.bg(rgb(theme::bg_hover())))
             })
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                if occupied {
+                    return;
+                }
                 if this.multi_select {
                     this.on_toggle_checked(path.clone(), cx);
                 } else {
@@ -1871,7 +1971,7 @@ impl RinView {
                 .child(div().min_w_0().truncate().child(file.name.clone()))
                 .into_any_element();
         }
-        let actions = Self::session_row_actions(s, file, group, cx);
+        let actions = self.session_row_actions(s, file, group, cx);
         let leading = self.session_row_leading(s, file, cx);
         let drop_dir = file.path.parent().map(Path::to_path_buf);
         let row = row
@@ -1942,13 +2042,40 @@ impl RinView {
     }
 
     pub(super) fn session_row_actions(
+        &self,
         s: Scale,
         file: &SessionFile,
         group: SharedString,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
+        if self
+            .shared
+            .occupied_by_other(&file.path, self.window_id)
+        {
+            return div().into_any_element();
+        }
         let rename_path = file.path.clone();
         let delete_path = file.path.clone();
+        let open = (!self.shared.occupied(&file.path)).then(|| {
+            let open_path = file.path.clone();
+            with_tooltip(
+                Self::small_icon_button(
+                    s,
+                    SharedString::from(format!("session-open-window-{}", file.path.display())),
+                    icons::arrow_square_out(),
+                    tone(theme::fg(), 0.5),
+                )
+                .size(s.px(18.))
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.)),
+                "Open in new window",
+            )
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_session_in_new_window(open_path.clone(), cx);
+            }))
+            .into_any_element()
+        });
         let rename = with_tooltip(
             Self::small_icon_button(
                 s,
@@ -1986,6 +2113,7 @@ impl RinView {
             .flex_row()
             .items_center()
             .gap(s.px(1.))
+            .when_some(open, gpui::ParentElement::child)
             .child(rename)
             .child(delete)
             .into_any_element()

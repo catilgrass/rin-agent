@@ -140,8 +140,22 @@ impl RinView {
         }
     }
 
-    pub(super) fn on_window_activation_changed(&mut self, window: &Window) {
-        if window.is_window_active() && self.window.minimized {
+    pub(super) fn on_window_activation_changed(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let active = window.is_window_active();
+        if active
+            && !self.window_active
+            && let Some(path) = self.current_session.clone()
+            && self.shared.backend_session().as_deref() != Some(path.as_path())
+        {
+            self.shared.set_backend_session(Some(path.clone()));
+            self.send_command(CommandBody::SelectSession { path }, cx);
+        }
+        self.window_active = active;
+        if active && self.window.minimized {
             self.window.minimized = false;
             self.persist_ui_state();
         }

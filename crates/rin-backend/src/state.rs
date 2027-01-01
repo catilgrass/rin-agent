@@ -1397,7 +1397,7 @@ fn new_session_document(storage: &Storage, name: &str) -> Result<Session, String
     let mut session = Session::new(FrontMatter {
         desc: Some(name.to_string()),
         permission: Permission::AskTerminal,
-        input_lock: InputLock::HalfOpen,
+        input_lock: InputLock::Open,
         ..FrontMatter::default()
     });
     session.elements = elements;

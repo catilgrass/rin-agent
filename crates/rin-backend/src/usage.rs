@@ -109,19 +109,23 @@ impl UsageCache {
     #[must_use]
     pub fn slices(&self, window_tokens: u64) -> [UsageSlice; 7] {
         let mut tokens = [0_u64; 7];
+        let mut items = [0_u32; 7];
         let knowledge = usage_index(UsageKind::Knowledge);
         tokens[knowledge] = self.tail.system.saturating_add(self.tail.tools);
         for entry in &self.entries {
             let index = usage_index(entry.kind);
             tokens[index] =
                 tokens[index].saturating_add(tokens_from_counts(entry.ascii, entry.other));
+            items[index] = items[index].saturating_add(1);
         }
         UsageKind::ALL.map(|kind| {
-            let count = tokens[usage_index(kind)];
+            let index = usage_index(kind);
+            let count = tokens[index];
             UsageSlice {
                 kind,
                 tokens: count,
                 percent: window_percent(count, window_tokens),
+                items: items[index],
             }
         })
     }
@@ -279,11 +283,13 @@ mod tests {
                 kind: UsageKind::Knowledge,
                 tokens: 300_000,
                 percent: 30,
+                items: 0,
             },
             UsageSlice {
                 kind: UsageKind::Read,
                 tokens: 320_000,
                 percent: 32,
+                items: 0,
             },
         ];
         assert_eq!(usage_percent(&slices, 1_000_000), 62);
@@ -292,6 +298,7 @@ mod tests {
             kind: UsageKind::Chat,
             tokens: 5_000,
             percent: 1,
+            items: 0,
         }];
         assert_eq!(usage_percent(&tiny, 1_000_000), 1);
         assert_eq!(usage_percent(&tiny, 0), 100);

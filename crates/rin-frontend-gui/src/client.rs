@@ -2,6 +2,7 @@
 
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
@@ -240,6 +241,48 @@ pub fn fetch_snapshot(host: IpAddr, port: u16) -> Result<Snapshot, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(last_error)
+}
+
+/// Selects a session on a short-lived connection and waits for its acknowledgement.
+///
+/// # Errors
+///
+/// Returns a message when the backend cannot be reached, rejects the command or
+/// does not acknowledge it before the timeout.
+pub fn select_session(host: IpAddr, port: u16, path: &Path) -> Result<(), String> {
+    let mut socket = connect(host, port)?;
+    socket
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .map_err(|error| format!("Cannot configure backend connection: {error}"))?;
+    let reader_socket = socket
+        .try_clone()
+        .map_err(|error| format!("Cannot open backend reader: {error}"))?;
+    let mut reader = BufReader::new(reader_socket);
+    loop {
+        match read_message(&mut reader) {
+            Ok(Some(Message::Event(EventBody::Snapshot(_)))) => break,
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("Backend closed before selecting the session".to_string()),
+            Err(error) => return Err(format!("Cannot read backend snapshot: {error}")),
+        }
+    }
+    let command = Message::Command(Command {
+        id: 0,
+        body: CommandBody::SelectSession {
+            path: path.to_path_buf(),
+        },
+    });
+    write_message(&mut socket, &command)
+        .map_err(|error| format!("Cannot send session selection: {error}"))?;
+    loop {
+        match read_message(&mut reader) {
+            Ok(Some(Message::Event(EventBody::Ack { .. }))) => return Ok(()),
+            Ok(Some(Message::Event(EventBody::Error { message, .. }))) => return Err(message),
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("Backend closed while selecting the session".to_string()),
+            Err(error) => return Err(format!("Cannot read session selection response: {error}")),
+        }
+    }
 }
 
 /// Builds an empty snapshot used when the backend is unreachable at startup.

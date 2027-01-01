@@ -22,6 +22,7 @@ macro_rules! icon_set {
 icon_set!("regular";
     arrow_clockwise => "arrow-clockwise",
     arrow_down => "arrow-down",
+    arrow_square_out => "arrow-square-out",
     arrows_in => "arrows-in",
     books => "books",
     brain => "brain",
@@ -51,7 +52,6 @@ icon_set!("regular";
     lightning => "lightning",
     list_checks => "list-checks",
     link_simple => "link-simple",
-    lock_simple => "lock-simple",
     lock_simple_open => "lock-simple-open",
     magnifying_glass => "magnifying-glass",
     moon => "moon",

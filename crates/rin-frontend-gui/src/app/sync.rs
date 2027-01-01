@@ -16,11 +16,25 @@ pub(super) fn skills_from_summaries(skills: impl IntoIterator<Item = SkillSummar
 
 impl RinView {
     pub(super) fn send_command(&mut self, body: CommandBody, cx: &mut Context<'_, Self>) {
+        if !matches!(body, CommandBody::SelectSession { .. })
+            && let Some(path) = self.current_session.clone()
+            && self.shared.backend_session().as_deref() != Some(path.as_path())
+        {
+            self.shared.set_backend_session(Some(path.clone()));
+            if let Err(error) = self
+                .backend
+                .send(CommandBody::SelectSession { path })
+            {
+                self.show_error(error, cx);
+                return;
+            }
+        }
         if let Err(error) = self.backend.send(body) {
             self.show_error(error, cx);
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn on_connection_event(
         &mut self,
         event: client::ConnectionEvent,
@@ -29,6 +43,15 @@ impl RinView {
     ) {
         match event {
             client::ConnectionEvent::Event(EventBody::Snapshot(snapshot)) => {
+                self.shared
+                    .set_backend_session(snapshot.session_path.clone());
+                if snapshot.session_path != self.current_session {
+                    if let Some(path) = self.current_session.clone() {
+                        self.shared.set_backend_session(Some(path.clone()));
+                        self.send_command(CommandBody::SelectSession { path }, cx);
+                    }
+                    return;
+                }
                 let changed = self.backend_snapshot.as_ref() != Some(snapshot.as_ref());
                 self.backend_snapshot = Some((*snapshot).clone());
                 if changed {
@@ -37,13 +60,27 @@ impl RinView {
             }
             client::ConnectionEvent::Event(EventBody::Ack { .. }) => {}
             client::ConnectionEvent::Event(EventBody::Error { id, message }) => {
+                self.accept_new_session = false;
                 eprintln!("rin: backend event error ({id:?}): {message}");
                 self.apply_command_error(&message, cx);
             }
             client::ConnectionEvent::Event(EventBody::Session { path, change }) => {
                 let is_current = path.as_deref() == self.current_session.as_deref();
-                if is_current || matches!(change, SessionChange::Replace(_)) {
-                    self.current_session = path;
+                if is_current {
+                    if let SessionChange::Replace(ref session) = change
+                        && *session == self.session
+                    {
+                        return;
+                    }
+                    self.apply_session_change(change, window, cx);
+                } else if self.accept_new_session
+                    && matches!(change, SessionChange::Replace(_))
+                {
+                    self.accept_new_session = false;
+                    self.current_session.clone_from(&path);
+                    self.shared
+                        .set_session(self.window_id, path.clone(), true);
+                    self.shared.notify(cx);
                     self.apply_session_change(change, window, cx);
                 }
             }
@@ -65,8 +102,10 @@ impl RinView {
                 cx.notify();
             }
             client::ConnectionEvent::Event(EventBody::Skills(skills)) => {
-                self.apply_skills(skills);
-                cx.notify();
+                if self.shared.backend_session() == self.current_session {
+                    self.apply_skills(skills);
+                    cx.notify();
+                }
             }
             client::ConnectionEvent::Event(EventBody::Directory { request, result }) => {
                 if let Some(picker) = self.picker.as_ref().and_then(gpui::WeakEntity::upgrade) {
@@ -79,6 +118,9 @@ impl RinView {
                 cx.notify();
             }
             client::ConnectionEvent::Event(EventBody::Attachments(items)) => {
+                if self.shared.backend_session() != self.current_session {
+                    return;
+                }
                 let referenced = rin_core::referenced_attachment_ids(&self.session.input);
                 let added: Vec<String> = items
                     .iter()
@@ -111,11 +153,13 @@ impl RinView {
                 }
             }
             client::ConnectionEvent::Event(EventBody::Usage(usage)) => {
-                self.usage_view = usage;
-                cx.notify();
+                if self.shared.backend_session() == self.current_session {
+                    self.usage_view = usage;
+                    cx.notify();
+                }
             }
             client::ConnectionEvent::Event(EventBody::Quit) => {
-                cx.quit();
+                window.remove_window();
             }
             client::ConnectionEvent::Event(EventBody::InstallResult { result }) => {
                 self.on_install_result(result, cx);
