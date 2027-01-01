@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Fix the duplicate rename field and crash in the GUI session sheet
+- Stop Windows title bar clicks from being dropped
 
 ## [0.4.1] - 2026-12-30
 
