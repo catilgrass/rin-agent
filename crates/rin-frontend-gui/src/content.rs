@@ -1,6 +1,7 @@
 //! Parsers for element bodies that render with dedicated layouts.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use rin_core::queue::find_breakpoint;
 
@@ -257,6 +258,80 @@ pub fn split_tool_result(summary: &str) -> (&str, &str) {
         .map_or((summary, ""), |(head, tail)| (head, tail.trim()))
 }
 
+/// A terminal tool call's arguments resolved for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCall {
+    /// Effective working directory shown before the command, when it resolves.
+    pub cwd: Option<String>,
+    /// Command line passed to the terminal tool.
+    pub command: String,
+}
+
+/// Resolves terminal tool call arguments into its working directory and command.
+///
+/// Returns `None` when `arguments` is not a terminal payload with a string
+/// `command`, so the caller keeps rendering the raw arguments.
+pub fn terminal_call(arguments: &str, projects: &[String]) -> Option<TerminalCall> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let command = value.get("command")?.as_str()?.to_string();
+    let roots = project_roots(projects);
+    let cwds = match value.get("cwd") {
+        None | Some(serde_json::Value::Null) => {
+            if roots.len() == 1 {
+                vec![display_cwd(&roots[0])]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(serde_json::Value::String(raw)) => vec![resolve_cwd(&roots, raw)],
+        Some(serde_json::Value::Array(items)) => {
+            let mut cwds = Vec::new();
+            for item in items {
+                let cwd = resolve_cwd(&roots, item.as_str()?);
+                if !cwds.contains(&cwd) {
+                    cwds.push(cwd);
+                }
+            }
+            cwds
+        }
+        Some(_) => return None,
+    };
+    Some(TerminalCall {
+        cwd: (!cwds.is_empty()).then(|| cwds.join(", ")),
+        command,
+    })
+}
+
+fn project_roots(projects: &[String]) -> Vec<PathBuf> {
+    projects
+        .iter()
+        .filter(|project| !rin_core::is_ssh_directory(project))
+        .filter_map(|project| std::fs::canonicalize(project).ok())
+        .filter(|root| root.is_dir())
+        .collect()
+}
+
+fn resolve_cwd(roots: &[PathBuf], raw: &str) -> String {
+    let raw_path = Path::new(raw);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        roots
+            .iter()
+            .map(|root| root.join(raw_path))
+            .find(|candidate| candidate.is_dir())
+            .or_else(|| roots.first().map(|root| root.join(raw_path)))
+            .unwrap_or_else(|| raw_path.to_path_buf())
+    };
+    let path = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    display_cwd(&path)
+}
+
+fn display_cwd(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
 /// Returns the non-empty trimmed lines of an answer body.
 pub fn answer_lines(body: &str) -> impl Iterator<Item = &str> {
     body.lines().map(str::trim).filter(|line| !line.is_empty())
@@ -363,8 +438,16 @@ mod tests {
     use super::{
         CommandTokenKind, PreviewEnd, Question, QuestionOption, QueueToken, QueueTokenKind,
         SlashQuery, answer_lines, highlight_command, parse_questions, preview, queue_tokens,
-        slash_query, split_tool_body, split_tool_call, split_tool_result,
+        slash_query, split_tool_body, split_tool_call, split_tool_result, terminal_call,
     };
+
+    fn shown(path: &std::path::Path) -> String {
+        let text = std::fs::canonicalize(path)
+            .expect("canonical path")
+            .display()
+            .to_string();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    }
 
     #[test]
     fn previews_from_the_requested_end_and_limits() {
@@ -470,6 +553,35 @@ mod tests {
             ("61 lines", "2 unwraps")
         );
         assert_eq!(split_tool_result("terminal"), ("terminal", ""));
+    }
+
+    #[test]
+    fn resolves_terminal_call_cwd_and_command() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let src = root.path().join("src");
+        std::fs::create_dir(&src).expect("create src");
+        let projects = vec![root.path().display().to_string()];
+        let call = terminal_call(r#"{"command":"cargo test","cwd":"src"}"#, &projects)
+            .expect("parses explicit cwd");
+        assert_eq!(call.command, "cargo test");
+        assert_eq!(call.cwd.as_deref(), Some(shown(&src).as_str()));
+        let default = terminal_call(r#"{"command":"ls"}"#, &projects).expect("parses default cwd");
+        assert_eq!(default.cwd.as_deref(), Some(shown(root.path()).as_str()));
+        let second = tempfile::tempdir().expect("second temp dir");
+        let two = vec![
+            root.path().display().to_string(),
+            second.path().display().to_string(),
+        ];
+        let ambiguous = terminal_call(r#"{"command":"ls"}"#, &two).expect("parses two projects");
+        assert_eq!(ambiguous.cwd, None);
+        let chosen = terminal_call(r#"{"command":"ls","cwd":["src","src","."]}"#, &two)
+            .expect("parses explicit cwds");
+        assert_eq!(
+            chosen.cwd.as_deref(),
+            Some(format!("{}, {}", shown(&src), shown(root.path())).as_str())
+        );
+        assert_eq!(terminal_call("not json", &projects), None);
+        assert_eq!(terminal_call(r#"{"cwd":"."}"#, &projects), None);
     }
 
     #[test]

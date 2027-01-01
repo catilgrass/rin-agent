@@ -5898,6 +5898,7 @@ dependencies = [
  "image",
  "raw-window-handle",
  "rin-core",
+ "serde_json",
  "serde_yaml",
  "tempfile",
  "windows-sys 0.59.0",

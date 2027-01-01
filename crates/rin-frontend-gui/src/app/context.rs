@@ -161,15 +161,11 @@ pub(super) fn is_skill_details(element: &Element) -> bool {
 
 pub(super) fn default_fold(element: &Element) -> FoldState {
     match element.kind {
-        ElementKind::User | ElementKind::Assistant | ElementKind::Question => {
-            FoldState::Expanded
-        }
+        ElementKind::User | ElementKind::Assistant | ElementKind::Question => FoldState::Expanded,
         ElementKind::Thinking => FoldState::Half,
         ElementKind::ToolCall | ElementKind::ToolResult => {
             let (summary, _) = content::split_tool_body(&element.body);
-            let name = summary.split_whitespace().next().unwrap_or_default();
-            let expanded = (name == "terminal" && element.kind == ElementKind::ToolCall)
-                || summary.contains("FAILED")
+            let expanded = summary.contains("FAILED")
                 || summary.contains("cancelled")
                 || summary.contains("denied");
             if expanded {

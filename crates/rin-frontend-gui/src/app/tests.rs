@@ -306,7 +306,7 @@ fn defaults_fold_by_element_kind() {
     );
     assert_eq!(default_fold(&read), FoldState::Collapsed);
     let terminal = Element::new(ElementKind::ToolCall, None, "terminal cargo test\n{}");
-    assert_eq!(default_fold(&terminal), FoldState::Expanded);
+    assert_eq!(default_fold(&terminal), FoldState::Collapsed);
     let terminal_output = Element::new(
         ElementKind::ToolResult,
         None,

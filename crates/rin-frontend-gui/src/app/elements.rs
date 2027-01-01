@@ -283,26 +283,36 @@ impl RinView {
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let s = Scale(self.zoom);
-        let (_, rest) = content::split_tool_body(&element.body);
+        let (summary, rest) = content::split_tool_body(&element.body);
         let row = self.tool_header(mono, index, element, fold, ("fold", index), cx);
+        let terminal = (element.kind == ElementKind::ToolCall
+            && summary.split_whitespace().next() == Some("terminal"))
+        .then(|| content::terminal_call(rest, &self.session.front.projects))
+        .flatten()
+        .map(|call| Self::terminal_call_block(s, mono, call.cwd.as_deref(), &call.command));
         let content = match fold {
             FoldState::Collapsed => None,
-            FoldState::Half => {
-                let preview = content::preview(
-                    rest,
-                    content::PreviewEnd::Tail,
-                    PREVIEW_LINES,
-                    PREVIEW_CHARS,
-                );
-                (!preview.is_empty()).then(|| {
-                    div()
-                        .w_full()
-                        .opacity(0.72)
-                        .child(Self::tool_fold(s, mono, &preview))
-                        .into_any_element()
-                })
+            FoldState::Half => terminal.map_or_else(
+                || {
+                    let preview = content::preview(
+                        rest,
+                        content::PreviewEnd::Tail,
+                        PREVIEW_LINES,
+                        PREVIEW_CHARS,
+                    );
+                    (!preview.is_empty()).then(|| {
+                        div()
+                            .w_full()
+                            .opacity(0.72)
+                            .child(Self::tool_fold(s, mono, &preview))
+                            .into_any_element()
+                    })
+                },
+                |body| Some(div().w_full().opacity(0.72).child(body).into_any_element()),
+            ),
+            FoldState::Expanded => {
+                terminal.or_else(|| (!rest.is_empty()).then(|| Self::tool_fold(s, mono, rest)))
             }
-            FoldState::Expanded => (!rest.is_empty()).then(|| Self::tool_fold(s, mono, rest)),
         };
         div()
             .flex()
@@ -314,7 +324,25 @@ impl RinView {
     }
 
     pub(super) fn command_block(s: Scale, mono: &SharedString, command: &str) -> AnyElement {
-        let highlights = content::highlight_command(command)
+        let highlights = Self::command_highlights(command, 0);
+        div()
+            .mt(s.px(5.))
+            .w_full()
+            .bg(rgb(theme::code_block_bg()))
+            .border_1()
+            .border_color(rgb(theme::line_strong()))
+            .rounded(s.px(4.))
+            .px(s.px(8.))
+            .py(s.px(6.))
+            .font_family(mono.clone())
+            .text_size(s.px(11.5))
+            .text_color(rgb(theme::code_block_fg()))
+            .child(StyledText::new(command.to_owned()).with_highlights(highlights))
+            .into_any_element()
+    }
+
+    fn command_highlights(command: &str, offset: usize) -> Vec<(Range<usize>, HighlightStyle)> {
+        content::highlight_command(command)
             .into_iter()
             .map(|token| {
                 let color = match token.kind {
@@ -329,7 +357,7 @@ impl RinView {
                     _ => None,
                 };
                 (
-                    token.range,
+                    token.range.start + offset..token.range.end + offset,
                     HighlightStyle {
                         color: Some(color.into()),
                         font_weight,
@@ -337,20 +365,44 @@ impl RinView {
                     },
                 )
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn terminal_call_block(
+        s: Scale,
+        mono: &SharedString,
+        cwd: Option<&str>,
+        command: &str,
+    ) -> AnyElement {
+        let (text, highlights) = cwd.map_or_else(
+            || (command.to_owned(), Self::command_highlights(command, 0)),
+            |cwd| {
+                let prefix = format!("{cwd} > ");
+                let offset = prefix.len();
+                let mut highlights = vec![(
+                    0..offset,
+                    HighlightStyle {
+                        color: Some(tone(theme::code_block_fg(), 0.55)),
+                        ..Default::default()
+                    },
+                )];
+                highlights.extend(Self::command_highlights(command, offset));
+                (format!("{prefix}{command}"), highlights)
+            },
+        );
         div()
-            .mt(s.px(5.))
+            .mt(s.px(6.))
             .w_full()
             .bg(rgb(theme::code_block_bg()))
             .border_1()
-            .border_color(rgb(theme::line_strong()))
+            .border_color(rgb(theme::line()))
             .rounded(s.px(4.))
-            .px(s.px(8.))
-            .py(s.px(6.))
+            .px(s.px(10.))
+            .py(s.px(8.))
             .font_family(mono.clone())
             .text_size(s.px(11.5))
             .text_color(rgb(theme::code_block_fg()))
-            .child(StyledText::new(command.to_owned()).with_highlights(highlights))
+            .child(StyledText::new(text).with_highlights(highlights))
             .into_any_element()
     }
 
