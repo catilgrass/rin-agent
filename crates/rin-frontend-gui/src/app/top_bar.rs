@@ -259,10 +259,9 @@ impl RinView {
             .active(move |style| style.bg(active_bg))
             .on_click(cx.listener(Self::on_title_pin_click))
             .child(
-                div()
+                icon.size(s.px(10.5))
                     .text_color(icon_color)
-                    .group_hover(group, move |style| style.text_color(hover_icon_color))
-                    .child(icon.size(s.px(10.5))),
+                    .group_hover(group, move |style| style.text_color(hover_icon_color)),
             );
         with_tooltip(button, tip).into_any_element()
     }
