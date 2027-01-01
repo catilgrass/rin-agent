@@ -292,6 +292,10 @@ fn defaults_fold_by_element_kind() {
         FoldState::Half
     );
     assert_eq!(
+        default_fold(&Element::new(ElementKind::Question, None, "Which one?")),
+        FoldState::Expanded
+    );
+    assert_eq!(
         default_fold(&Element::new(ElementKind::System, None, "rules")),
         FoldState::Collapsed
     );
