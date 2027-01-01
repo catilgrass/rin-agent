@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 - Expand Question elements by default in the GUI context
 - Collapse terminal tool calls and show the resolved cwd before the command when expanded
 - Show terminal output in an interactive terminal emulator that expands by default, accepts keyboard input and resizes the PTY, bumping the protocol to version 28
+- Derive the attachment row from `@id` references in the input text and resolve typed ids from the attachments known to the session
 
 ### Fixed
 
