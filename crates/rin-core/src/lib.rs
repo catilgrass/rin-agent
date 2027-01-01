@@ -60,8 +60,8 @@ pub use protocol::{
     Command, CommandBody, ConfirmView, DEFAULT_HOST, DEFAULT_PORT, DirectoryEntry,
     DirectoryEntryKind, DirectoryView, EventBody, FrameError, Hello, IndexReport, MAX_FRAME_BYTES,
     McpView, Message, ModelsView, Opcode, PROTOCOL_VERSION, ProjectIndexReport, ProjectIndexState,
-    RetryView, RuntimeView, SessionChange, SkillSummary, Snapshot, UsageKind, UsageSlice,
-    UsageView, Welcome, read_message, write_message,
+    RetryView, RuntimeView, SessionChange, SkillSummary, Snapshot, TerminalView, UsageKind,
+    UsageSlice, UsageView, Welcome, read_message, write_message,
 };
 pub use queue::{
     LeadSegment, find_breakpoint, has_segment, is_keep_segment, segments, should_auto_send,

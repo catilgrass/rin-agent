@@ -312,7 +312,7 @@ fn defaults_fold_by_element_kind() {
         None,
         "terminal cargo test, exit 0\nok",
     );
-    assert_eq!(default_fold(&terminal_output), FoldState::Collapsed);
+    assert_eq!(default_fold(&terminal_output), FoldState::Expanded);
     let failed = Element::new(
         ElementKind::ToolResult,
         None,

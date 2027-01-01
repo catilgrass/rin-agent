@@ -101,6 +101,11 @@ impl RinView {
                     self.apply_runtime_view(*view, window, cx);
                 }
             }
+            client::ConnectionEvent::Event(EventBody::Terminal { path, index, view }) => {
+                if path.as_deref() == self.current_session.as_deref() || path.is_none() {
+                    self.apply_terminal_view(index, view, cx);
+                }
+            }
             client::ConnectionEvent::Event(EventBody::Usage(usage)) => {
                 self.usage_view = usage;
                 cx.notify();
@@ -241,8 +246,50 @@ impl RinView {
         self.selected_options.clear();
         self.delete_confirm = None;
         self.follow_share = Some(1.0);
+        self.terminal = None;
         self.set_session(session);
         cx.notify();
+    }
+
+    fn apply_terminal_view(
+        &mut self,
+        index: usize,
+        view: TerminalView,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let requested = self
+            .terminal
+            .as_ref()
+            .filter(|screen| screen.index == index)
+            .and_then(|screen| screen.requested);
+        self.terminal = Some(TerminalScreen {
+            index,
+            view,
+            requested,
+        });
+        self.refresh_context_item(index);
+        cx.notify();
+    }
+
+    /// Sends the rendered terminal grid size to the backend when it changes.
+    pub(super) fn report_terminal_size(
+        &mut self,
+        index: usize,
+        columns: u16,
+        rows: u16,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(screen) = self.terminal.as_mut() else {
+            return;
+        };
+        if screen.index != index
+            || (screen.view.columns == columns && screen.view.rows == rows)
+            || screen.requested == Some((columns, rows))
+        {
+            return;
+        }
+        screen.requested = Some((columns, rows));
+        self.send_command(CommandBody::TerminalResize { columns, rows }, cx);
     }
 
     fn apply_session_change(
@@ -279,6 +326,7 @@ impl RinView {
                 }
             }
             SessionChange::RemoveElement { index } => {
+                self.terminal = None;
                 if self.remove_context_element(index).is_some() {
                     self.folds.clear();
                     cx.notify();

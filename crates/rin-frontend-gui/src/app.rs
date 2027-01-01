@@ -36,7 +36,7 @@ use rin_core::{
     EventBody, IndexReport, InputLock, InternalMcpSummary, McpConfig, McpStatus, ModelsView,
     Permission, ProjectIndexReport, ProjectIndexState, RuntimeView, Session, SessionChange,
     SessionFile, SessionNode, Skill, SkillSummary, Snapshot, TEXT_WIDTH_MAX, TEXT_WIDTH_MIN,
-    ThemeColor, ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN,
+    TerminalView, ThemeColor, ThemePreference, UiState, UsageView, WindowStyle, ZOOM_MAX, ZOOM_MIN,
     format_since_ms, parse_ansi, session_relative_path, split_hint_body, validate_config,
 };
 
@@ -496,6 +496,14 @@ struct StreamedResult {
     started: Instant,
 }
 
+/// Latest live terminal screen received from the backend.
+struct TerminalScreen {
+    index: usize,
+    view: TerminalView,
+    /// Last size sent to the backend for this terminal run.
+    requested: Option<(u16, u16)>,
+}
+
 /// Retry cycle for a request that ended with an error.
 struct RequestRetry {
     /// Retries allowed in this cycle.
@@ -863,6 +871,8 @@ pub struct RinView {
     folds: HashMap<usize, FoldState>,
     selected_options: BTreeSet<OptionKey>,
     focus: FocusHandle,
+    terminal_focus: FocusHandle,
+    terminal: Option<TerminalScreen>,
     markdown: gpui_component::text::TextViewStyle,
     _subscriptions: Vec<Subscription>,
 }
@@ -1092,6 +1102,7 @@ impl RinView {
         let (bounds_subscription, appearance_subscription, activation_subscription) =
             Self::window_subscriptions(window, cx);
         let focus = cx.focus_handle();
+        let terminal_focus = cx.focus_handle();
         let context_rows = context_rows_for(&snapshot.session, &HashMap::new(), None);
         let context_list = context_list_for(context_rows.len());
         Self::schedule_startup(window, cx, start_minimized);
@@ -1142,6 +1153,8 @@ impl RinView {
                 ..TitleBarState::default()
             },
             live: None,
+            terminal: None,
+            terminal_focus,
             compact_stream: None,
             pending_confirm: None,
             pending_question: None,

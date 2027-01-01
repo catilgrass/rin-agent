@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Protocol version carried in the handshake.
-pub const PROTOCOL_VERSION: u16 = 27;
+pub const PROTOCOL_VERSION: u16 = 28;
 /// Default backend host.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /// Default backend port.
@@ -313,6 +313,18 @@ pub enum CommandBody {
     CompactNow,
     /// Dismiss the current error message.
     ClearError,
+    /// Send keyboard input to the running terminal.
+    TerminalInput {
+        /// Text typed into the terminal.
+        input: String,
+    },
+    /// Resize the running terminal and its PTY.
+    TerminalResize {
+        /// Screen width in columns.
+        columns: u16,
+        /// Screen height in rows.
+        rows: u16,
+    },
     /// Install Rin for the current user on the backend machine.
     InstallRin,
 }
@@ -380,6 +392,15 @@ pub enum EventBody {
         path: Option<PathBuf>,
         /// Runtime view.
         view: Box<RuntimeView>,
+    },
+    /// Live screen of the running terminal tool result.
+    Terminal {
+        /// Session file path, when the session lives at a path.
+        path: Option<PathBuf>,
+        /// Element index of the terminal tool result.
+        index: usize,
+        /// Screen snapshot.
+        view: TerminalView,
     },
     /// Context usage estimate changed.
     Usage(UsageView),
@@ -578,6 +599,23 @@ pub struct RuntimeView {
     pub assistant_index: Option<usize>,
     /// Element index of the terminal tool result currently running.
     pub terminal_index: Option<usize>,
+}
+
+/// Live screen of a running terminal tool result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalView {
+    /// Screen width in columns.
+    pub columns: u16,
+    /// Screen height in rows.
+    pub rows: u16,
+    /// ANSI-styled text of every visible screen row, top to bottom.
+    pub lines: Vec<String>,
+    /// Cursor column, zero based.
+    pub cursor_column: u16,
+    /// Cursor row, zero based.
+    pub cursor_row: u16,
+    /// Whether the terminal cursor is visible.
+    pub cursor_visible: bool,
 }
 
 /// Grouping of context elements for the usage breakdown.
@@ -882,8 +920,8 @@ mod tests {
     use super::{
         Command, CommandBody, DirectoryEntry, DirectoryEntryKind, DirectoryView, EventBody, Hello,
         IndexReport, McpView, Message, ModelsView, Opcode, PROTOCOL_VERSION, ProjectIndexReport,
-        ProjectIndexState, RuntimeView, SessionChange, SkillSummary, Snapshot, UsageKind,
-        UsageSlice, UsageView, Welcome, read_message, write_message,
+        ProjectIndexState, RuntimeView, SessionChange, SkillSummary, Snapshot, TerminalView,
+        UsageKind, UsageSlice, UsageView, Welcome, read_message, write_message,
     };
     use crate::attachments::AttachmentPreview;
     use crate::document::{InputLock, Permission, Session};
@@ -1006,6 +1044,19 @@ mod tests {
             id: 13,
             body: CommandBody::Continue,
         }));
+        round_trip(&Message::Command(Command {
+            id: 14,
+            body: CommandBody::TerminalInput {
+                input: "ls\r".to_string(),
+            },
+        }));
+        round_trip(&Message::Command(Command {
+            id: 15,
+            body: CommandBody::TerminalResize {
+                columns: 100,
+                rows: 30,
+            },
+        }));
     }
 
     #[test]
@@ -1063,6 +1114,18 @@ mod tests {
         round_trip(&Message::Event(EventBody::Runtime {
             path: Some(PathBuf::from("a.md")),
             view: Box::new(RuntimeView::default()),
+        }));
+        round_trip(&Message::Event(EventBody::Terminal {
+            path: Some(PathBuf::from("a.md")),
+            index: 2,
+            view: TerminalView {
+                columns: 80,
+                rows: 24,
+                lines: vec!["\x1b[31mred\x1b[0m".to_string()],
+                cursor_column: 3,
+                cursor_row: 0,
+                cursor_visible: true,
+            },
         }));
         round_trip(&Message::Event(EventBody::Usage(UsageView {
             slices: vec![UsageSlice {

@@ -338,16 +338,9 @@ fn spawn_list_directory(
     });
 }
 
-fn dispatch_command(
-    command: Command,
-    writer: &Arc<Mutex<TcpStream>>,
-    state: &SharedState,
-    connections: &SharedConnections,
-    connection_id: u64,
-) {
-    let Command { id, body } = command;
-    if matches!(
-        &body,
+const fn is_runtime_command(body: &CommandBody) -> bool {
+    matches!(
+        body,
         CommandBody::Send
             | CommandBody::Continue
             | CommandBody::Stop
@@ -357,7 +350,20 @@ fn dispatch_command(
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::CompactNow
             | CommandBody::ClearError
-    ) {
+            | CommandBody::TerminalInput { .. }
+            | CommandBody::TerminalResize { .. }
+    )
+}
+
+fn dispatch_command(
+    command: Command,
+    writer: &Arc<Mutex<TcpStream>>,
+    state: &SharedState,
+    connections: &SharedConnections,
+    connection_id: u64,
+) {
+    let Command { id, body } = command;
+    if is_runtime_command(&body) {
         if let Some(outcome) = runtime::handle_command(body, state, connections) {
             let follow = outcome.follow_up;
             respond_command(writer, connections, id, outcome.result);

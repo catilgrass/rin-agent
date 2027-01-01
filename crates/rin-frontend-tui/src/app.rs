@@ -228,7 +228,7 @@ impl App {
             ConnectionEvent::Event(EventBody::Snapshot(snapshot)) => {
                 self.apply_snapshot(*snapshot);
             }
-            ConnectionEvent::Event(EventBody::Ack { .. }) => {}
+            ConnectionEvent::Event(EventBody::Ack { .. } | EventBody::Terminal { .. }) => {}
             ConnectionEvent::Event(EventBody::AttachmentPreview {
                 request,
                 path,

@@ -165,7 +165,10 @@ pub(super) fn default_fold(element: &Element) -> FoldState {
         ElementKind::Thinking => FoldState::Half,
         ElementKind::ToolCall | ElementKind::ToolResult => {
             let (summary, _) = content::split_tool_body(&element.body);
-            let expanded = summary.contains("FAILED")
+            let name = summary.split_whitespace().next().unwrap_or_default();
+            let terminal_result = name == "terminal" && element.kind == ElementKind::ToolResult;
+            let expanded = terminal_result
+                || summary.contains("FAILED")
                 || summary.contains("cancelled")
                 || summary.contains("denied");
             if expanded {

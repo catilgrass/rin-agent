@@ -738,6 +738,70 @@ impl RinView {
         }
     }
 
+    pub(super) fn on_terminal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform {
+            return;
+        }
+        let input = if modifiers.control {
+            let lower = key.to_ascii_lowercase();
+            if lower.len() == 1 {
+                let byte = lower.as_bytes()[0];
+                if byte.is_ascii_lowercase() {
+                    Some(char::from(byte - b'a' + 1).to_string())
+                } else {
+                    match byte {
+                        b' ' => Some("\0".to_string()),
+                        b'[' => Some("\x1b".to_string()),
+                        b'\\' => Some("\x1c".to_string()),
+                        b']' => Some("\x1d".to_string()),
+                        b'_' => Some("\x1f".to_string()),
+                        _ => None,
+                    }
+                }
+            } else {
+                (lower == "space").then(|| "\0".to_string())
+            }
+        } else if modifiers.alt {
+            None
+        } else {
+            let sequence = match key {
+                "enter" | "return" => Some("\r"),
+                "tab" => Some("\t"),
+                "escape" => Some("\x1b"),
+                "backspace" => Some("\u{7f}"),
+                "delete" => Some("\x1b[3~"),
+                "up" => Some("\x1b[A"),
+                "down" => Some("\x1b[B"),
+                "right" => Some("\x1b[C"),
+                "left" => Some("\x1b[D"),
+                "home" => Some("\x1b[H"),
+                "end" => Some("\x1b[F"),
+                "pageup" => Some("\x1b[5~"),
+                "pagedown" => Some("\x1b[6~"),
+                "space" => Some(" "),
+                _ => None,
+            };
+            sequence.map(str::to_string).or_else(|| {
+                event
+                    .keystroke
+                    .key_char
+                    .clone()
+                    .filter(|text| !text.is_empty())
+            })
+        };
+        if let Some(input) = input {
+            cx.stop_propagation();
+            self.send_command(CommandBody::TerminalInput { input }, cx);
+        }
+    }
+
     pub(super) fn on_cycle_lock(
         &mut self,
         _event: &ClickEvent,

@@ -3,6 +3,17 @@
 use super::input::option_id;
 use super::*;
 
+/// Rendered terminal cell width in unscaled pixels.
+const TERMINAL_CELL_WIDTH: f32 = 6.9;
+/// Rendered terminal line height in unscaled pixels.
+const TERMINAL_LINE_HEIGHT: f32 = 16.0;
+/// Rendered terminal view height in unscaled pixels.
+const TERMINAL_VIEW_HEIGHT: f32 = 272.0;
+/// Horizontal padding of the terminal view in unscaled pixels.
+const TERMINAL_PAD_X: f32 = 8.0;
+/// Vertical padding of the terminal view in unscaled pixels.
+const TERMINAL_PAD_Y: f32 = 6.0;
+
 /// Splits ANSI text into lines of plain text with highlight ranges resolved
 /// against the document palette.
 pub(super) fn ansi_highlight_lines(text: &str, base: Hsla) -> Vec<HighlightedLine> {
@@ -69,6 +80,16 @@ pub(super) fn span_highlight(span: &AnsiSpan, base: Hsla) -> Option<HighlightSty
         strikethrough: None,
         fade_out,
     })
+}
+
+/// Converts a measured terminal viewport into grid columns and rows.
+fn terminal_grid_size(width: f32, height: f32, cell_width: f32, line_height: f32) -> (u16, u16) {
+    let columns = (width / cell_width).floor().clamp(1., 400.);
+    let rows = (height / line_height).floor().clamp(1., 200.);
+    // The values are clamped to the supported grid range before conversion.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let size = (columns as u16, rows as u16);
+    size
 }
 
 impl RinView {
@@ -284,12 +305,18 @@ impl RinView {
     ) -> AnyElement {
         let s = Scale(self.zoom);
         let (summary, rest) = content::split_tool_body(&element.body);
+        let tool_name = summary.split_whitespace().next().unwrap_or_default();
         let row = self.tool_header(mono, index, element, fold, ("fold", index), cx);
-        let terminal = (element.kind == ElementKind::ToolCall
-            && summary.split_whitespace().next() == Some("terminal"))
-        .then(|| content::terminal_call(rest, &self.session.front.projects))
-        .flatten()
-        .map(|call| Self::terminal_call_block(s, mono, call.cwd.as_deref(), &call.command));
+        let terminal_call = (element.kind == ElementKind::ToolCall && tool_name == "terminal")
+            .then(|| content::terminal_call(rest, &self.session.front.projects))
+            .flatten()
+            .map(|call| Self::terminal_call_block(s, mono, call.cwd.as_deref(), &call.command));
+        let terminal_screen = (element.kind == ElementKind::ToolResult && tool_name == "terminal")
+            .then_some(self.terminal.as_ref())
+            .flatten()
+            .filter(|screen| screen.index == index)
+            .map(|screen| self.terminal_block(s, mono, index, &screen.view, cx));
+        let terminal = terminal_call.or(terminal_screen);
         let content = match fold {
             FoldState::Collapsed => None,
             FoldState::Half => terminal.map_or_else(
@@ -445,6 +472,92 @@ impl RinView {
                                 .into_any_element()
                         }
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn terminal_block(
+        &self,
+        s: Scale,
+        mono: &SharedString,
+        index: usize,
+        view: &TerminalView,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let line_height = s.px(TERMINAL_LINE_HEIGHT);
+        let cell_width = TERMINAL_CELL_WIDTH * self.zoom;
+        let line_height_px = TERMINAL_LINE_HEIGHT * self.zoom;
+        let pad_x = TERMINAL_PAD_X * self.zoom;
+        let pad_y = TERMINAL_PAD_Y * self.zoom;
+        let base: Hsla = rgb(theme::code_block_fg()).into();
+        let rows = view
+            .lines
+            .iter()
+            .map(|line| {
+                let content = ansi_highlight_lines(line, base)
+                    .into_iter()
+                    .next()
+                    .map_or_else(
+                        || div().child(" ").into_any_element(),
+                        |(text, runs)| {
+                            if runs.is_empty() {
+                                div().child(text).into_any_element()
+                            } else {
+                                div()
+                                    .child(StyledText::new(text).with_highlights(runs))
+                                    .into_any_element()
+                            }
+                        },
+                    );
+                div()
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_color(rgb(theme::code_block_fg()))
+                    .child(content)
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let entity = cx.entity();
+        div()
+            .id(("terminal", index))
+            .mt(s.px(6.))
+            .w_full()
+            .h(s.px(TERMINAL_VIEW_HEIGHT))
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(theme::code_block_bg()))
+            .border_1()
+            .border_color(rgb(theme::line()))
+            .rounded(s.px(4.))
+            .px(s.px(TERMINAL_PAD_X))
+            .py(s.px(TERMINAL_PAD_Y))
+            .font_family(mono.clone())
+            .text_size(s.px(11.5))
+            .text_color(rgb(theme::code_block_fg()))
+            .track_focus(&self.terminal_focus)
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                window.focus(&this.terminal_focus, cx);
+            }))
+            .on_key_down(cx.listener(Self::on_terminal_key_down))
+            .child(div().flex().flex_col().children(rows))
+            .child(
+                canvas(
+                    move |bounds, _window, cx| {
+                        let width = 2.0_f32.mul_add(-pad_x, bounds.size.width.as_f32());
+                        let height = 2.0_f32.mul_add(-pad_y, bounds.size.height.as_f32());
+                        let (columns, rows) =
+                            terminal_grid_size(width, height, cell_width, line_height_px);
+                        entity.update(cx, |this, cx| {
+                            this.report_terminal_size(index, columns, rows, cx);
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
             .into_any_element()
     }

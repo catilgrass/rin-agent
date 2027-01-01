@@ -24,9 +24,9 @@ use rin_core::{
     Attachment, COMPACTED_CONTEXT_TITLE, ChatMessage, ChatRequest, CommandBody, CompactRequest,
     CompleteRequest, DeltaKind, Element, ElementKind, EventBody, ForkInfo, MCP_LOADED_HINT_PREFIX,
     MCP_UNLOADED_HINT_PREFIX, McpRef, Message, PROJECT_LOADED_HINT_PREFIX,
-    PROJECT_UNLOADED_HINT_PREFIX, READ_BEFORE_WRITE_HINT, Session, SessionChange, Timing,
-    hint_body, is_read_before_write_failure, now_ms, referenced_attachment_ids, split_hint_body,
-    strip_ansi, strip_dsml_markup, tool_result_body,
+    PROJECT_UNLOADED_HINT_PREFIX, READ_BEFORE_WRITE_HINT, Session, SessionChange, TerminalView,
+    Timing, hint_body, is_read_before_write_failure, now_ms, referenced_attachment_ids,
+    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body,
 };
 
 use crate::agent::{self, RunOutcome, StreamControl};
@@ -40,7 +40,7 @@ use crate::storage::session_state;
 use crate::storage::sessions::{
     archive_session, list_sessions, rename_session, save_session, session_relative_path,
 };
-use crate::tools::{Decision, Emitter};
+use crate::tools::{Decision, Emitter, TerminalControl};
 
 const AUTO_RETRIES: u32 = 3;
 const RETRY_ADD: u32 = 3;
@@ -127,8 +127,28 @@ pub fn handle_command(
         CommandBody::AnswerQuestion { body } => Some(answer_question(&body, state)),
         CommandBody::CompactNow => Some(prepare_compact(state, false)),
         CommandBody::ClearError => Some(clear_error(state, connections)),
+        CommandBody::TerminalInput { input } => Some(terminal_input(state, &input)),
+        CommandBody::TerminalResize { columns, rows } => {
+            Some(terminal_resize(state, columns, rows))
+        }
         _ => None,
     }
+}
+
+fn terminal_input(state: &SharedState, input: &str) -> RuntimeOutcome {
+    let control = lock(state).runtime.terminal_control.clone();
+    if let Some(control) = control {
+        control.input(input);
+    }
+    RuntimeOutcome::ok(Vec::new())
+}
+
+fn terminal_resize(state: &SharedState, columns: u16, rows: u16) -> RuntimeOutcome {
+    let control = lock(state).runtime.terminal_control.clone();
+    if let Some(control) = control {
+        control.resize(columns, rows);
+    }
+    RuntimeOutcome::ok(Vec::new())
 }
 
 /// Spawns the worker for a prepared runtime follow-up.
@@ -368,6 +388,7 @@ fn prepare_send(state: &SharedState, mode: SendMode) -> RuntimeOutcome {
     state.runtime.thinking_index = None;
     state.runtime.assistant_index = None;
     state.runtime.terminal_index = None;
+    state.runtime.terminal_control = None;
     let mut events = Vec::new();
     if mode == SendMode::Retry {
         return prepare_context_send(&mut state, path, events);
@@ -775,6 +796,7 @@ fn stop(state: &SharedState) -> RuntimeOutcome {
     guard.runtime.pending_question = None;
     guard.runtime.thinking_index = None;
     guard.runtime.assistant_index = None;
+    guard.runtime.terminal_control = None;
     guard.runtime.error = None;
     guard.runtime.retry = None;
     guard.runtime.started = None;
@@ -1045,6 +1067,7 @@ fn run_stream_worker(
             slot.runtime.thinking_index = None;
             slot.runtime.assistant_index = None;
             slot.runtime.terminal_index = None;
+            slot.runtime.terminal_control = None;
             if stopped {
                 slot.runtime.compacting = false;
                 slot.runtime.control = None;
@@ -1738,6 +1761,7 @@ struct RuntimeEmitter {
     round_pending: bool,
     current_round: u32,
     streamed_result: Option<(usize, String, String)>,
+    terminal_control: Option<Arc<TerminalControl>>,
 }
 
 impl RuntimeEmitter {
@@ -1758,6 +1782,7 @@ impl RuntimeEmitter {
             round_pending: false,
             current_round,
             streamed_result: None,
+            terminal_control: None,
         }
     }
 
@@ -1908,9 +1933,14 @@ impl Emitter for RuntimeEmitter {
                         },
                     });
                     slot.runtime.terminal_index = Some(result_index);
+                    let terminal_control = Arc::new(TerminalControl::default());
+                    slot.runtime.terminal_control = Some(Arc::clone(&terminal_control));
+                    self.terminal_control = Some(terminal_control);
                     self.streamed_result = Some((result_index, running, String::new()));
                 } else {
                     slot.runtime.terminal_index = None;
+                    slot.runtime.terminal_control = None;
+                    self.terminal_control = None;
                 }
                 let _ = save_slot(&slot, &self.path);
                 events.push(runtime_event_for(&self.path, &slot));
@@ -1960,6 +1990,25 @@ impl Emitter for RuntimeEmitter {
         Ok(())
     }
 
+    fn terminal_view(&mut self, view: &TerminalView) -> Result<(), String> {
+        if self.control.is_cancelled() {
+            return Ok(());
+        }
+        let Some((index, _, _)) = self.streamed_result.as_ref() else {
+            return Ok(());
+        };
+        self.finish(vec![EventBody::Terminal {
+            path: Some(self.path.clone()),
+            index: *index,
+            view: view.clone(),
+        }]);
+        Ok(())
+    }
+
+    fn terminal_control(&self) -> Option<Arc<TerminalControl>> {
+        self.terminal_control.clone()
+    }
+
     fn tool_result(
         &mut self,
         name: &str,
@@ -1988,6 +2037,8 @@ impl Emitter for RuntimeEmitter {
                 slot.runtime.thinking_index = None;
                 slot.runtime.assistant_index = None;
                 slot.runtime.terminal_index = None;
+                slot.runtime.terminal_control = None;
+                self.terminal_control = None;
                 if let Some((index, _, _)) = self.streamed_result.take() {
                     if let Some(element) = slot.session.elements.get_mut(index) {
                         element.body = body;
@@ -2093,6 +2144,7 @@ impl Emitter for RuntimeEmitter {
                 slot.runtime.thinking_index = None;
                 slot.runtime.assistant_index = None;
                 slot.runtime.terminal_index = None;
+                slot.runtime.terminal_control = None;
                 slot.runtime.pending_question = Some(index);
                 events.push(EventBody::Session {
                     path: Some(self.path.clone()),

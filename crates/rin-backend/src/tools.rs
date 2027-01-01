@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{VoidListener, WindowSize};
+use alacritty_terminal::event::{OnResize, VoidListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -17,11 +18,13 @@ use alacritty_terminal::term::{Config as TerminalConfig, Osc52, Term};
 use alacritty_terminal::tty::{
     self, EventedPty, EventedReadWrite, Options as PtyOptions, Shell as PtyShell,
 };
-use alacritty_terminal::vte::ansi::{Color, Processor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor};
 use rin_core::ansi::{AnsiAttributes, AnsiColor, AnsiSpan, encode_ansi, strip_ansi, tail_ansi};
 use rin_core::queue::{is_keep_segment, segments};
 use rin_core::tooling::{Shell, shell};
-use rin_core::{DeltaKind, FileStamp, InputLock, McpBinding, Permission, Timing, is_ssh_directory};
+use rin_core::{
+    DeltaKind, FileStamp, InputLock, McpBinding, Permission, TerminalView, Timing, is_ssh_directory,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -92,6 +95,14 @@ pub trait Emitter {
     ) -> Result<(), String>;
     /// Replaces the live output of a running tool with a rendered snapshot.
     fn tool_output(&mut self, text: &str) -> Result<(), String>;
+    /// Sends a live screen snapshot of the running terminal.
+    fn terminal_view(&mut self, _view: &TerminalView) -> Result<(), String> {
+        Ok(())
+    }
+    /// Returns the control handle of the terminal tool being announced.
+    fn terminal_control(&self) -> Option<Arc<TerminalControl>> {
+        None
+    }
     /// Sends an injected context hint.
     fn hint(&mut self, body: &str) -> Result<(), String>;
     /// Sends the summary produced by auto-compaction.
@@ -102,6 +113,50 @@ pub trait Emitter {
     fn queue(&mut self, content: &str) -> Result<(), String>;
     /// Sends a blocking confirmation request and waits for the reply.
     fn confirm(&mut self, title: &str, detail: &str) -> Result<Decision, String>;
+}
+
+/// Frontend input and size changes for the running terminal.
+#[derive(Default)]
+pub struct TerminalControl {
+    state: Mutex<TerminalControlState>,
+}
+
+#[derive(Default)]
+struct TerminalControlState {
+    input: Vec<u8>,
+    resize: Option<(u16, u16)>,
+    driven: bool,
+}
+
+impl TerminalControl {
+    /// Queues keyboard input for the terminal.
+    pub fn input(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        state.input.extend_from_slice(text.as_bytes());
+        state.driven = true;
+    }
+
+    /// Queues a terminal screen size for the running PTY.
+    pub fn resize(&self, columns: u16, rows: u16) {
+        lock(&self.state).resize = Some((columns.max(1), rows.max(1)));
+    }
+
+    /// Returns whether the user has typed into this terminal.
+    pub fn is_driven(&self) -> bool {
+        lock(&self.state).driven
+    }
+
+    fn take(&self) -> (Vec<u8>, Option<(u16, u16)>) {
+        let mut state = lock(&self.state);
+        (std::mem::take(&mut state.input), state.resize.take())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Outcome of one tool execution.
@@ -1261,7 +1316,7 @@ fn cell_style(cell: &Cell) -> CellStyle {
 /// screen keeps the plain output the model expects.
 fn screen_ansi<T>(term: &Term<T>) -> String {
     let grid = term.grid();
-    let columns = usize::from(TERMINAL_COLUMNS);
+    let columns = term.columns().max(1);
     let mut rows: Vec<(Option<String>, bool)> = Vec::new();
     for line in (term.topmost_line().0..=term.bottommost_line().0).map(Line::from) {
         let row = &grid[line];
@@ -1356,6 +1411,77 @@ fn screen_ansi<T>(term: &Term<T>) -> String {
         .map(|line| line.as_deref().unwrap_or_default())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Snapshots the visible screen grid for live terminal rendering.
+fn terminal_view(term: &Term<VoidListener>) -> TerminalView {
+    let columns = term.columns().max(1);
+    let rows = term.screen_lines().max(1);
+    let content = term.renderable_content();
+    let cursor = content.cursor;
+    let cursor_visible = cursor.shape != CursorShape::Hidden;
+    let cursor_row = u16::try_from(cursor.point.line.0.max(0))
+        .unwrap_or(0)
+        .min(u16::try_from(rows - 1).unwrap_or(u16::MAX));
+    let cursor_column = u16::try_from(cursor.point.column.0)
+        .unwrap_or(0)
+        .min(u16::try_from(columns - 1).unwrap_or(u16::MAX));
+    let mut lines = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let grid_row = &term.grid()[Line(i32::try_from(row).unwrap_or(i32::MAX))];
+        let mut spans: Vec<AnsiSpan> = Vec::new();
+        for column in 0..columns {
+            let cell = &grid_row[Column(column)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let mut piece = String::new();
+            piece.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                piece.extend(extra.iter().copied());
+            }
+            let mut style = cell_style(cell);
+            if cursor_visible
+                && row == usize::from(cursor_row)
+                && column == usize::from(cursor_column)
+            {
+                let background = style.foreground.unwrap_or(AnsiColor::Named(7));
+                let foreground = style.background.unwrap_or(AnsiColor::Named(0));
+                style.foreground = Some(foreground);
+                style.background = Some(background);
+            }
+            if let Some(last) = spans.last_mut()
+                && last.foreground == style.foreground
+                && last.background == style.background
+                && last.attributes == style.attributes
+            {
+                last.text.push_str(&piece);
+                continue;
+            }
+            spans.push(AnsiSpan {
+                text: piece,
+                foreground: style.foreground,
+                background: style.background,
+                attributes: style.attributes,
+            });
+        }
+        lines.push(if spans.is_empty() {
+            String::new()
+        } else {
+            encode_ansi(&spans)
+        });
+    }
+    TerminalView {
+        columns: u16::try_from(columns).unwrap_or(u16::MAX),
+        rows: u16::try_from(rows).unwrap_or(u16::MAX),
+        lines,
+        cursor_column,
+        cursor_row,
+        cursor_visible,
+    }
 }
 
 #[cfg(windows)]
@@ -1489,6 +1615,35 @@ impl ActiveTerminal {
             process,
         })
     }
+
+    fn resize(&mut self, columns: u16, rows: u16) {
+        let columns = columns.max(1);
+        let rows = rows.max(1);
+        self.term.resize(ScreenSize {
+            columns: usize::from(columns),
+            screen_lines: usize::from(rows),
+        });
+        self.pty.on_resize(WindowSize {
+            num_lines: rows,
+            num_cols: columns,
+            cell_width: 8,
+            cell_height: 16,
+        });
+    }
+
+    fn apply_control(&mut self, control: Option<&TerminalControl>) -> bool {
+        let Some(control) = control else {
+            return false;
+        };
+        let (input, resize) = control.take();
+        if let Some((columns, rows)) = resize {
+            self.resize(columns, rows);
+        }
+        if !input.is_empty() {
+            let _ = self.pty.writer().write_all(&input);
+        }
+        resize.is_some()
+    }
 }
 
 fn terminal(
@@ -1513,6 +1668,7 @@ fn terminal(
         ));
     }
     let multiple = dirs.len() > 1;
+    let terminal_control = emitter.terminal_control();
     let mut runs: Vec<(PathBuf, TerminalRun)> = Vec::with_capacity(dirs.len());
     let mut completed = String::new();
     for (position, dir) in dirs.iter().enumerate() {
@@ -1530,7 +1686,13 @@ fn terminal(
             Ok(active) => active,
             Err(message) => return Ok(failure("terminal", &display, message)),
         };
-        let run = run_terminal(active, control, emitter, &prefix)?;
+        let run = run_terminal(
+            active,
+            terminal_control.as_deref(),
+            control,
+            emitter,
+            &prefix,
+        )?;
         if multiple {
             completed = prefix;
             completed.push_str(&run.screen);
@@ -1612,6 +1774,7 @@ struct TerminalRun {
 
 fn run_terminal(
     mut active: ActiveTerminal,
+    terminal_control: Option<&TerminalControl>,
     control: &StreamControl,
     emitter: &mut dyn Emitter,
     prefix: &str,
@@ -1626,6 +1789,7 @@ fn run_terminal(
     let mut stopped_at: Option<Instant> = None;
     let mut dirty = true;
     let mut last_emit: Option<String> = None;
+    let mut last_view: Option<TerminalView> = None;
     let mut last_snapshot: Option<Instant> = None;
     let mut buffer = [0_u8; 8192];
     // Poll the PTY directly because alacritty's Windows event loop drains once on child exit and can lose trailing ConPTY output.
@@ -1643,6 +1807,9 @@ fn run_terminal(
                 Err(_) => break,
             }
         }
+        if active.apply_control(terminal_control) {
+            dirty = true;
+        }
         if let Some(deadline) = active.processor.sync_timeout().sync_timeout()
             && deadline <= Instant::now()
         {
@@ -1659,7 +1826,9 @@ fn run_terminal(
                 cancelled = true;
                 let _ = terminate_process(active.process);
                 stopped_at = Some(Instant::now());
-            } else if start.elapsed() >= TERMINAL_TIMEOUT {
+            } else if !terminal_control.is_some_and(TerminalControl::is_driven)
+                && start.elapsed() >= TERMINAL_TIMEOUT
+            {
                 timed_out = true;
                 let _ = terminate_process(active.process);
                 stopped_at = Some(Instant::now());
@@ -1674,6 +1843,12 @@ fn run_terminal(
             let screen = screen_ansi(&active.term);
             let live = live_body(prefix, &screen);
             if let Err(error) = emit_live(emitter, &mut last_emit, live) {
+                let _ = terminate_process(active.process);
+                return Err(error);
+            }
+            if let Err(error) =
+                emit_terminal_view(emitter, &mut last_view, terminal_view(&active.term))
+            {
                 let _ = terminate_process(active.process);
                 return Err(error);
             }
@@ -1696,6 +1871,10 @@ fn run_terminal(
         let _ = terminate_process(active.process);
         return Err(error);
     }
+    if let Err(error) = emit_terminal_view(emitter, &mut last_view, terminal_view(&active.term)) {
+        let _ = terminate_process(active.process);
+        return Err(error);
+    }
     Ok(TerminalRun {
         status,
         cancelled,
@@ -1714,6 +1893,19 @@ fn emit_live(
     }
     emitter.tool_output(&live)?;
     *last = Some(live);
+    Ok(())
+}
+
+fn emit_terminal_view(
+    emitter: &mut dyn Emitter,
+    last: &mut Option<TerminalView>,
+    view: TerminalView,
+) -> Result<(), String> {
+    if last.as_ref() == Some(&view) {
+        return Ok(());
+    }
+    emitter.terminal_view(&view)?;
+    *last = Some(view);
     Ok(())
 }
 
@@ -1764,9 +1956,9 @@ fn truncate_output(output: &str) -> String {
 mod tests {
     use super::{
         Decision, Emitter, MAX_OUTPUT_CHARS, ScreenSize, TERMINAL_COLUMNS, TERMINAL_ROWS,
-        ToolContext, ToolOutcome, call_summary, content_hash, edit_file, format_question,
-        only_keep_changed, read_file, resolve_read_path_with, screen_ansi, terminal,
-        terminal_config, terminal_dirs, truncate_output, write_file,
+        TerminalControl, ToolContext, ToolOutcome, call_summary, content_hash, edit_file,
+        format_question, only_keep_changed, read_file, resolve_read_path_with, screen_ansi,
+        terminal, terminal_config, terminal_dirs, terminal_view, truncate_output, write_file,
     };
     use crate::agent::StreamControl;
     use crate::storage::Storage;
@@ -1792,6 +1984,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingEmitter {
         snapshots: Vec<String>,
+        views: Vec<rin_core::TerminalView>,
+        control: Option<Arc<TerminalControl>>,
     }
 
     impl Emitter for RecordingEmitter {
@@ -1831,6 +2025,15 @@ mod tests {
         fn tool_output(&mut self, text: &str) -> Result<(), String> {
             self.snapshots.push(text.to_string());
             Ok(())
+        }
+
+        fn terminal_view(&mut self, view: &rin_core::TerminalView) -> Result<(), String> {
+            self.views.push(view.clone());
+            Ok(())
+        }
+
+        fn terminal_control(&self) -> Option<Arc<TerminalControl>> {
+            self.control.clone()
         }
 
         fn hint(&mut self, _body: &str) -> Result<(), String> {
@@ -1883,6 +2086,76 @@ mod tests {
         assert_eq!(
             strip_ansi(&render_terminal(format!("{wrapped}\n").as_bytes())),
             wrapped
+        );
+    }
+
+    #[test]
+    fn renders_terminal_grid_snapshot_with_cursor() {
+        let size = ScreenSize {
+            columns: 20,
+            screen_lines: 4,
+        };
+        let mut term = Term::new(terminal_config(), &size, VoidListener);
+        let mut processor: Processor = Processor::default();
+        processor.advance(&mut term, b"\x1b[31mhi\x1b[0m\nnext");
+        let view = terminal_view(&term);
+        assert_eq!((view.columns, view.rows), (20, 4));
+        assert_eq!(view.lines.len(), 4);
+        assert!(view.cursor_visible);
+        assert_eq!((view.cursor_column, view.cursor_row), (6, 1));
+        assert!(view.lines[0].contains('\x1b'), "{view:?}");
+        assert_eq!(strip_ansi(&view.lines[0]), format!("hi{}", " ".repeat(18)));
+        assert_eq!(
+            strip_ansi(&view.lines[1]),
+            format!("  next{}", " ".repeat(14))
+        );
+        term.resize(ScreenSize {
+            columns: 10,
+            screen_lines: 3,
+        });
+        let view = terminal_view(&term);
+        assert_eq!((view.columns, view.rows), (10, 3));
+        assert_eq!(view.lines.len(), 3);
+    }
+
+    #[test]
+    fn applies_terminal_input_and_resize() {
+        #[cfg(windows)]
+        let command = "$line = [Console]::In.ReadLine(); Write-Output \"got:$line\"";
+        #[cfg(not(windows))]
+        let command = "read line; printf 'got:%s\\n' \"$line\"";
+        let dir = tempdir().expect("temp dir");
+        let dirs = vec![dir.path().to_path_buf()];
+        let control = Arc::new(TerminalControl::default());
+        control.resize(80, 24);
+        let sender = Arc::clone(&control);
+        let feed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            sender.input("hello\r");
+        });
+        let mut emitter = RecordingEmitter {
+            control: Some(Arc::clone(&control)),
+            ..RecordingEmitter::default()
+        };
+        let stream = StreamControl::new();
+        let outcome = terminal(&json!({ "command": command }), &dirs, &stream, &mut emitter)
+            .expect("runs interactive terminal");
+        feed.join().expect("input thread");
+        assert!(outcome.ok, "output: {}", outcome.output);
+        assert!(
+            strip_ansi(&outcome.output).contains("got:hello"),
+            "output: {}",
+            outcome.output
+        );
+        assert!(control.is_driven());
+        assert_ne!(emitter.views.len(), 0, "views never emitted");
+        assert!(
+            emitter
+                .views
+                .iter()
+                .any(|view| view.columns == 80 && view.rows == 24),
+            "views never resized: {}",
+            emitter.views.len()
         );
     }
 

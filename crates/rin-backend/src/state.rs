@@ -33,6 +33,7 @@ use crate::storage::sessions::{
     archive_session, delete_session, fork_session_path, list_sessions, load_session, move_session,
     new_session_draft_path, new_session_path, rename_session, save_session,
 };
+use crate::tools::TerminalControl;
 use crate::usage::{self, UsageCache, UsageTail};
 
 /// Automatic retry state for one session.
@@ -80,6 +81,7 @@ pub struct RuntimeState {
     pub thinking_index: Option<usize>,
     pub assistant_index: Option<usize>,
     pub terminal_index: Option<usize>,
+    pub terminal_control: Option<Arc<TerminalControl>>,
     pub pending_compaction: Option<String>,
     pub control: Option<Arc<StreamControl>>,
     pub started: Option<Instant>,
@@ -532,6 +534,8 @@ impl AppState {
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::CompactNow
             | CommandBody::ClearError
+            | CommandBody::TerminalInput { .. }
+            | CommandBody::TerminalResize { .. }
             | CommandBody::InstallRin => Err("command must run on a worker".to_string()),
         }
     }
