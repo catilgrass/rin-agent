@@ -79,7 +79,6 @@ impl RinView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(s.px(2.))
                     .flex_1()
                     .h_full()
                     .min_w_0()
@@ -194,7 +193,8 @@ impl RinView {
             .items_center()
             .min_w_0()
             .my(s.px(4.))
-            .px(s.px(6.))
+            .pl(s.px(6.))
+            .pr(s.px(3.))
             .rounded(s.px(4.))
             .cursor_pointer()
             .when(self.overlay == Overlay::Sessions, |this| {
@@ -221,16 +221,49 @@ impl RinView {
 
     pub(super) fn title_pin_button(&self, cx: &Context<'_, Self>) -> AnyElement {
         let s = Scale(self.zoom);
-        let (icon, tip) = if self.title_bar.pinned {
+        let pinned = self.title_bar.pinned;
+        let (icon, tip) = if pinned {
             (icons::push_pin_fill(), "Unpin the title bar")
         } else {
             (icons::push_pin(), "Pin the title bar")
         };
-        let button = Self::icon_button(s, "top-pin", icon, tone(theme::fg(), 0.55))
-            .when(self.title_bar.pinned, |button| {
-                button.bg(tone(theme::fg(), 0.14))
-            })
-            .on_click(cx.listener(Self::on_title_pin_click));
+        let group = SharedString::from("top-pin");
+        let accent: Hsla = rgb(theme::accent()).into();
+        let icon_color = if pinned {
+            accent
+        } else {
+            tone(theme::fg(), 0.35)
+        };
+        let hover_icon_color = if pinned {
+            accent
+        } else {
+            tone(theme::fg(), 0.75)
+        };
+        let (hover_bg, active_bg) = if pinned {
+            (tone(theme::accent(), 0.22), tone(theme::accent(), 0.3))
+        } else {
+            (tone(theme::fg(), 0.1), tone(theme::fg(), 0.16))
+        };
+        let button = div()
+            .id("top-pin")
+            .group(group.clone())
+            .size(s.px(17.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .rounded_full()
+            .cursor_pointer()
+            .when(pinned, |button| button.bg(tone(theme::accent(), 0.14)))
+            .hover(move |style| style.bg(hover_bg))
+            .active(move |style| style.bg(active_bg))
+            .on_click(cx.listener(Self::on_title_pin_click))
+            .child(
+                div()
+                    .text_color(icon_color)
+                    .group_hover(group, move |style| style.text_color(hover_icon_color))
+                    .child(icon.size(s.px(10.5))),
+            );
         with_tooltip(button, tip).into_any_element()
     }
 
