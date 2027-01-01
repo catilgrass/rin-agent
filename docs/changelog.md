@@ -17,7 +17,8 @@ All notable changes to this project will be documented in this file.
 - Derive the attachment row from `@id` references in the input text and resolve typed ids from the attachments known to the session
 - Remove the half-open input lock so the lock toggles between open and locked, migrating legacy half-open sessions to open and bumping the protocol to version 29
 - Open sessions in additional GUI windows of the same process and disable sessions already occupied by another window, keeping the process alive until every window closes
-- Show the number of context elements instead of a percentage for usage legend entries below two percent
+- Show the number of context elements with an `L` suffix instead of a percentage for usage legend entries below two percent
+- Show the GUI install prompt only once per process across all windows
 
 ### Fixed
 

@@ -1192,7 +1192,7 @@ impl RinView {
             index_report: None,
             index_error: None,
             overlay: Overlay::None,
-            install_prompt: crate::state::install_prompt_needed().then(InstallPrompt::new),
+            install_prompt: crate::state::take_install_prompt().then(InstallPrompt::new),
             settings: Settings { auto_compact: true },
             threshold,
             threshold_percent: 80,

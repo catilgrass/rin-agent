@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rin_core::{UI_STATE_FILE, UiState};
 
@@ -121,6 +122,18 @@ fn save_at(path: &Path, state: &UiState) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Returns whether this process should show the install prompt in a new window.
+#[must_use]
+pub fn take_install_prompt() -> bool {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if SHOWN.load(Ordering::Acquire) || !install_prompt_needed() {
+        return false;
+    }
+    SHOWN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 /// Returns whether the GUI should show the install prompt for this executable.
