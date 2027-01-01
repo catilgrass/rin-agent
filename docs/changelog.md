@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Make the title bar pin button smaller, circular and closer to the title
+- Expand Question elements by default in the GUI context
 
 ### Fixed
 
