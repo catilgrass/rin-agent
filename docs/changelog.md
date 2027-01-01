@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Add a pin button beside the title that keeps the title bar visible instead of auto-hiding on scroll
 
+### Changed
+
+- Make the title bar pin button smaller, circular and closer to the title
+
 ### Fixed
 
 - Fix the duplicate rename field and crash in the GUI session sheet
