@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - Make the title bar pin button smaller, circular and closer to the title
 - Expand Question elements by default in the GUI context
 - Collapse terminal tool calls and show the resolved cwd before the command when expanded
+- Show terminal output in an interactive terminal emulator that expands by default, accepts keyboard input and resizes the PTY, bumping the protocol to version 28
 
 ### Fixed
 
