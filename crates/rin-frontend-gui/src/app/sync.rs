@@ -79,9 +79,13 @@ impl RinView {
                 cx.notify();
             }
             client::ConnectionEvent::Event(EventBody::Attachments(items)) => {
+                let referenced = rin_core::referenced_attachment_ids(&self.session.input);
                 let added: Vec<String> = items
                     .iter()
-                    .filter(|item| !self.pending_attachments.iter().any(|old| old.id == item.id))
+                    .filter(|item| {
+                        !self.pending_attachments.iter().any(|old| old.id == item.id)
+                            && !referenced.contains(&item.id)
+                    })
                     .map(|item| item.id.clone())
                     .collect();
                 self.pending_attachments = items;

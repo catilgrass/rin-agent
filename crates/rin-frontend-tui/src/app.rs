@@ -206,9 +206,14 @@ impl App {
     /// Adopts the pending attachment table and inserts an `@id ` inline for
     /// each newly attached attachment at the input cursor.
     fn apply_attachments(&mut self, items: Vec<Attachment>) {
+        let text = self.input.value();
+        let referenced = rin_core::referenced_attachment_ids(&text);
         let added: Vec<String> = items
             .iter()
-            .filter(|item| !self.pending_attachments.iter().any(|old| old.id == item.id))
+            .filter(|item| {
+                !self.pending_attachments.iter().any(|old| old.id == item.id)
+                    && !referenced.contains(&item.id)
+            })
             .map(|item| item.id.clone())
             .collect();
         self.pending_attachments = items;

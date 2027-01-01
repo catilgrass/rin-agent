@@ -16,6 +16,7 @@ use rin_core::{
     McpView, ModelSelection, ModelsConfig, ModelsView, PROJECT_LOADED_HINT_PREFIX,
     PROJECT_UNLOADED_HINT_PREFIX, Permission, RetryView, RuntimeView, Session, SessionChange,
     SessionMemory, SessionNode, Skill, SkillSummary, Snapshot, UsageView, hint_body,
+    referenced_attachment_ids,
 };
 
 use crate::agent::StreamControl;
@@ -154,6 +155,9 @@ pub struct AppState {
     pub skills: Vec<Skill>,
     /// Pending attachments for the next message.
     pub pending_attachments: Vec<Attachment>,
+    /// Attachments known to the session, used to resolve `@id` references back
+    /// to their files after a chip or text edit removes them from the row.
+    pub(crate) attachment_registry: Vec<Attachment>,
     /// Last session selected on the backend, remembered across restarts.
     pub session_memory: SessionMemory,
     /// Runtime state of the current session.
@@ -181,6 +185,7 @@ impl Default for AppState {
             pinned_dirs: Vec::new(),
             skills: Vec::new(),
             pending_attachments: Vec::new(),
+            attachment_registry: Vec::new(),
             session_memory: SessionMemory::default(),
             runtime: RuntimeState::default(),
             usage: UsageCache::default(),
@@ -273,7 +278,7 @@ impl AppState {
         let skills = load_skills_for(&storage, &session.front.projects);
         let mut usage = UsageCache::new(&session);
         usage.set_tail(session_tail(&storage, &session));
-        Self {
+        let mut state = Self {
             storage,
             session_path,
             session,
@@ -286,11 +291,15 @@ impl AppState {
             pinned_dirs,
             skills,
             pending_attachments: Vec::new(),
+            attachment_registry: Vec::new(),
             session_memory,
             runtime: RuntimeState::default(),
             usage,
             tasks: BTreeMap::new(),
-        }
+        };
+        state.seed_attachment_registry();
+        state.pending_attachments = state.referenced_attachments(&state.session.input);
+        state
     }
 
     /// Builds the complete state view sent to a frontend.
@@ -553,7 +562,8 @@ impl AppState {
             self.runtime = RuntimeState::default();
         }
         self.session_path = Some(path.to_path_buf());
-        self.pending_attachments.clear();
+        self.seed_attachment_registry();
+        self.pending_attachments = self.referenced_attachments(&self.session.input);
         self.sync_usage();
         let skills = self.refresh_skills();
         self.sync_last_session();
@@ -603,6 +613,7 @@ impl AppState {
         self.session = session;
         self.session_path = Some(path);
         self.runtime = RuntimeState::default();
+        self.attachment_registry.clear();
         self.pending_attachments.clear();
         self.sync_usage();
         let tree = self.reload_tree()?;
@@ -713,6 +724,7 @@ impl AppState {
             self.session = Session::default();
             self.session_path = None;
             self.runtime = RuntimeState::default();
+            self.attachment_registry.clear();
             self.pending_attachments.clear();
             self.sync_usage();
             let tree = self.reload_tree()?;
@@ -773,7 +785,8 @@ impl AppState {
         self.session = fork;
         self.session_path = Some(path);
         self.runtime = RuntimeState::default();
-        self.pending_attachments.clear();
+        self.seed_attachment_registry();
+        self.pending_attachments = self.referenced_attachments(&self.session.input);
         self.sync_usage();
         let tree = self.reload_tree()?;
         self.sync_last_session();
@@ -904,7 +917,9 @@ impl AppState {
     fn set_queue(&mut self, text: String) -> Result<Vec<EventBody>, String> {
         self.session.input.clone_from(&text);
         self.save_session()?;
-        Ok(vec![self.session_event(SessionChange::SetInput { text })])
+        let mut events = vec![self.session_event(SessionChange::SetInput { text })];
+        self.refresh_pending_attachments(&mut events);
+        Ok(events)
     }
 
     fn set_permission(&mut self, permission: Permission) -> Result<Vec<EventBody>, String> {
@@ -948,6 +963,7 @@ impl AppState {
     }
 
     fn push_attachment(&mut self, attachment: Attachment) {
+        self.remember_attachment(attachment.clone());
         if !self
             .pending_attachments
             .iter()
@@ -957,12 +973,75 @@ impl AppState {
         }
     }
 
-    fn remove_attachment(&mut self, index: usize) -> Result<Vec<EventBody>, String> {
-        if index >= self.pending_attachments.len() {
-            return Err("Attachment index out of range".to_string());
+    fn remember_attachment(&mut self, attachment: Attachment) {
+        if !self
+            .attachment_registry
+            .iter()
+            .any(|known| known.id == attachment.id)
+        {
+            self.attachment_registry.push(attachment);
         }
-        self.pending_attachments.remove(index);
-        Ok(vec![self.attachments_event()])
+    }
+
+    fn seed_attachment_registry(&mut self) {
+        self.attachment_registry.clear();
+        let known: Vec<Attachment> = self
+            .session
+            .elements
+            .iter()
+            .flat_map(|element| element.attachments.iter().cloned())
+            .collect();
+        for attachment in known {
+            self.remember_attachment(attachment);
+        }
+    }
+
+    /// Resolves the `@id` references in `text` against attachments known to the session.
+    pub fn referenced_attachments(&self, text: &str) -> Vec<Attachment> {
+        referenced_attachment_ids(text)
+            .into_iter()
+            .filter_map(|id| {
+                self.attachment_registry
+                    .iter()
+                    .find(|attachment| attachment.id == id)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    fn refresh_pending_attachments(&mut self, events: &mut Vec<EventBody>) {
+        let pending = self.referenced_attachments(&self.session.input);
+        if pending != self.pending_attachments {
+            self.pending_attachments = pending;
+            events.push(self.attachments_event());
+        }
+    }
+
+    fn remove_attachment(&mut self, index: usize) -> Result<Vec<EventBody>, String> {
+        let Some(attachment) = self.pending_attachments.get(index).cloned() else {
+            return Err("Attachment index out of range".to_string());
+        };
+        let mut updated = String::with_capacity(self.session.input.len());
+        let mut cursor = 0;
+        for reference in rin_core::attachment_refs(&self.session.input) {
+            if reference.id != attachment.id {
+                continue;
+            }
+            updated.push_str(&self.session.input[cursor..reference.range.start]);
+            cursor = reference.range.end;
+            // Swallow one separating space so the remaining text stays readable.
+            if self.session.input[cursor..].starts_with(' ') {
+                cursor += 1;
+            }
+        }
+        updated.push_str(&self.session.input[cursor..]);
+        self.session.input.clone_from(&updated);
+        self.save_session()?;
+        let mut events = vec![self.session_event(SessionChange::SetInput {
+            text: self.session.input.clone(),
+        })];
+        self.refresh_pending_attachments(&mut events);
+        Ok(events)
     }
 
     fn set_model_selection(&mut self, selection: ModelSelection) -> Result<Vec<EventBody>, String> {
@@ -1510,6 +1589,72 @@ mod tests {
             event,
             EventBody::Attachments(items) if items.is_empty()
         )));
+    }
+
+    #[test]
+    fn derives_pending_attachments_from_input_references() {
+        let mut state = AppState::default();
+        let first = rin_core::Attachment {
+            id: "a1b2c3d".to_string(),
+            kind: rin_core::AttachmentKind::File,
+            name: "notes.txt".to_string(),
+            path: "/cas/a.txt".to_string(),
+            media_type: None,
+        };
+        let second = rin_core::Attachment {
+            id: "0123456".to_string(),
+            kind: rin_core::AttachmentKind::File,
+            name: "other.txt".to_string(),
+            path: "/cas/b.txt".to_string(),
+            media_type: None,
+        };
+        state.push_attachment(first.clone());
+        state.push_attachment(second.clone());
+
+        let events = state
+            .apply(CommandBody::SetQueue {
+                text: "use @a1b2c3d now".to_string(),
+            })
+            .expect("sets queue");
+        assert_eq!(state.pending_attachments, vec![first.clone()]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Attachments(items)
+                if items.len() == 1 && items[0].id == "a1b2c3d"
+        )));
+
+        let events = state
+            .apply(CommandBody::SetQueue {
+                text: "use it now".to_string(),
+            })
+            .expect("sets queue");
+        assert_eq!(state.pending_attachments, Vec::new());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Attachments(items) if items.is_empty()
+        )));
+
+        state
+            .apply(CommandBody::SetQueue {
+                text: "use @a1b2c3d now".to_string(),
+            })
+            .expect("sets queue");
+        assert_eq!(state.pending_attachments, vec![first.clone()]);
+
+        let events = state
+            .apply(CommandBody::RemoveAttachment { index: 0 })
+            .expect("removes attachment");
+        assert_eq!(state.session.input, "use now");
+        assert_eq!(state.pending_attachments, Vec::new());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventBody::Session {
+                change: SessionChange::SetInput { text },
+                ..
+            } if text == "use now"
+        )));
+        assert_eq!(state.referenced_attachments("@a1b2c3d"), vec![first]);
+        assert_eq!(state.referenced_attachments("@0123456"), vec![second]);
     }
 
     fn state_with_session(home: &std::path::Path) -> AppState {

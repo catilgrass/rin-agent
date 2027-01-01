@@ -25,8 +25,8 @@ use rin_core::{
     CompleteRequest, DeltaKind, Element, ElementKind, EventBody, ForkInfo, MCP_LOADED_HINT_PREFIX,
     MCP_UNLOADED_HINT_PREFIX, McpRef, Message, PROJECT_LOADED_HINT_PREFIX,
     PROJECT_UNLOADED_HINT_PREFIX, READ_BEFORE_WRITE_HINT, Session, SessionChange, TerminalView,
-    Timing, hint_body, is_read_before_write_failure, now_ms, referenced_attachment_ids,
-    split_hint_body, strip_ansi, strip_dsml_markup, tool_result_body,
+    Timing, hint_body, is_read_before_write_failure, now_ms, split_hint_body, strip_ansi,
+    strip_dsml_markup, tool_result_body,
 };
 
 use crate::agent::{self, RunOutcome, StreamControl};
@@ -341,18 +341,14 @@ fn last_terminal_command_ms(session: &Session) -> Option<u64> {
         .and_then(|element| element.timing.map(|timing| timing.at_ms))
 }
 
-/// Removes and returns the pending attachments that `text` references as `@id`.
+/// Removes and returns the attachments referenced by `text` as `@id`.
 fn take_referenced_attachments(state: &mut AppState, text: &str) -> Vec<Attachment> {
-    let mut attachments = Vec::new();
-    for id in referenced_attachment_ids(text) {
-        if let Some(index) = state
-            .pending_attachments
+    let attachments = state.referenced_attachments(text);
+    state.pending_attachments.retain(|pending| {
+        !attachments
             .iter()
-            .position(|attachment| attachment.id == id)
-        {
-            attachments.push(state.pending_attachments.remove(index));
-        }
-    }
+            .any(|attachment| attachment.id == pending.id)
+    });
     attachments
 }
 
@@ -608,6 +604,7 @@ fn prepare_send(state: &SharedState, mode: SendMode) -> RuntimeOutcome {
         });
         state.session.input.clone_from(&rest);
         let _ = save_session(&state.session, &path);
+        state.pending_attachments = state.referenced_attachments(&rest);
         let control = Arc::new(StreamControl::new());
         state.runtime.live = true;
         state.runtime.control = Some(Arc::clone(&control));
@@ -668,6 +665,7 @@ fn prepare_send(state: &SharedState, mode: SendMode) -> RuntimeOutcome {
     });
     state.session.input.clone_from(&rest);
     let _ = save_session(&state.session, &path);
+    state.pending_attachments = state.referenced_attachments(&rest);
     let control = Arc::new(StreamControl::new());
     state.runtime.live = true;
     state.runtime.control = Some(Arc::clone(&control));
@@ -2494,23 +2492,23 @@ mod tests {
             input: "look at @a1b2c3d please".to_string(),
             ..Session::default()
         };
+        let first = Attachment {
+            id: "a1b2c3d".to_string(),
+            kind: AttachmentKind::File,
+            name: "notes.txt".to_string(),
+            path: "/cas/a.txt".to_string(),
+            media_type: None,
+        };
+        let second = Attachment {
+            id: "0123456".to_string(),
+            kind: AttachmentKind::File,
+            name: "other.txt".to_string(),
+            path: "/cas/b.txt".to_string(),
+            media_type: None,
+        };
         let state = Arc::new(Mutex::new(AppState {
-            pending_attachments: vec![
-                Attachment {
-                    id: "a1b2c3d".to_string(),
-                    kind: AttachmentKind::File,
-                    name: "notes.txt".to_string(),
-                    path: "/cas/a.txt".to_string(),
-                    media_type: None,
-                },
-                Attachment {
-                    id: "0123456".to_string(),
-                    kind: AttachmentKind::File,
-                    name: "other.txt".to_string(),
-                    path: "/cas/b.txt".to_string(),
-                    media_type: None,
-                },
-            ],
+            pending_attachments: vec![first.clone()],
+            attachment_registry: vec![first, second.clone()],
             ..paused_app(&path, session)
         }));
         let outcome = prepare_send(&state, SendMode::Queue);
@@ -2525,12 +2523,45 @@ mod tests {
         assert_eq!(user.body, "look at @a1b2c3d please");
         assert_eq!(user.attachments.len(), 1);
         assert_eq!(user.attachments[0].id, "a1b2c3d");
-        assert_eq!(guard.pending_attachments.len(), 1);
-        assert_eq!(guard.pending_attachments[0].id, "0123456");
+        assert_eq!(guard.pending_attachments, Vec::new());
+        assert_eq!(guard.referenced_attachments("@0123456"), vec![second]);
         assert!(events.iter().any(|event| matches!(
             event,
-            EventBody::Attachments(items) if items.len() == 1 && items[0].id == "0123456"
+            EventBody::Attachments(items) if items.is_empty()
         )));
+    }
+
+    #[test]
+    fn sends_typed_attachment_ids_from_the_session_registry() {
+        let home = tempdir().expect("temp home");
+        let dir = home.path().join("sessions");
+        fs::create_dir_all(&dir).expect("sessions dir");
+        let path = dir.join("typed.md");
+        let session = Session {
+            input: "see @a1b2c3d".to_string(),
+            ..Session::default()
+        };
+        let attachment = Attachment {
+            id: "a1b2c3d".to_string(),
+            kind: AttachmentKind::Image,
+            name: "shot.png".to_string(),
+            path: "/cas/shot.png".to_string(),
+            media_type: Some("image/png".to_string()),
+        };
+        let state = Arc::new(Mutex::new(AppState {
+            attachment_registry: vec![attachment.clone()],
+            ..paused_app(&path, session)
+        }));
+        let outcome = prepare_send(&state, SendMode::Queue);
+        assert!(outcome.result.is_ok(), "sends with a typed reference");
+        let guard = state.lock().expect("state");
+        let user = guard
+            .session
+            .elements
+            .iter()
+            .find(|element| element.kind == ElementKind::User)
+            .expect("user element");
+        assert_eq!(user.attachments, vec![attachment]);
     }
 
     #[test]
